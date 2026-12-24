@@ -81,9 +81,14 @@ pub struct FabZonePoly {
 pub enum GraphicShape { Line(FabTrack), Arc(FabArc), Region(FabZonePoly), Flash(FabPad) }
 pub struct FabGraphic { pub shape: GraphicShape, pub clear: bool = false }
 
+/// Zero-based positions in physical copper stack order. A missing span
+/// denotes a through hole. The back index distinguishes B.Cu from InN.Cu.
+@derive(Copy, Eq)
+pub struct DrillSpan { first: u64, last: u64, back: u64 }
+
 /// Slots use the two end-circle centers, excluding the cutter radius.
-@derive(Copy)
 pub struct FabDrillHole {
+    pub span: Option<DrillSpan> = .None,
     pub start: Point,
     pub slot_end: Option<Point> = .None,
     pub diameter: i64,

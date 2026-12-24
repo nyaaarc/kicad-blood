@@ -1,0 +1,90 @@
+namespace kicad
+
+// Check model-space values before the bridges transform or combine them.
+// The renderer separately checks the resulting world-space geometry.
+priv fn check_nm(n: i64) fails { Problem } {
+    if !svg.valid_nm(n) { fail Problem { message: "Coordinate or dimension exceeds 10000000 mm" } }
+}
+
+priv fn check_point(p: geom.Pt) fails { Problem } {
+    check_nm(p.x)?
+    check_nm(p.y)?
+}
+
+priv fn check_points(points: pcb.Points) fails { Problem } {
+    for p in points.vertices { check_point(p)? }
+    for insert in points.inserts {
+        if insert.arc is .Some(a) { check_point(a.start)?; check_point(a.mid)?; check_point(a.end)? }
+    }
+}
+
+priv fn check_artwork(graphics: [pcb.Graphic], zones: [pcb.Zone]) fails { Problem } {
+    for g in graphics {
+        check_point(g.at)?
+        check_point(g.start)?
+        check_point(g.mid)?
+        check_point(g.end)?
+        check_point(g.center)?
+        check_nm(g.width ?? 0)?
+        check_points(g.points)?
+    }
+    for z in zones {
+        for p in z.polygons { check_points(p.points)? }
+        for p in z.filled_polygons { check_points(p.points)? }
+    }
+}
+
+fn check_board_geometry(b: pcb.Board) fails { Problem } {
+    for t in b.segments { check_point(t.start)?; check_point(t.end)?; check_nm(t.width)? }
+    for a in b.arcs { check_point(a.start)?; check_point(a.mid)?; check_point(a.end)?; check_nm(a.width)? }
+    for v in b.vias { check_point(v.at)?; check_nm(v.size)?; check_nm(v.drill)? }
+    check_artwork(b.graphics,b.zones)?
+    for f in b.footprints {
+        check_point(f.at)?
+        for prop in f.properties { check_point(prop.at)? }
+        for pad in f.pads {
+            check_point(pad.at)?
+            check_point(pad.size)?
+            if pad.drill is .Some(d) { check_point(d.size)?; check_point(d.offset)? }
+        }
+        check_artwork(f.graphics,f.zones)?
+    }
+}
+
+priv fn check_graphics(graphics: [sch.Graphic]) fails { Problem } {
+    for g in graphics {
+        check_point(g.start)?
+        check_point(g.mid)?
+        check_point(g.end)?
+        check_point(g.center)?
+        check_nm(g.radius)?
+        if g.at is .Some(at) { check_point(at.point)? }
+        if g.size is .Some(size) { check_point(size)? }
+        for p in g.points { check_point(p)? }
+    }
+}
+
+fn check_sheet_geometry(s: sch.Schematic) fails { Problem } {
+    check_graphics(s.graphics)?
+    for d in s.lib_symbols {
+        for unit in d.units {
+            check_graphics(unit.graphics)?
+            for pin in unit.pins { check_point(pin.at.point)?; check_nm(pin.length)? }
+        }
+    }
+    for sym in s.symbols {
+        check_point(sym.at.point)?
+        for prop in sym.properties { if prop.at is .Some(at) { check_point(at.point)? } }
+    }
+    for block in s.sheets {
+        check_point(block.at)?
+        check_point(block.size)?
+        for pin in block.pins { check_point(pin.at.point)? }
+    }
+    for wire in s.wires { for p in wire.points { check_point(p)? } }
+    for bus in s.buses { for p in bus.points { check_point(p)? } }
+    for entry in s.bus_entries { check_point(entry.at)?; check_point(entry.size)? }
+    for marker in s.junctions { check_point(marker.at)? }
+    for marker in s.no_connects { check_point(marker.at)? }
+    for label in s.labels { check_point(label.at.point)? }
+}

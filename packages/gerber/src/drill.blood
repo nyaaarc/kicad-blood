@@ -29,13 +29,19 @@ priv fn drill_point(p: Point, unit: Unit) -> str fails { Invalid } {
     "X${x}Y$y"
 }
 
-priv fn drill_file(board: FabBoard, unit: Unit, plated: Option<bool>) -> DrillFile fails { Invalid } {
+priv fn drill_file(board: FabBoard, unit: Unit, plated: Option<bool>, span: Option<DrillSpan>) -> DrillFile fails { Invalid } {
     let suffix = match plated { .Some(true) => "-PTH", .Some(false) => "-NPTH", .None => "" }
+    if span is .Some(s) {
+        let start = if s.first == 0 { "F_Cu" } else { "In${s.first}_Cu" }
+        let end = if s.last == s.back { "B_Cu" } else { "In${s.last}_Cu" }
+        suffix = "-$start-$end"
+    }
     let units = if unit is .Mm { "METRIC" } else { "INCH" }
     let text = "M48\nFMAT,2\n$units,TZ\n"
     let order: Vec<u64> = []
     for i in 0..board.drills.len() {
-        let h = board.drills[i]
+        let h: view FabDrillHole = board.drills[i]
+        if h.span != span { continue }
         if plated is .Some(want) && h.plated != want { continue }
         length(h.diameter)?
         order.push(i)
@@ -48,7 +54,7 @@ priv fn drill_file(board: FabBoard, unit: Unit, plated: Option<bool>) -> DrillFi
     let stats = DrillStats {}
     let body = "%\nG90\nG05\n"
     for i in order {
-        let h = board.drills[i]
+        let h: view FabDrillHole = board.drills[i]
         if tools.is_empty() || tools[tools.len() - 1].diameter != h.diameter {
             stats.tools += 1
             let number = stats.tools
@@ -81,8 +87,19 @@ priv fn drill_file(board: FabBoard, unit: Unit, plated: Option<bool>) -> DrillFi
 /// Explicit decimal coordinates remove dependence on the reader's implicit
 /// TZ digit count. Separate mode always returns PTH first, then NPTH.
 pub fn generate_excellon(board: FabBoard, unit: Unit, mode: DrillMode) -> Vec<DrillFile> fails { Invalid } {
-    match mode {
-        .Separate => [drill_file(board, unit, .Some(true))?, drill_file(board, unit, .Some(false))?],
-        .Merged => [drill_file(board, unit, .None)?]
+    let files: Vec<DrillFile> = match mode {
+        .Separate => [drill_file(board, unit, .Some(true), .None)?, drill_file(board, unit, .Some(false), .None)?],
+        .Merged => [drill_file(board, unit, .None, .None)?]
     }
+    // Even merged plating must never combine distinct drill depths.
+    let spans: Vec<DrillSpan> = []
+    for h in board.drills {
+        let .Some(s) = h.span else { continue }
+        require(h.plated && s.first < s.last && s.last <= s.back &&
+            (s.first != 0 || s.last != s.back), "invalid partial drill span")?
+        if !spans.is_empty() { require(spans[0].back == s.back, "inconsistent copper stack")? }
+        if !spans.contains(s) { spans.push(s) }
+    }
+    for s in spans { files.push(drill_file(board, unit, .Some(true), .Some(s))?) }
+    move files
 }

@@ -16,6 +16,7 @@ fn describe(a: Item) -> str {
         .Pad => "Pad",
         .Npth => "Non-plated hole",
         .Zone => "Zone",
+        .Graphic => "Copper graphic",
         .Edge => "Edge.Cuts",
         .Silk => "Silkscreen",
         .Footprint => "Footprint",

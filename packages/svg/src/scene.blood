@@ -74,7 +74,11 @@ pub enum Shape {
 }
 
 pub struct Item { pub layer: Layer, pub shape: Shape }
-pub struct Scene { pub items: Vec<Item> = [] }
+pub struct Scene {
+    pub items: Vec<Item> = []
+    // Helpers that expand primitives can reject unsafe inputs before doing arithmetic.
+    invalid: bool = false
+}
 
 pub fn Scene.add(mut s: Scene, layer: Layer, move shape: Shape) {
     s.items.push(Item { layer, shape: move shape })
@@ -147,6 +151,7 @@ pub fn Scene.text(mut s: Scene, layer: Layer, at: Point, value: str, height: i64
 }
 
 pub fn Scene.marker(mut s: Scene, layer: Layer, at: Point, size: i64) {
+    if !valid_point(at) || !valid_nm(size) { s.invalid = true; return }
     let r = size / 2
     let w = std.num.max(size / 10, 1)
     s.polyline(layer, [point(at.x, at.y - r), point(at.x + r, at.y + r), point(at.x - r, at.y + r)], w, true)

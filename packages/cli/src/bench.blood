@@ -17,6 +17,7 @@ fn bench(a: Args) -> str needs { std.sys.Clock, std.sys.Fs }
     let t = std.time.Timer.start()
     let b = pcb.parse_pcb(text)?
     timing(mut out,"PCB parse",t,text.len(),"bytes")
+    check_board_geometry(b)?
     t = std.time.Timer.start()
     timing(mut out,"Gerber",t,bridge_pcb.export_gerbers(b,[])?.len(),"layers")
     t = std.time.Timer.start()
@@ -28,7 +29,7 @@ fn bench(a: Args) -> str needs { std.sys.Clock, std.sys.Fs }
     timing(mut out,"STEP",t,model.len(),"bytes")
     let opts = bridge_pcb.RenderOptions {}
     t = std.time.Timer.start()
-    timing(mut out,"SVG",t,bridge_pcb.render_svg(b,opts)?.len(),"bytes")
+    timing(mut out,"SVG",t,svg.render_svg_checked(bridge_pcb.to_svg_scene(b,opts)?,opts.style)?.len(),"bytes")
     t = std.time.Timer.start()
     timing(mut out,"PNG 1600x1200",t,bridge_pcb.render_png(b,opts)?.len(),"bytes")
     t = std.time.Timer.start()

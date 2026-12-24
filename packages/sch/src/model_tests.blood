@@ -35,12 +35,16 @@ test "symbol library inheritance, graphics, visibility and editable writer" {
     assert write_library(round) == saved
 }
 
-test "pin name visibility follows the schematic format version" {
-    let s = parse("(kicad_sch (version 20240101) (lib_symbols (symbol A (pin_names hide))))")?
+test "pin name and number visibility follows the schematic format version" {
+    let s = parse("(kicad_sch (version 20240101) (lib_symbols (symbol A (pin_names hide) (pin_numbers hide))))")?
     assert write(s).contains("(pin_names (hide yes))")
-    assert parse(write(s))?.lib_symbols[0].pin_names_hidden
+    assert write(s).contains("(pin_numbers (hide yes))")
+    let modern = parse(write(s))?.lib_symbols[0]
+    assert modern.pin_names_hidden && modern.pin_numbers_hidden
     s.version = 20231231
     assert write(s).contains("(pin_names hide)")
+    assert write(s).contains("(pin_numbers hide)")
+    assert parse(write(s))?.lib_symbols[0].pin_numbers_hidden
 }
 
 test "schematic headers, markers, buses, graphics, fields and extension retention" {

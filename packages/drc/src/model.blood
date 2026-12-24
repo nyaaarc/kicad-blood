@@ -3,7 +3,7 @@ namespace drc
 /// One electrically continuous feature per item. Supply one zone per filled
 /// island and one footprint per side, with already transformed outlines.
 @derive(Copy, Eq)
-pub enum Kind { Track, Via, Pad, Npth, Zone, Edge, Silk, Footprint, Keepout }
+pub enum Kind { Track, Via, Pad, Npth, Zone, Graphic, Edge, Silk, Footprint, Keepout }
 
 /// Point + width is a disk. Line + width is a capsule. Area is a filled
 /// polygon, optionally dilated by half the width. Holes are unfilled rings.
@@ -53,6 +53,8 @@ pub struct Item {
     /// Shared nonzero identity for pieces of one footprint, or one set
     /// of board drawings. Leave text independent of compound silk artwork.
     owner: u64 = 0
+    /// Strokes and regions that form one drawing share a nonzero ID.
+    artwork: u64 = 0
     allow_mask_bridges: bool = false
     mask_layers: u64 = 0
     mask_expansion: i64 = 0
@@ -158,7 +160,7 @@ pub fn Shape.anchor(s: Shape) -> geom.Pt {
     }
 }
 
-fn copper(k: Kind) -> bool { k is .Track | .Via | .Pad | .Zone }
+fn copper(k: Kind) -> bool { k is .Track | .Via | .Pad | .Zone | .Graphic }
 
 fn drill_path(i: Item) -> geom.Seg {
     let p = i.shape.anchor()

@@ -174,7 +174,6 @@ test "optional CLI board smoke" {
             let path = std.path.join(dir,entry.name)
             let result = execute(parse_args(["pcb","info",path])?)?
             assert std.json.Value.parse(result)?.get("footprints")?.as_u64().is_some()
-            return
         }
     }
 }

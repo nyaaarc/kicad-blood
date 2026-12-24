@@ -145,14 +145,14 @@ fn zone_items(mut out: drc.DrcBoard, names: Vec<str>, zones: Vec<pcb.Zone>, owne
             if k.pads == "not_allowed" { bans |= drc.BAN_PADS }
             if k.footprints == "not_allowed" { bans |= drc.BAN_FOOTPRINTS }
             for p in z.polygons {
-                let vertices = p.points.vertices.clone()
+                let vertices = contour(p.points)
                 out.items.push(drc.Item { uuid: z.uuid.clone(), kind: .Keepout, owner, layers: mask(names,z.layers),
                     bans, shape: .Area(geom.Poly { vertices: move vertices }) })
             }
             continue
         }
         for p in z.filled_polygons {
-            let vertices = p.points.vertices.clone()
+            let vertices = contour(p.points)
             let layers = if p.layer.is_empty() { mask(names,z.layers) } else { bit(index(names,p.layer)) }
             out.items.push(drc.Item { uuid: z.uuid.clone(), kind: .Zone, net: z.net, layers,
                 shape: .Area(geom.Poly { vertices: move vertices }) })
@@ -315,6 +315,7 @@ fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kic
             layers, ring_layers: annuli(v,names,layers), microvia: v.kind == .Micro, shape: .Point(v.at) })
     }
     zone_items(mut out,names,b.zones,0)
+    for item in move copper_art(b,names) { out.items.push(move item) }
     if !b.vias.is_empty() { drc.resolve_rings(mut out) }
     if !full { return DrcInput { board: move out, rules: move rules } }
     surfaces(mut out,names,b.graphics,identity(),owner+1)

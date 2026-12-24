@@ -7,26 +7,34 @@ test "fixture library and all eight pages round trip" {
     provide { std.sys.Host } {
         let .Some(root) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
         if !std.sys.Fs.exists(root)? { return }
-        let suffix = ".kicad_pro"
-        let base = ""
-        for entry in std.sys.Fs.list(root)? {
-            if entry.name.ends_with(suffix) {
-                base = entry.name[0..entry.name.len() - suffix.len()].clone()
-                break
+        let libs = std.path.join(root, "libs")
+        let has_reference_library = false
+        if std.sys.Fs.exists(libs)? {
+            for entry in std.sys.Fs.list(libs)? {
+                if entry.kind != .File || !entry.name.ends_with(".kicad_sym") { continue }
+                let lib = load_library(std.path.join(libs, entry.name))?
+                let encoded = write_library(lib)
+                let decoded = parse_library(encoded.clone())?
+                assert decoded.symbols.len() == lib.symbols.len()
+                assert write_library(decoded) == encoded
+                if lib.symbols.len() == 38 { has_reference_library = true }
             }
         }
-        if base.is_empty() { return }
-        let file = std.path.join(root, "$base.kicad_sch")
-        let library = std.path.join(root, "libs/${base.replace("-", "_")}.kicad_sym")
-        if std.sys.Fs.exists(file)? && std.sys.Fs.exists(library)? {
-            let lib = load_library(library)?
-            assert lib.symbols.len() == 38
-            let encoded = write_library(lib)
-            let decoded = parse_library(encoded.clone())?
-            assert write_library(decoded) == encoded
+        let suffix = ".kicad_sch"
+        for entry in std.sys.Fs.list(root)? {
+            if entry.kind != .File || !entry.name.ends_with(suffix) { continue }
+            let file = std.path.join(root, entry.name)
+            let sheet = load(file)?
+            let saved = write(sheet)
+            assert write(parse(saved.clone())?) == saved
+            // Keep the exact netlist assertions specific to the benchmark fixture.
+            let base = entry.name[0..entry.name.len() - suffix.len()]
+            let board = std.path.join(root, "$base.kicad_pcb")
+            if sheet.sheets.is_empty() || !saved.contains("H1_I2S_BCLK") { continue }
+            if std.sys.Fs.exists(libs)? { assert has_reference_library }
             // A partial checkout can be missing a child sheet at any depth.
             let project = try { load_project(file)? } catch {
-                std.sys.IoError { kind: .NotFound, .. } => return
+                std.sys.IoError { kind: .NotFound, .. } => continue
                 _ => ?
             }
             assert project.pages.len() == 8
@@ -74,7 +82,6 @@ test "fixture library and all eight pages round trip" {
             assert dig.nodes.len() == 102
             let .Some(clk) = flat.find_net("/H1_I2S_BCLK") else { assert false; return }
             assert clk.nodes.len() == 2 && clk.nodes[0].path != clk.nodes[1].path
-            let board = std.path.join(root, "$base.kicad_pcb")
             if std.sys.Fs.exists(board)? { compare_board(flat, std.sys.Fs.read_text(board)?)? }
         }
     }

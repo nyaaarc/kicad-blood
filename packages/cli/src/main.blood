@@ -62,9 +62,13 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock }
         },
         "sch export svg" | "sch export png" => {
             let s = sch.load(a.input)?
+            check_sheet_geometry(s)?
             let opts = bridge_sch.RenderOptions { height: a.height }
             if a.width > 0 { opts.width = a.width }
-            if a.action == "sch export svg" { std.sys.write_text(a.output,bridge_sch.render_sheet_svg(s,opts)?)? }
+            if a.action == "sch export svg" {
+                let scene = bridge_sch.to_svg_scene(s,opts)?
+                std.sys.write_text(a.output,svg.render_svg_checked(scene,opts.style)?)?
+            }
             else { std.sys.Fs.write(a.output,bridge_sch.render_sheet_png(s,opts)?)? }
         },
         _ => {
@@ -84,10 +88,11 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock }
                     "pcb import ses" => { let _ = bridge_pcb.apply_ses(mut b,std.sys.Fs.read_text(a.session)?)? },
                     "pcb fill-zones" => fill_board(mut b,settings(a)?)?,
                     "pcb route" => {
-                        let opts = routing_rules(b,settings(a)?,.Null)?
-                        let _ = route(mut b,opts)?
+                        let project = settings(a)?
+                        let opts = routing_rules(b,project,.Null)?
+                        let _ = route(mut b,opts,project)?
                     },
-                    _ => { export_board(b,a)?; return "" },
+                    _ => { export_board(b,a,Live { board_path: a.input.clone() })?; return "" },
                 }
                 save_board(b,a.output)?
             }
@@ -96,8 +101,8 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock }
     ""
 }
 
-fn route(mut b: pcb.Board, opts: router.Rules) -> u64 fails { Problem, std.Overflow } {
-    let .Some(solution) = bridge_pcb.autoroute_board(mut b,opts)? else { fail Problem { message: "Invalid routing grid or outline" } }
+fn route(mut b: pcb.Board, opts: router.Rules, project: Option<kicad_pro.Project>) -> u64 fails { Problem, std.Overflow } {
+    let .Some(solution) = bridge_pcb.autoroute_board_with_project(mut b,opts,project)? else { fail Problem { message: "Invalid routing grid or outline" } }
     if !solution.audit.clean() { fail Problem { message: "Incomplete or invalid route, board unchanged" } }
     solution.routes.len()
 }
@@ -126,7 +131,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         kicad_pro.RuleError { offset, message } => "Rule error at $offset: $message",
         gerber.Invalid { reason } => reason.clone(),
         std.Overflow { .. } => "Numeric overflow",
-        svg.InvalidSize {} => "Invalid raster size (maximum 64 megapixels)",
+        svg.InvalidSize {} => "Invalid render geometry or raster size (maximum 64 megapixels)",
     }
     std.sys.Stdio.eprintln("${a.action}: $error")
     1

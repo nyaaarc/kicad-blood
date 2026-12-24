@@ -30,12 +30,15 @@ fn open_project(path: str) -> Live needs { std.sys.Fs, std.sys.Random }
     if path.ends_with(".kicad_pcb") || std.sys.Fs.exists("$base.kicad_pcb")? {
         s.board_path = "$base.kicad_pcb"
         let board = pcb.parse_pcb(std.sys.Fs.read_text(s.board_path)?)?
+        check_board_geometry(board)?
         ensure_ids(mut board)?
         s.current = .Some(Snapshot { board: move board })
     }
     if path.ends_with(".kicad_sch") || std.sys.Fs.exists("$base.kicad_sch")? {
         s.sheet_path = "$base.kicad_sch"
-        s.sheets = .Some(sch.load_project(s.sheet_path)?)
+        let project = sch.load_project(s.sheet_path)?
+        for page in project.pages { check_sheet_geometry(page.schematic)? }
+        s.sheets = .Some(move project)
     }
     if s.current.is_none() && s.sheets.is_none() { fail Problem { message: "No board or schematic for $path" } }
     move s
@@ -67,7 +70,7 @@ fn autoroute(mut b: pcb.Board, args: std.json.Value, project: Option<kicad_pro.P
     if !filter.is_empty() && net.is_none() { fail Problem { message: "Unknown net $filter" } }
     let nt = b.segments.len()
     let nv = b.vias.len()
-    let _ = route(mut b,rules)?
+    let _ = route(mut b,rules,project)?
     let i = 0u64
     b.segments.retain { t => i += 1; i <= nt || filter.is_empty() || net == .Some(t.net) }
     i = 0
@@ -116,6 +119,7 @@ fn modify(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
         _ => edit_items(mut draft.board,s.board_path,cmd)?,
     }
     if cmd.name == "DeleteItems" { draft.selection.retain { id => has_id(draft.board,id) } }
+    check_board_geometry(draft.board)?
     publish(mut s,move draft)
     move result
 }
@@ -132,7 +136,8 @@ fn export_tool(s: Live, b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value ne
         layers: strings(cmd.args,"layers") }
     if (cmd.args.get("dpi") ?? .Null).as_u64() is .Some(dpi) {
         let opts = render_options(a)?
-        let bounds = bridge_pcb.to_svg_scene(b,opts)?.view_box(opts.style)
+        check_board_geometry(b)?
+        let bounds = bridge_pcb.to_svg_scene(b,opts)?.checked_view_box(opts.style)?
         let scale = dpi.to_f64()/25400000.0
         let w = (bounds.width.to_f64()*scale).ceil()
         let h = (bounds.height.to_f64()*scale).ceil()
@@ -140,7 +145,7 @@ fn export_tool(s: Live, b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value ne
         a.width = w.to_u64()
         a.height = h.to_u64()
     }
-    export_board(b,a)?
+    export_board(b,a,s)?
     pair("output",.Str(a.output))
 }
 
@@ -205,6 +210,7 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
         "RevertDocument" => {
             if s.board_path.is_empty() { fail Problem { message: "No active board" } }
             let board = pcb.parse_pcb(std.sys.Fs.read_text(s.board_path)?)?
+            check_board_geometry(board)?
             ensure_ids(mut board)?
             publish(mut s,Snapshot { board: move board })
             return std.json.object().finish()

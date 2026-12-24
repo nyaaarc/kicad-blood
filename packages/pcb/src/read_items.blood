@@ -22,6 +22,8 @@ fn read_fill(d: sexpr.Document, id: u64) -> Fill fails { std.Malformed, std.Over
             "yes" => f.enabled = true,
             "no" => f.enabled = false,
             "mode" => f.mode = first(d, i)?,
+            "hatch_thickness" => f.hatch_thickness = .Some(nm(d, i, 1)?),
+            "hatch_gap" => f.hatch_gap = .Some(nm(d, i, 1)?),
             "smoothing" => f.smoothing = first(d, i)?,
             "thermal_gap" => f.thermal_gap = .Some(nm(d, i, 1)?),
             "thermal_bridge_width" => f.thermal_bridge_width = .Some(nm(d, i, 1)?),
@@ -108,6 +110,11 @@ fn read_graphic(d: sexpr.Document, id: u64, kind: GraphicKind) -> Graphic fails 
                 g.layer = first(d, i)?
                 g.knockout = scalar(d, i, 2) && value(d, i, 2)? == "knockout"
             },
+            "net" => {
+                g.named_net = d.node(required(d, i, 1)?).kind == .Quoted
+                if g.named_net { g.net_name = first(d, i)? }
+                else { g.net = integer(d, i)? }
+            },
             "unlocked" => g.unlocked = flag(d, i)?,
             "angle" if kind == .TextBox => g.rotation = real(d, i, 1)?,
             "uuid" | "tstamp" => g.uuid = first(d, i)?,
@@ -188,7 +195,32 @@ fn read_drill(d: sexpr.Document, id: u64) -> Drill fails { std.Malformed, std.Ov
     move drill
 }
 
-fn read_pad(d: sexpr.Document, id: u64, parent_rotation: f64) -> Pad fails { std.Malformed, std.Overflow } {
+// Fail at the source record, before any consumer can silently substitute
+// the default land for an unsupported layer-specific shape.
+fn unsupported_land(d: sexpr.Document, id: u64, message: str) -> sexpr.SyntaxError {
+    let offset = d.node(id).start
+    let line = 1u64
+    let column = 1u64
+    let cr = false
+    for ch in d.lossless()[0..offset].chars() {
+        if ch == 13 || ch == 10 {
+            if ch != 10 || !cr { line += 1 }
+            column = 1
+        } else { column += 1 }
+        cr = ch == 13
+    }
+    sexpr.SyntaxError { offset, line, column, message: message.clone() }
+}
+
+fn uniform_stack(d: sexpr.Document, id: u64) -> str fails { sexpr.SyntaxError, std.Malformed } {
+    for i in fields(d,id,1) {
+        if d.has_head(i,"mode") && first(d,i)? == "normal" { continue }
+        fail unsupported_land(d,i,"Unsupported per-layer padstack geometry on pad or via")
+    }
+    d.raw(id).to_owned()
+}
+
+fn read_pad(d: sexpr.Document, id: u64, parent_rotation: f64) -> Pad fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
     let kind: PadKind = match value(d, id, 2)? {
         "smd" => .Smd, "thru_hole" => .ThruHole, "np_thru_hole" => .NpThruHole,
         "connect" => .Connect, _ => fail std.Malformed { at: d.node(id).start },
@@ -215,6 +247,8 @@ fn read_pad(d: sexpr.Document, id: u64, parent_rotation: f64) -> Pad fails { std
             },
             "uuid" | "tstamp" => p.uuid = first(d, i)?,
             "zone_connect" => p.zone_connect = .Some(integer(d, i)?),
+            "padstack" => p.extra.push(uniform_stack(d,i)?),
+            "chamfer" => fail unsupported_land(d,i,"Unsupported chamfered pad corners"),
             "roundrect_rratio" => p.roundrect_rratio = .Some(real(d, i, 1)?),
             "solder_paste_margin_ratio" | "solder_paste_ratio" => p.solder_paste_margin_ratio = .Some(real(d, i, 1)?),
             "clearance" => p.clearance = .Some(nm(d, i, 1)?),
@@ -242,7 +276,7 @@ fn read_model(d: sexpr.Document, id: u64) -> Model fails { std.Malformed, std.Ov
     move m
 }
 
-fn read_footprint(d: sexpr.Document, id: u64) -> Footprint fails { std.Malformed, std.Overflow } {
+fn read_footprint(d: sexpr.Document, id: u64) -> Footprint fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
     let f = Footprint { library_link: first(d, id)? }
     if d.find_child(id, "at") is .Some(i) { f.at = point(d, i)?; f.rotation = angle(d, i)? }
     for i in fields(d, id, 2) {
@@ -275,7 +309,7 @@ fn read_footprint(d: sexpr.Document, id: u64) -> Footprint fails { std.Malformed
     move f
 }
 
-pub fn footprint_from_sexpr(d: sexpr.Document) -> Footprint fails { std.Malformed, std.Overflow } {
+pub fn footprint_from_sexpr(d: sexpr.Document) -> Footprint fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
     if !d.has_head(0, "footprint") { fail std.Malformed { at: d.node(0).start } }
     read_footprint(d, 0)?
 }

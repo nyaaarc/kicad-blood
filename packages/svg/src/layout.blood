@@ -23,9 +23,18 @@ priv fn Bounds.include(mut b: Bounds, p: Point, dx: i64, dy: i64) {
     }
 }
 
-priv fn text_width(value: str, height: i64) -> i64 {
-    let count = 0i64
-    for _ in value.chars() { count += 1 }
+// Reserve headroom for rotated bounds, strokes, margins and mirroring.
+pub const MAX_NM: i64 = 10000000000000
+
+pub fn valid_nm(n: i64) -> bool { n >= -MAX_NM && n <= MAX_NM }
+
+fn valid_point(p: Point) -> bool { valid_nm(p.x) && valid_nm(p.y) }
+
+fn text_width(value: str, height: i64) -> i64 {
+    if height <= 0 { return 0 }
+    if !valid_nm(height) { return MAX_NM + 1 }
+    let count = std.text.char_count(value).to_i64()
+    if count > MAX_NM * 7 / (6 * height) { return MAX_NM + 1 }
     (count * 6 * height + 6) / 7
 }
 
@@ -44,18 +53,22 @@ priv fn arc_point(a: Arc, degrees: f64) -> Point {
           a.center.y + std.f64.round(a.radius.to_f64() * sn).to_i64())
 }
 
-priv fn Bounds.add(mut b: Bounds, shape: Shape) {
+priv fn Bounds.add(mut b: Bounds, shape: Shape) fails { InvalidSize } {
     match shape {
         .Line { a, b: end, width } => {
+            if !valid_point(a) || !valid_point(end) || !valid_nm(width) { fail InvalidSize {} }
             let r = (width + 1) / 2
             b.include(a, r, r)
             b.include(end, r, r)
         },
         .Circle { center, radius, stroke } => {
+            if !valid_point(center) || !valid_nm(radius) || !valid_nm(stroke) { fail InvalidSize {} }
             let r = radius + (stroke + 1) / 2
             b.include(center, r, r)
         },
         .Box(rect) => {
+            if !valid_point(rect.center) || !valid_nm(rect.width) || !valid_nm(rect.height) ||
+                !valid_nm(rect.radius) || !valid_nm(rect.stroke) || !rect.rotation.is_finite() { fail InvalidSize {} }
             let (sn, cs) = trig(rect.rotation)
             let x = rect.width.to_f64() / 2.0 - rect.radius.to_f64()
             let y = rect.height.to_f64() / 2.0 - rect.radius.to_f64()
@@ -64,6 +77,8 @@ priv fn Bounds.add(mut b: Bounds, shape: Shape) {
                                   std.f64.ceil(x * sn.abs() + y * cs.abs() + r).to_i64())
         },
         .Arc(a) => {
+            if !valid_point(a.center) || !valid_nm(a.radius) || !valid_nm(a.width) ||
+                !a.start.is_finite() || !a.sweep.is_finite() || !(a.start + a.sweep).is_finite() { fail InvalidSize {} }
             let r = (a.width + 1) / 2
             b.include(arc_point(a, a.start), r, r)
             b.include(arc_point(a, a.start + a.sweep), r, r)
@@ -77,12 +92,18 @@ priv fn Bounds.add(mut b: Bounds, shape: Shape) {
         },
         .Polygon { rings } => {
             for ring in rings {
-                if ring.len() >= 3 { for p in ring { b.include(p, 0, 0) } }
+                if ring.len() < 3 { continue }
+                for p in ring {
+                    if !valid_point(p) { fail InvalidSize {} }
+                    b.include(p, 0, 0)
+                }
             }
         },
         .Text { at, value, height, rotation } => {
+            let width = text_width(value, height)
+            if !valid_point(at) || !valid_nm(height) || !valid_nm(width) || !rotation.is_finite() { fail InvalidSize {} }
             let (sn, cs) = trig(rotation)
-            let w = text_width(value, height).to_f64()
+            let w = width.to_f64()
             for x in [0.0f64, w] {
                 for y in [0.0f64, height.to_f64()] {
                     let dx = x * cs - y * sn
@@ -95,10 +116,16 @@ priv fn Bounds.add(mut b: Bounds, shape: Shape) {
     }
 }
 
+/// The legacy interface returns a zero-size box for invalid geometry.
 pub fn Scene.view_box(s: Scene, options: Options) -> ViewBox {
+    s.checked_view_box(options) ?? ViewBox { x: 0, y: 0, width: 0, height: 0 }
+}
+
+pub fn Scene.checked_view_box(s: Scene, options: Options) -> ViewBox fails { InvalidSize } {
+    if s.invalid || !valid_nm(options.margin) { fail InvalidSize {} }
     let b = Bounds {}
     for item in s.items {
-        if options.visible(item.layer) { b.add(item.shape) }
+        if options.visible(item.layer) { b.add(item.shape)? }
     }
     let m = std.num.max(0, options.margin)
     ViewBox { x: b.left - m, y: b.top - m, width: std.num.max(1, b.right - b.left) + m * 2,

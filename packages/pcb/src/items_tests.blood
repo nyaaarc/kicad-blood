@@ -127,3 +127,17 @@ test "zone layer sets always use the plural field" {
     let again = parse_pcb(text)?
     for i in 0..4u64 { assert again.zones[i].layers == b.zones[i].layers }
 }
+
+test "reject unsupported layer-specific lands and chamfer corners before flattening" {
+    for item in [
+        r#"(footprint "X" (pad "1" thru_hole circle (size 1 1) (layers "*.Cu")
+            (padstack (mode custom) (layer "B.Cu" (shape circle) (size 4 4)))))"#,
+        r#"(via (at 1 2) (size 1) (drill 0.3) (padstack (mode front_inner_back) (layer "B.Cu" (size 4))))"#,
+        r#"(footprint "X" (pad "1" smd roundrect (size 1 1) (chamfer_ratio 0.2) (chamfer top_left)))"#,
+    ] {
+        let board: Option<Board> = try parse_pcb("(kicad_pcb $item)")
+        assert board.is_none()
+    }
+    let b = parse_pcb("(kicad_pcb (via (size 1) (drill 0.3) (padstack (mode normal))))")?
+    assert write_pcb(b)?.contains("(padstack (mode normal))")
+}

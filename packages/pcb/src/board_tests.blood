@@ -1,6 +1,6 @@
 namespace pcb
 
-fn verify_kvm(b: Board) needs { std.r#test.Asserts } fails { std.Overflow } {
+fn verify_fixture(b: Board) needs { std.r#test.Asserts } fails { std.Overflow } {
     assert b.version == 20241229 && b.generator == "pcbnew" && b.generator_version == "9.0"
     assert b.general.thickness == 1600000 && !b.general.legacy_teardrops
     assert !b.title_block.title.is_empty() && !b.title_block.rev.is_empty()
@@ -45,16 +45,19 @@ fn verify_kvm(b: Board) needs { std.r#test.Asserts } fails { std.Overflow } {
     assert pours == 100 && keepouts == 22
 }
 
-test "custom-kvm real board integration and round trip" {
+test "real board integration and round trip" {
     let empty = write_pcb(parse_pcb("(kicad_pcb)")?)?
     assert write_pcb(parse_pcb(empty)?)? == empty
 
     provide { std.sys.Host } {
         let .Some(root) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
-        let path = std.path.join(root, "custom-kvm.kicad_pcb")
-        if !std.sys.Fs.exists(path)? { return }
+        let path = for entry in std.sys.Fs.list(root)? {
+            if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".kicad_pcb") {
+                break std.path.join(root, entry.name)
+            }
+        } else { assert false; return }
         let b = parse_pcb(std.sys.Fs.read_text(path)?)?
-        verify_kvm(b)?
+        verify_fixture(b)?
         let output = write_pcb(b)?
         let doc = sexpr.parse(output.clone())?
         assert doc.find_all(0, "xy").len() == 96561
@@ -63,7 +66,7 @@ test "custom-kvm real board integration and round trip" {
         assert doc.find_all(0, "effects").len() == 1869
         assert doc.find_all(0, "pinfunction").len() == 515
         let again = from_sexpr(doc)?
-        verify_kvm(again)?
+        verify_fixture(again)?
         assert write_pcb(again)? == output
     }
 }

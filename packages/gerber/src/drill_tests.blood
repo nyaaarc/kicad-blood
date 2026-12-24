@@ -35,3 +35,18 @@ test "merged inch drill map shares tools across plating" {
     assert files[0].tools[1].slots == 2
     assert files[0].tools[1].plated == 2
 }
+
+test "buried and back blind holes stay separate in both plating modes" {
+    let b = holes()
+    for last in [2u64,3u64,2u64] {
+        b.drills.push(FabDrillHole { start: pt(5000000,6000000), diameter: 200000, plated: true,
+            span: .Some(DrillSpan { first: 1, last, back: 3 }) })
+    }
+    for mode in [DrillMode.Separate,DrillMode.Merged] {
+        let files = generate_excellon(b,.Mm,mode)?
+        let i = if mode is .Separate { 2u64 } else { 1u64 }
+        assert files.len() == i+2 && !files[0].text.contains("X5.000Y-6.000")
+        assert files[i].name == "board-In1_Cu-In2_Cu.drl" && files[i].stats.hits == 2
+        assert files[i+1].name == "board-In1_Cu-B_Cu.drl" && files[i+1].stats.hits == 1
+    }
+}

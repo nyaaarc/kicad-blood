@@ -2,17 +2,19 @@ namespace bridge_pcb
 
 fn fixture_base() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let .Some(dir) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return .None }
-    let base = std.path.join(dir,"custom-kvm")
-    if !std.sys.Fs.exists("$base.kicad_pcb")? { return .None }
-    .Some(move base)
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != std.sys.FileKind.File || !entry.name.ends_with(".kicad_pcb") { continue }
+        let base = std.path.join(dir,entry.name[0..entry.name.len()-".kicad_pcb".len()].clone())
+        if std.sys.Fs.exists("$base.kicad_pro")? { return .Some(move base) }
+    }
+    .None
 }
 
-test "custom-kvm real board and project DRC" {
+test "real board and project DRC" {
     let small = fixture()?
     assert run_drc(small,.None,.None)?.summary.unconnected == 1
     provide { std.sys.Host } {
         let .Some(base) = fixture_base()? else { return }
-        if !std.sys.Fs.exists("$base.kicad_pro")? { return }
         let parse_timer = std.time.Timer.start()
         let b = pcb.parse_pcb(std.sys.Fs.read_text("$base.kicad_pcb")?)?
         let p = kicad_pro.parse(std.sys.Fs.read_text("$base.kicad_pro")?)?
@@ -31,7 +33,7 @@ test "custom-kvm real board and project DRC" {
     }
 }
 
-test "custom-kvm fabrication and assembly" {
+test "fabrication and assembly" {
     assert to_placements(fixture()?).len() == 2
     provide { std.sys.Host } {
         let .Some(base) = fixture_base()? else { return }
@@ -78,7 +80,7 @@ test "custom-kvm fabrication and assembly" {
 }
 
 
-test "custom-kvm vector raster and full GUI mesh" {
+test "vector raster and full GUI mesh" {
     assert render_svg(fixture()?,RenderOptions {})?.contains("<svg")
     provide { std.sys.Host } {
         let .Some(base) = fixture_base()? else { return }
@@ -137,17 +139,33 @@ test "bridge preserves a concave courtyard assembled from unordered strokes" {
     assert report.violations.len() == 1 && report.violations[0].code == "courtyards_overlap"
 }
 
+fn ground_area(b: pcb.Board) -> f64 fails { std.Overflow } {
+    let area = 0.0
+    for z in b.zones {
+        if z.keepout.is_some() || net_name(b,z.net) != "GND" { continue }
+        for p in z.filled_polygons {
+            if p.layer != "B.Cu" && !(p.layer.is_empty() && on(z.layers,"B.Cu")) { continue }
+            let .Some(twice) = zr(p.points.vertices,identity()).area2().as_i64() else { fail std.Overflow {} }
+            area += twice.to_f64().abs()/2000000000000.0
+        }
+    }
+    area
+}
+
 test "project-aware refill leaves the routed fixture connected and DRC clean" {
     provide { std.sys.Host } {
         let .Some(base) = fixture_base()? else { return }
-        if !std.sys.Fs.exists("$base.kicad_pro")? { return }
         let b = pcb.parse_pcb(std.sys.Fs.read_text("$base.kicad_pcb")?)?
         let p = kicad_pro.parse(std.sys.Fs.read_text("$base.kicad_pro")?)?
         let timer = std.time.Timer.start()
+        let saved = ground_area(b)?
         let islands = refill_zones_with_project(mut b,.Some(p.clone()))?
         std.sys.Stdio.eprintln("Refill ${timer.elapsed_ns()} ns, $islands islands")
         let report = run_drc(b,.Some(move p),.None)?
         std.sys.Stdio.eprintln("After refill ${report.summary.errors} errors, ${report.summary.unconnected} unconnected")
+        let refilled = ground_area(b)?
+        std.sys.Stdio.eprintln("B.Cu GND area in mm2, saved $saved, refilled $refilled")
+        assert saved > 0.0 && (refilled-saved).abs() <= 0.05*saved
         assert islands > 0 && report.summary.errors == 0
         assert report.summary.unconnected == 0 && compute_ratsnest(b)?.wires.is_empty()
     }

@@ -85,3 +85,33 @@ test "CLI and MCP inherit zone clearance without changing zone settings and reje
         }
     }
 }
+
+test "CLI and MCP route around the project NPTH clearance" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            // The straight track clears the normal 0.2 mm gap but violates the 0.8 mm hole gap.
+            let b = pcb.parse_pcb(BOARD)?
+            let center = geom.Pt { x: 5000000, y: 4750000 }
+            let size = geom.Pt { x: 500000, y: 500000 }
+            b.footprints.push(pcb.Footprint { library_link: "Hole", layer: "F.Cu", at: center,
+                pads: [pcb.Pad { number: "", kind: .NpThruHole, shape: .Circle, at: pcb.ORIGIN,
+                    size, drill: .Some(pcb.Drill { size }), layers: ["*.Cu","*.Mask"] }] })
+            save_board(b,"demo.kicad_pcb")?
+            std.sys.write_text("demo.kicad_pro",r#"{"board":{"design_settings":{"rules":{"min_clearance":0.2,"min_hole_clearance":0.8}}}}"#)?
+            let _ = execute(parse_args(["pcb","route","demo.kicad_pcb"])?)?
+            let s = Live {}
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pro"}"#)?
+            let _ = tool(mut m,mut s,"autoroute","{}")?
+            let _ = tool(mut m,mut s,"save_project","{}")?
+            for path in ["demo-routed.kicad_pcb","demo.kicad_pcb"] {
+                let routed = pcb.parse_pcb(std.sys.Fs.read_text(path)?)?
+                assert !routed.segments.is_empty()
+                for t in routed.segments {
+                    let distance = geom.point_segment_distance2(center,geom.Seg { a: t.start, b: t.end })
+                    assert distance.meets_clearance(250000+t.width.to_u64()/2+800000)
+                }
+            }
+        }
+    }
+}

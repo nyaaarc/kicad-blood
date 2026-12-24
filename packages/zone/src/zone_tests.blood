@@ -127,7 +127,82 @@ test "board edge and foreign copper are subtracted on the correct layer" {
     assert !m.contains(pt(0, 2400))
     assert m.contains(pt(0, 2600))
     assert !m.contains(pt(6800, 6000))
-    assert !m.contains(pt(-4600, 5100))
+    assert !m.contains(pt(-5001, 5100))
+    assert m.contains(pt(-4999, 5100))
+}
+
+test "keepout boundaries are independent of copper clearance to the nanometer" {
+    let keepout = rect(2000000, 3000000, 6000000, 5000000)
+    let obs: Vec<Obstacle> = [Obstacle { feature: .Keepout(keepout.clone()), clearance: 300000 }]
+    let z = Zone { outline: rect(0, 0, 8000000, 8000000), layer: 0, net: 1 }
+    let expected = difference(z.outline, keepout)
+    for gap in [200000i64, 500000i64, 1000000i64] {
+        z.clearance = gap
+        let copper = fill(z, obs)
+        assert copper.polys.len() == 1 && copper.polys[0].holes.len() == 1
+        assert copper.polys[0].holes[0].bbox() == keepout.bbox()
+        assert copper.area2().as_i64() == .Some(112000000000000)
+        assert boolean(copper, expected, .Xor).polys.is_empty()
+        assert copper.contains(pt(1999999, 4000000))
+        assert !copper.contains(pt(2000001, 4000000))
+    }
+}
+
+test "narrow passage between keepouts keeps the far side of a grounded pour" {
+    let z = Zone { outline: rect(0, 0, 10000000, 10000000), layer: 0, net: 1,
+        clearance: 500000, min_thickness: 200000, islands: .Always }
+    let obs: Vec<Obstacle> = [
+        Obstacle { feature: .Keepout(rect(4000000, 0, 6000000, 4800000)) },
+        Obstacle { feature: .Keepout(rect(4000000, 5200000, 6000000, 10000000)) },
+        Obstacle { feature: .Via { center: pt(1000000, 5000000), diameter: 500000 }, net: 1 },
+    ]
+    let copper = fill(z, obs)
+    assert copper.polys.len() == 1
+    assert copper.contains(pt(5000000, 5000000))
+    assert copper.contains(pt(9000000, 5000000))
+}
+
+test "pad overrides give exact solid, spoke and isolated overlap on one pour" {
+    let z = Zone { outline: rect(-10000000, -5000000, 10000000, 5000000), layer: 0, net: 1,
+        clearance: 200000, connection: .None, thermal_gap: 500000, spoke_width: 400000 }
+    let pad = Pad { center: pt(0, 0), shape: .Rect, width: 2000000, height: 2000000 }
+    let solid = Pad { center: pt(-5000000, 0), zone_connect: .Some(.Solid), ..pad }
+    let thermal = Pad { zone_connect: .Some(.Thermal), ..pad }
+    let isolated = Pad { center: pt(5000000, 0), zone_connect: .Some(.None), ..pad }
+    let obs: Vec<Obstacle> = [
+        Obstacle { feature: .Land(solid), net: 1 },
+        Obstacle { feature: .Land(thermal), net: 1 },
+        Obstacle { feature: .Land(isolated), net: 1 },
+    ]
+    for style in [Connection.None, Connection.Solid, Connection.Thermal] {
+        z.connection = style
+        let copper = fill(z, obs)
+        assert intersection(copper, pad_clearance(solid, 0)).area2().as_i64() == .Some(8000000000000)
+        // Two 2 x 0.4 mm strips share a 0.4 x 0.4 mm center, covering 36%.
+        let contact = intersection(copper, pad_clearance(thermal, 0))
+        assert contact.area2().as_i64() == .Some(2880000000000)
+        let spokes = union(rect(-1000000, -200000, 1000000, 200000), rect(-200000, -1000000, 200000, 1000000))
+        assert boolean(contact, spokes, .Xor).polys.is_empty()
+        assert copper.contains(pt(1499999, 199999))
+        assert !copper.contains(pt(1499999, 200001))
+        assert copper.contains(pt(1500001, 200001))
+        assert intersection(copper, pad_clearance(isolated, z.clearance)).polys.is_empty()
+        assert copper.contains(pt(6200001, 0))
+    }
+    let foreign: Vec<Obstacle> = [Obstacle { feature: .Land(solid), net: 2 }]
+    assert intersection(fill(z, foreign), pad_clearance(solid, z.clearance)).polys.is_empty()
+}
+
+test "thermal spokes cross the tangent envelope of a rotated pad" {
+    let z = Zone { outline: rect(-5000000, -5000000, 5000000, 5000000), layer: 0, net: 1,
+        thermal_gap: 500000, spoke_width: 100000, islands: .Always }
+    let pad = Pad { center: pt(0, 0), shape: .Circle, degrees: 3.75,
+        width: 2000000, height: 2000000, zone_connect: .Some(.Thermal) }
+    let obs: Vec<Obstacle> = [Obstacle { feature: .Land(pad), net: 1 }]
+    let copper = fill(z, obs)
+    assert copper.polys.len() == 1
+    assert copper.contains(pt(1501000, 0))
+    assert copper.contains(pt(4000000, 0))
 }
 
 test "solid, none, orthogonal and diagonal thermal connections" {
@@ -188,6 +263,42 @@ test "higher priority zones win independent of list order" {
     let reversed = fill_zones(zones, [])
     assert reversed[0].area2() == results[1].area2()
     assert reversed[1].area2() == results[0].area2()
+}
+
+test "hatched zone grid clips to the same valid region as solid fill" {
+    let z = Zone { outline: rect(0, 0, 10000000, 10000000), layer: 0, net: 1, clearance: 500000 }
+    let obs: Vec<Obstacle> = [Obstacle { feature: .Keepout(rect(4000000, 0, 5000000, 1000000)) }]
+    let solid = fill(z, obs)
+    z.hatch = .Some(Hatch { width: 1000000, gap: 3000000 })
+    let zones: Vec<Zone> = [move z]
+    let result = fill_zones(zones, obs)
+    let mesh: view ZMultiPoly = result[0]
+    // Three strips in each direction, minus nine crossings and a 1 mm² notch.
+    assert mesh.area2().as_i64() == .Some(100000000000000)
+    assert mesh.area2().compare(solid.area2()) < 0
+    assert difference(mesh, solid).polys.is_empty()
+    assert !mesh.contains(pt(4500000, 500000))
+    for x in [500000i64, 4500000i64, 8500000i64] {
+        assert mesh.contains(pt(x, 2500000))
+        assert mesh.contains(pt(2500000, x))
+    }
+    assert !mesh.contains(pt(2500000, 2500000))
+    assert !mesh.contains(pt(6500000, 6500000))
+}
+
+test "a solid pad inside a hatch cell connects without flooding the cell" {
+    let z = Zone { outline: rect(0, 0, 9000000, 9000000), layer: 0, net: 1,
+        hatch: .Some(Hatch { width: 1000000, gap: 7000000 }), islands: .Always }
+    let pad = Pad { center: pt(4500000, 4500000), shape: .Rect, width: 2000000, height: 2000000 }
+    let obs: Vec<Obstacle> = [Obstacle { feature: .Land(pad), net: 1 }]
+    let mesh = fill(z, obs)
+    assert mesh.polys.len() == 1
+    assert difference(pad_clearance(pad, 0), mesh).polys.is_empty()
+    assert mesh.contains(pt(4500000, 2000000))
+    assert mesh.contains(pt(2000000, 4500000))
+    assert !mesh.contains(pt(2000000, 2000000))
+    assert !mesh.contains(pt(7000000, 7000000))
+    assert mesh.area2().compare(z.outline.area2()) < 0
 }
 
 test "hatch gap and minimum thickness" {

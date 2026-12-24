@@ -114,6 +114,29 @@ fn loop_points(l: pcb.OutlineLoop) -> Vec<geom.Pt> {
     for e in l.edges { edge_points(mut points,e) }
     move points
 }
+// KiCad interleaves arcs at vertex indices. A full contour may have
+// no xy records, and adjacent arcs often share an endpoint.
+fn contour(data: pcb.Points) -> Vec<geom.Pt> {
+    if data.inserts.is_empty() { return data.vertices.clone() }
+    let points: Vec<geom.Pt> = []
+    let j = 0u64
+    for i in 0..=data.vertices.len() {
+        while j < data.inserts.len() && data.inserts[j].index == i {
+            if data.inserts[j].arc is .Some(a) {
+                if points.is_empty() || points[points.len()-1] != a.start { points.push(a.start) }
+                if curve(a.start,a.mid,a.end) is .Some(c) { sample(mut points,c) }
+                points.push(a.end)
+            }
+            j += 1
+        }
+        if i < data.vertices.len() && (points.is_empty() || points[points.len()-1] != data.vertices[i]) {
+            points.push(data.vertices[i])
+        }
+    }
+    if points.len() > 1 && points[0] == points[points.len()-1] { let _ = points.pop() ?? pcb.ORIGIN }
+    move points
+}
+
 fn path(g: pcb.Graphic, t: pcb.Placement) -> Vec<geom.Pt> {
     let p: Vec<geom.Pt> = []
     match g.kind {
@@ -125,7 +148,29 @@ fn path(g: pcb.Graphic, t: pcb.Placement) -> Vec<geom.Pt> {
             return move p
         },
         .Circle => edge_points(mut p,pcb.Edge { kind: .Circle, center: world(t,g.center), start: world(t,g.end), end: world(t,g.end) }),
-        .Poly => { for v in g.points.vertices { p.push(world(t,v)) } },
+        .Poly => { for v in contour(g.points) { p.push(world(t,v)) } },
+        .Curve => {
+            let v = g.points.vertices
+            if v.len() != 4 { return [] }
+            for i in 0u64..=128 {
+                let u = i.to_f64()/128.0
+                let s = 1.0-u
+                let weights = [s*s*s,3.0*s*s*u,3.0*s*u*u,u*u*u]
+                let x = 0.0
+                let y = 0.0
+                for j in 0u64..4 {
+                    x += weights[j]*v[j].x.to_f64()
+                    y += weights[j]*v[j].y.to_f64()
+                }
+                p.push(world(t,pt(x.round().to_i64(),y.round().to_i64())))
+            }
+            return move p
+        },
+        .TextBox => {
+            if g.points.vertices.is_empty() { p = corners(t,g.start,g.end) }
+            else { for v in contour(g.points) { p.push(world(t,v)) } }
+        },
+        .Dimension => return [world(t,v) for v in contour(g.points)],
         _ => return [],
     }
     if !p.is_empty() { let first = p[0]; p.push(first) }

@@ -13,6 +13,8 @@ pub struct Pad {
     pub height: i64
     pub shape: PadShape
     pub degrees: f64 = 0.0
+    /// Absent inherits the zone style. Some(.None) isolates a same-net pad.
+    pub zone_connect: Option<Connection> = .None
 }
 
 @derive(Copy)

@@ -3,7 +3,7 @@ namespace bridge_pcb
 fn selector(b: pcb.Board, item: drc.Item, layer: str) -> kicad_pro.Item {
     let kind = match item.kind {
         .Track => "Track", .Via => "Via", .Pad | .Npth => "Pad", .Zone => "Zone",
-        .Footprint => "Footprint", .Keepout => "RuleArea", .Silk | .Edge => "Graphic",
+        .Footprint => "Footprint", .Keepout => "RuleArea", .Silk | .Edge | .Graphic => "Graphic",
     }
     let query = kicad_pro.Item { net: net_name(b,item.net), netclass: item.netclass.clone(),
         layer: layer.clone(), item_type: kind }
@@ -67,5 +67,5 @@ fn item_rules(mut out: drc.DrcBoard, b: pcb.Board, names: Vec<str>, rules: drc.D
 }
 
 fn physical_item(item: drc.Item) -> bool {
-    item.kind is .Track | .Pad | .Npth | .Zone | .Via
+    item.kind is .Track | .Pad | .Npth | .Zone | .Via | .Graphic
 }

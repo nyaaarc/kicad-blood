@@ -131,3 +131,32 @@ test "fab masks, full copper arcs, courtyard, silk and drilled pad layers" {
         assert f.pixel(90, 60) != colors[i]
     }
 }
+
+test "SVG and PNG fail cleanly on extreme track and pad coordinates" {
+    // 5e12 mm converted to the nanometres supplied by the board bridge.
+    let far = 5000000000000000000i64
+    let track = Scene {}
+    track.track(.Top, point(-far, 0), point(far, 0), 200000)
+    let pad = Scene {}
+    pad.pad(Pad { center: point(far, 0), width: 600000, height: 600000 })
+    for s in [move track, move pad] {
+        assert (try s.checked_view_box(Options {})).is_err()
+        assert (try render_svg_checked(s, Options {})).is_err()
+        assert render_svg(s, Options {}).is_empty()
+        assert (try render_png(s, Options {}, 64, 64)).is_err()
+    }
+}
+
+test "geometry guards run before bounds, mirroring and text arithmetic" {
+    let s = Scene {}
+    s.track(.Bottom, point(-MAX_NM, 0), point(MAX_NM, 0), 200000)
+    let o = Options { theme: .Fab { side: .Bottom, mask: .Green, finish: .Enig } }
+    assert render_svg_checked(s, o)?.contains("scale(-1 1)")
+    assert !render_png(s, o, 32, 32)?.is_empty()
+    assert (try s.checked_view_box(Options { margin: 9223372036854775807 })).is_err()
+    s.text(.BSilk, point(0, 0), "AB", MAX_NM, 0.0)
+    assert (try render_svg_checked(s, o)).is_err()
+    let other = Scene {}
+    other.no_connect(point(9223372036854775807, 0))
+    assert (try render_png(other, o, 32, 32)).is_err()
+}

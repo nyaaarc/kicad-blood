@@ -3,7 +3,7 @@ namespace erc
 const REPORT_VERSION: str = "0.1.0"
 
 /// ERC v1 requires a numeric kicad_version and forbids extra generator keys.
-/// The text report carries the full generator identity.
+/// JSON defaults to "0.1.0". The text .rpt identifies "kicad-blood 0.1.0".
 /// Use KiCad UUIDs and absolute UUID paths in the schematic for ERC v1.
 pub struct ReportOptions {
     source: str

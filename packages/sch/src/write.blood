@@ -138,7 +138,9 @@ priv fn definitions(mut out: str, symbols: Vec<SymbolDef>, version: i64) {
             if !def.power_scope.is_empty() { out.push(" "); out.push(def.power_scope) }
             out.push(")")
         }
-        if def.pin_numbers_hidden { out.push(" (pin_numbers hide)") }
+        if def.pin_numbers_hidden {
+            out.push(if version >= 20240101 { " (pin_numbers (hide yes))" } else { " (pin_numbers hide)" })
+        }
         if def.pin_names_hidden || def.pin_names_offset.is_some() {
             out.push(" (pin_names")
             if def.pin_names_offset is .Some(offset) {

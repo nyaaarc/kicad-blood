@@ -245,6 +245,9 @@ pub struct Footprint {
 pub enum GraphicKind { Line, Rect, Circle, Arc, Poly, Curve, Text, TextBox, Dimension }
 
 pub struct Graphic {
+    net: i64 = 0
+    named_net: bool = false
+    net_name: str = ""
     kind: GraphicKind
     layer: str = ""
     uuid: str = ""
@@ -298,6 +301,8 @@ pub struct Keepout {
 pub struct Fill {
     enabled: bool = false
     mode: str = ""
+    hatch_thickness: Option<i64> = .None
+    hatch_gap: Option<i64> = .None
     thermal_gap: Option<i64> = .None
     thermal_bridge_width: Option<i64> = .None
     smoothing: str = ""

@@ -61,6 +61,33 @@ test "MCP rejects overflow then safely renders and confines all exports" {
     }
 }
 
+test "MCP project directory rejects DOS aliases and preserves open files" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("project")?
+            std.sys.write_text("project/board.kicad_pcb",BOARD)?
+            let a = parse_args(["mcp","serve","--output-root","project"])?
+            let s = Live { output_root: a.output_root }
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"project/board.kicad_pcb"}"#)?
+            for target in ["CUSTOM~1.KIC","BOARD~1.KIC","sub/FILE~2.KIC","sub~12/ok.svg","A~0.svg",
+                "plain.KiC","board.kicad_","board.kicad_pcb","project/BOARD.KICAD_PCB"] {
+                let encoded = std.json.encode(target)
+                let reply = request_tool(mut m,mut s,"render_svg","{\"output\":$encoded}")?
+                assert reply.get("result")?.get("isError")? == .Bool(true)
+            }
+            assert !std.sys.Fs.exists("project/sub")?
+            assert std.sys.Fs.read_text("project/board.kicad_pcb")? == BOARD
+            std.sys.write_text("project/existing.svg","old")?
+            let _ = tool(mut m,mut s,"render_svg",r#"{"output":"existing.svg"}"#)?
+            assert std.sys.Fs.read_text("project/existing.svg")?.contains("<svg")
+            s.sheet_path = "other/Child.sheet"
+            let alias: Option<str> = try safe_output(s,"child.SHEET")
+            assert alias.is_none()
+        }
+    }
+}
+
 test "MCP output refuses directory and leaf symlinks" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("out")?
@@ -71,6 +98,13 @@ test "MCP output refuses directory and leaf symlinks" {
         let dir: Option<str> = try safe_output(s,"link/escape.svg")
         let leaf: Option<str> = try safe_output(s,"board.svg")
         assert dir.is_none() && leaf.is_none()
+        // The source can itself be a link to a file without a KiCad extension.
+        std.sys.write_text("out/source.svg",BOARD)?
+        std.sys.Fs.symlink("out/source.svg","demo.kicad_pcb")?
+        let target: Option<str> = try safe_output(s,"source.svg")
+        assert target.is_none()
+        let generated: Option<()> = try plot(s,"out","source.svg","bad")
+        assert generated.is_none() && std.sys.Fs.read_text("out/source.svg")? == BOARD
     }
 }
 
@@ -87,5 +121,53 @@ test "fabrication filenames use the board stem and preserve a freeform title" {
         assert std.sys.Fs.exists("Power Board-drill/Power_Board-PTH.drl")?
         assert std.sys.Fs.read("Power Board-fab.zip")?[0] == 80
         assert pcb.parse_pcb(std.sys.Fs.read_text(path)?)?.title_block.title == b.title_block.title
+    }
+}
+
+test "extreme file geometry fails before render and MCP remains usable" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let track = r#"(kicad_pcb (segment (start -5000000000000 0) (end 5000000000000 0)
+                (width 0.2) (layer "F.Cu") (net 0)))"#
+            let pad = BOARD.replace("(at 0 0)","(at 5000000000000 0)")
+            let sheet = SHEET.replace("(at 10 20)","(at 0 -5000000000000)")
+            std.sys.write_text("track.kicad_pcb",track)?
+            std.sys.write_text("pad.kicad_pcb",pad)?
+            std.sys.write_text("sheet.kicad_sch",sheet)?
+            for input in ["track.kicad_pcb","pad.kicad_pcb","sheet.kicad_sch"] {
+                let kind = if input.ends_with(".kicad_pcb") { "pcb" } else { "sch" }
+                for format in ["svg","png"] {
+                    let a = parse_args([kind.clone(),"export",format.clone(),input.clone()])?
+                    let rendered: Option<str> = try execute(a)
+                    assert rendered.is_none() && !std.sys.Fs.exists(a.output)?
+                }
+                let s = Live {}
+                let m = ready(mut s)
+                let opened = request_tool(mut m,mut s,"open_project","{\"path\":\"$input\"}")?
+                assert opened.get("result")?.get("isError")? == .Bool(true)
+                assert opened.encode().contains("exceeds 10000000 mm")
+                if kind == "pcb" {
+                    // Also exercise rendering a pre-existing, unvalidated snapshot.
+                    let board = pcb.parse_pcb(std.sys.Fs.read_text(input)?)?
+                    let scene = bridge_pcb.to_svg_scene(board,bridge_pcb.RenderOptions {})?
+                    assert (try svg.render_svg_checked(scene,svg.Options {})).is_err()
+                    assert (try svg.render_png(scene,svg.Options {},32,32)).is_err()
+                    s.board_path = input.clone()
+                    s.current = .Some(Snapshot { board: move board })
+                    for name in ["render_svg","render_png"] {
+                        let result = request_tool(mut m,mut s,name,r#"{"output":"bad.out"}"#)?
+                        assert result.get("result")?.get("isError")? == .Bool(true)
+                        assert result.encode().contains("exceeds 10000000 mm")
+                    }
+                    let dpi = request_tool(mut m,mut s,"render_png",r#"{"output":"bad.out","dpi":100}"#)?
+                    assert dpi.get("result")?.get("isError")? == .Bool(true)
+                    assert !std.sys.Fs.exists("out/bad.out")?
+                }
+                files()?
+                let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pcb"}"#)?
+                let _ = tool(mut m,mut s,"render_svg",r#"{"output":"ok.svg"}"#)?
+                assert std.sys.Fs.read_text("out/ok.svg")?.contains("<svg")
+            }
+        }
     }
 }

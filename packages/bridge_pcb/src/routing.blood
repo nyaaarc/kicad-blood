@@ -38,6 +38,7 @@ fn nets(b: pcb.Board, names: Vec<str>, rules: router.Rules) -> Vec<router.Net> f
     let island = 0u64
     for f in b.footprints {
         for p in f.pads {
+            if p.kind == .NpThruHole { continue }
             let .Some(id) = ids.lookup(p.net) else { continue }
             let t = land(pcb.pad_world(f,p)?,p)
             island += 1
@@ -123,10 +124,121 @@ fn gcd(a: i64, b: i64) -> i64 {
     while y != 0 { let r = x%y; x = y; y = r }
     x.abs()
 }
-fn board_blocks(mut grid: router.Board, b: pcb.Board, names: Vec<str>) fails { std.Overflow } {
+// Each open horizontal strip between consecutive vertex heights has
+// a constant set of crossing edges. Pair them by x and bound both ends
+// of each interval. Slopes get additional strips at routing pitch.
+@derive(Copy)
+struct Crossing { low: i64, high: i64 }
+
+@derive(Copy)
+struct ScanEdge { a: zone.ZPt, b: zone.ZPt }
+
+fn scan_edges(mut edges: Vec<ScanEdge>, ring: zone.ZRing) {
+    for i in 0..ring.points.len() {
+        let a = ring.points[i]
+        let b = ring.points[(i+1)%ring.points.len()]
+        if a.y < b.y { edges.push(ScanEdge { a,b }) }
+        if a.y > b.y { edges.push(ScanEdge { a: b, b: a }) }
+    }
+}
+
+fn block_area(mut grid: router.Board, poly: zone.ZPolyWithHoles, layer: u64, net: i64, clearance: i64) {
+    let owner: Option<u64> = if net > 0 { .Some(net.to_u64()) } else { .None }
+    let edges: Vec<ScanEdge> = []
+    scan_edges(mut edges,poly.outer)
+    for h in poly.holes { scan_edges(mut edges,h) }
+    if edges.is_empty() { return }
+    edges.sort_by { a,b => a.a.y.cmp(b.a.y) }
+    let y = edges[0].a.y
+    let next = 0u64
+    let active: Vec<ScanEdge> = []
+    while next < edges.len() || !active.is_empty() {
+        while next < edges.len() && edges[next].a.y == y {
+            active.push(edges[next])
+            next += 1
+        }
+        let top = if next < edges.len() { edges[next].a.y } else { std.i64.MAX }
+        for edge in active {
+            top = std.num.min(top,edge.b.y)
+            if edge.a.x != edge.b.x { top = std.num.min(top,y+std.num.max(grid.pitch,10000)) }
+        }
+        let crossings: Vec<Crossing> = []
+        for edge in active {
+            let a = edge.a
+            let slope = (edge.b.x-a.x).to_f64()/(edge.b.y-a.y).to_f64()
+            let x0 = a.x.to_f64()+slope*(y-a.y).to_f64()
+            let x1 = a.x.to_f64()+slope*(top-a.y).to_f64()
+            crossings.push(Crossing { low: x0.min(x1).floor().to_i64(), high: x0.max(x1).ceil().to_i64() })
+        }
+        crossings.sort_by { a,b => (a.low+a.high).cmp(b.low+b.high) }
+        let j = 1u64
+        while j < crossings.len() {
+            let left = crossings[j-1].low
+            let right = crossings[j].high
+            grid.blocks.push(router.Block { lo: rp(pt(left,y),layer), hi: rp(pt(right,top),layer), owner, clearance })
+            j += 2
+        }
+        y = top
+        active = [edge for edge in active if edge.b.y > y]
+    }
+}
+
+fn block_stroke(mut grid: router.Board, a: geom.Pt, b: geom.Pt, width: i64, layer: u64, net: i64, clearance: i64) {
+    let radius = (width+1)/2
+    if a.x == b.x || a.y == b.y {
+        let lo = pt(std.num.min(a.x,b.x)-radius,std.num.min(a.y,b.y)-radius)
+        let hi = pt(std.num.max(a.x,b.x)+radius,std.num.max(a.y,b.y)+radius)
+        grid.blocks.push(router.Block { lo: rp(lo,layer), hi: rp(hi,layer), clearance,
+            owner: if net > 0 { .Some(net.to_u64()) } else { .None } })
+    } else {
+        for poly in zone.track_clearance(zp(a),zp(b),width,0).polys {
+            block_area(mut grid,poly,layer,net,clearance)
+        }
+    }
+}
+
+fn zone_blocks(mut grid: router.Board, zones: Vec<pcb.Zone>, names: Vec<str>) {
+    for z in zones {
+        if z.keepout is .Some(k) {
+            if k.tracks != "not_allowed" && k.vias != "not_allowed" { continue }
+            for poly in outline(z,identity()).polys {
+                for layer in 0..names.len() {
+                    if on(z.layers,names[layer]) { block_area(mut grid,poly,layer,0,0) }
+                }
+            }
+        } else {
+            for p in z.filled_polygons {
+                let poly = zone.ZPolyWithHoles { outer: zr(contour(p.points),identity()) }
+                for layer in 0..names.len() {
+                    if names[layer] == p.layer || (p.layer.is_empty() && on(z.layers,names[layer])) {
+                        block_area(mut grid,poly,layer,z.net,z.clearance ?? 0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn board_blocks(mut grid: router.Board, b: pcb.Board, names: Vec<str>, hole_gap: i64) fails { std.Overflow } {
     for f in b.footprints {
+        zone_blocks(mut grid,f.zones,names)
         for p in f.pads {
-            let t = land(pcb.pad_world(f,p)?,p)
+            let origin = pcb.pad_world(f,p)?
+            let t = land(origin,p)
+            let gap = p.clearance ?? 0
+            if p.kind == .NpThruHole && slot(origin,p) is .Some(h) {
+                for layer in 0..names.len() {
+                    block_stroke(mut grid,h.a,h.b,drill(p),layer,0,std.num.max(gap,hole_gap))
+                }
+                continue
+            }
+            if p.shape is .Custom | .Trapezoid {
+                let poly = polygon_land(p,t)?
+                for layer in 0..names.len() {
+                    if on(p.layers,names[layer]) { block_area(mut grid,poly,layer,p.net,gap) }
+                }
+                continue
+            }
             let x = p.size.x/2
             let y = p.size.y/2
             let poly = geom.Poly { vertices: corners(t,pt(-x,-y),pt(x,y)) }
@@ -134,26 +246,30 @@ fn board_blocks(mut grid: router.Board, b: pcb.Board, names: Vec<str>) fails { s
             for layer in 0..names.len() {
                 if on(p.layers,names[layer]) {
                     grid.blocks.push(router.Block { lo: rp(box.min,layer), hi: rp(box.max,layer),
-                        owner: if p.net > 0 { .Some(p.net.to_u64()) } else { .None }, clearance: p.clearance ?? 0 })
+                        owner: if p.net > 0 { .Some(p.net.to_u64()) } else { .None }, clearance: gap })
                 }
             }
         }
     }
-    for z in b.zones {
-        if z.keepout is .Some(k) && (k.tracks == "not_allowed" || k.vias == "not_allowed") {
-            for p in z.polygons {
-                let poly = geom.Poly { vertices: p.points.vertices.clone() }
-                let .Some(box) = poly.bounds() else { continue }
-                for layer in 0..names.len() {
-                    if on(z.layers,names[layer]) { grid.blocks.push(router.Block { lo: rp(box.min,layer), hi: rp(box.max,layer) }) }
-                }
-            }
+    zone_blocks(mut grid,b.zones,names)
+    for art in art_obstacles(b,names,PourRules {})? {
+        let layer = art.layer.to_u64()
+        match art.feature {
+            .Pour { copper, .. } => {
+                for poly in copper.polys { block_area(mut grid,poly,layer,art.net,0) }
+            },
+            .Track { a,b: end,width } => block_stroke(mut grid,pt(a.x,a.y),pt(end.x,end.y),width,layer,art.net,0),
+            _ => {},
         }
     }
 }
 /// Return None for invalid grids. Incomplete PathFinder results are returned
 /// for inspection. Only an audited, complete solution mutates the board.
 pub fn autoroute_board(mut b: pcb.Board, rules: router.Rules) -> Option<router.Solution> fails { std.Overflow } {
+    autoroute_board_with_project(mut b,rules,.None)?
+}
+
+pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, project: Option<kicad_pro.Project>) -> Option<router.Solution> fails { std.Overflow } {
     let .Some(box) = pcb.outline_bounds(b)? else { return .None }
     let names = stack(b)
     let connections = nets(b,names,rules)?
@@ -167,7 +283,15 @@ pub fn autoroute_board(mut b: pcb.Board, rules: router.Rules) -> Option<router.S
     let grid = router.Board { origin_x: box.min.x, origin_y: box.min.y, pitch, layers: names.len(),
         cols: ((box.max.x-box.min.x)/pitch+1).to_u64(), rows: ((box.max.y-box.min.y)/pitch+1).to_u64(),
         nets: move connections }
-    board_blocks(mut grid,b,names)?
+    if !router.valid(grid) { return .None }
+    let hole_gap = rules.clearance
+    if project is .Some(p) {
+        let limits: view kicad_pro.DesignRules = p.board.design_settings.rules
+        hole_gap = std.num.max(hole_gap,limits.min_hole_clearance ?? 0)
+        // A routed via must respect drill-to-drill clearance too.
+        hole_gap = std.num.max(hole_gap,(limits.min_hole_to_hole ?? 0)-(rules.via_diameter-rules.drill)/2)
+    }
+    board_blocks(mut grid,b,names,hole_gap)?
     let .Some(solution) = router.route(grid) else { return .None }
     if solution.audit.clean() {
         for route in solution.routes {

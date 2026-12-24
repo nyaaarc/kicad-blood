@@ -71,9 +71,14 @@ priv fn emit_shape(mut out: str, shape: Shape) {
     }
 }
 
-/// Standalone SVG, using nanometre user units and physical millimetre dimensions.
+/// Compatibility interface for the bridges. Invalid scenes yield no SVG.
 pub fn render_svg(scene: Scene, options: Options) -> str {
-    let v = scene.view_box(options)
+    render_svg_checked(scene, options) ?? ""
+}
+
+/// Standalone SVG, using nanometre user units and physical millimetre dimensions.
+pub fn render_svg_checked(scene: Scene, options: Options) -> str fails { InvalidSize } {
+    let v = scene.checked_view_box(options)?
     let w = v.width.to_f64() / 1000000.0
     let h = v.height.to_f64() / 1000000.0
     let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}mm\" height=\"${h}mm\" viewBox=\"${v.x} ${v.y} ${v.width} ${v.height}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n"

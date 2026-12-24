@@ -66,7 +66,7 @@ fn read_route(mut b: Board, d: sexpr.Document, id: u64) fails { std.Malformed, s
     }
 }
 
-fn read_via(b: Board, d: sexpr.Document, id: u64) -> Via fails { std.Malformed, std.Overflow } {
+fn read_via(b: Board, d: sexpr.Document, id: u64) -> Via fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
     let v = Via { at: ORIGIN, size: 0, drill: 0 }
     for i in fields(d, id, 1) {
         match key(d, i) {
@@ -80,6 +80,7 @@ fn read_via(b: Board, d: sexpr.Document, id: u64) -> Via fails { std.Malformed, 
             "net" => v.net = route_net(b, d, i)?,
             "uuid" | "tstamp" => v.uuid = first(d, i)?,
             "locked" => v.locked = flag(d, i)?,
+            "padstack" => v.extra.push(uniform_stack(d,i)?),
             "free" => v.free = flag(d, i)?,
             _ => v.extra.push(d.raw(i).to_owned()),
         }
@@ -112,7 +113,7 @@ fn read_nets(mut b: Board, d: sexpr.Document, nodes: Vec<u64>) fails { std.Malfo
     b.index_nets()
 }
 
-pub fn from_sexpr(d: sexpr.Document) -> Board fails { std.Malformed, std.Overflow } {
+pub fn from_sexpr(d: sexpr.Document) -> Board fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
     if !d.has_head(0, "kicad_pcb") { fail std.Malformed { at: d.node(0).start } }
     let b = Board {}
     let nodes = fields(d, 0, 1)
@@ -140,6 +141,7 @@ pub fn from_sexpr(d: sexpr.Document) -> Board fails { std.Malformed, std.Overflo
             "net" => {},
             "footprint" => {
                 let f = read_footprint(d, i)?
+                for g in mut f.graphics { if g.named_net { g.net = named_id(b, g.net_name)? } }
                 for p in mut f.pads { if p.named_net { p.net = named_id(b, p.net_name)? } }
                 for z in mut f.zones { if z.named_net { z.net = named_id(b, z.net_name)? } }
                 b.footprints.push(move f)
@@ -156,7 +158,11 @@ pub fn from_sexpr(d: sexpr.Document) -> Board fails { std.Malformed, std.Overflo
             },
             "group" => b.groups.push(read_group(d, i)?),
             tag => {
-                if graphic_kind(tag) is .Some(kind) { b.graphics.push(read_graphic(d, i, kind)?) }
+                if graphic_kind(tag) is .Some(kind) {
+                    let g = read_graphic(d, i, kind)?
+                    if g.named_net { g.net = named_id(b, g.net_name)? }
+                    b.graphics.push(move g)
+                }
                 else { b.extra.push(d.raw(i).to_owned()) }
             },
         }

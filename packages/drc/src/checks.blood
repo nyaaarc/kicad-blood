@@ -248,6 +248,7 @@ fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: V
     let j = pair.b
     let a: view Item = b.items[i]
     let c: view Item = b.items[j]
+    if a.kind == .Graphic && c.kind == .Graphic && a.artwork != 0 && a.artwork == c.artwork && a.net == c.net { return }
     surface(mut out,b,r,trees,rings,i,j)
     surface(mut out,b,r,trees,rings,j,i)
     if (a.mask_layers & c.mask_layers) != 0 && a.kind is .Pad && c.kind is .Pad &&

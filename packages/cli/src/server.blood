@@ -27,7 +27,7 @@ fn dispatch(mut s: Live, cmd: ipc_mcp.Command) -> ipc_mcp.Response
         kicad_pro.RuleError { offset, message } => "Rule error at $offset: $message",
         gerber.Invalid { reason } => reason.clone(),
         std.Overflow { .. } => "Numeric overflow",
-        svg.InvalidSize {} => "Invalid raster size (maximum 64 megapixels)",
+        svg.InvalidSize {} => "Invalid render geometry or raster size (maximum 64 megapixels)",
     }
     ipc_mcp.problem(3,error)
 }

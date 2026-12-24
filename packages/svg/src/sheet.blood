@@ -6,6 +6,7 @@ pub enum Label { Power, Global, Hierarchical, Local }
 /// Border and title block scale with the page, including small custom sheets.
 pub fn sheet(width: i64, height: i64, title: str, revision: str) -> Scene {
     let s = Scene {}
+    if !valid_nm(width) || !valid_nm(height) { s.invalid = true; return s }
     let unit = std.num.max(1, std.num.min(width, height) / 100)
     let pen = std.num.max(1, unit / 10)
     s.rect(.Border, BoxShape { center: point(width / 2, height / 2), width, height, stroke: pen })
@@ -23,17 +24,20 @@ pub fn Scene.bus(mut s: Scene, a: Point, b: Point) { s.line(.Bus, a, b, 400000) 
 pub fn Scene.junction(mut s: Scene, at: Point) { s.circle(.Junction, at, 350000, 0) }
 
 pub fn Scene.no_connect(mut s: Scene, at: Point) {
+    if !valid_point(at) { s.invalid = true; return }
     let r = 450000i64
     s.line(.NoConnect, point(at.x - r, at.y - r), point(at.x + r, at.y + r), 150000)
     s.line(.NoConnect, point(at.x - r, at.y + r), point(at.x + r, at.y - r), 150000)
 }
 
 pub fn Scene.label(mut s: Scene, kind: Label, at: Point, value: str, height: i64) {
+    if !valid_point(at) || !valid_nm(height) { s.invalid = true; return }
     if height <= 0 { return }
     let w = std.num.max(height / 10, 1)
     let x = at.x
     let y = at.y
     let len = text_width(value, height)
+    if !valid_nm(len) { s.invalid = true; return }
     match kind {
         .Local => s.text(.Local, point(x, y - height - w), value, height, 0.0),
         .Power => {
@@ -64,6 +68,7 @@ pub fn Scene.symbol(mut s: Scene, center: Point, width: i64, height: i64) {
 
 /// The tip is the connection and the base is the body end.
 pub fn Scene.pin(mut s: Scene, tip: Point, base: Point, number: str, name: str, height: i64) {
+    if !valid_point(tip) || !valid_point(base) || !valid_nm(height) { s.invalid = true; return }
     s.line(.Pin, tip, base, 150000)
     let gap = height / 4
     let n = text_width(number, height)

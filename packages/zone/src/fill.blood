@@ -48,18 +48,24 @@ priv fn collect(mut m: ZMultiPoly, move more: ZMultiPoly) {
     for p in move more.polys { m.polys.push(move p) }
 }
 
-/// Copper removed around a thermally connected pad. Preserve the land
-/// and the four arms of a cross, clipped to the clearance envelope.
+priv fn cross(center: ZPt, reach: f64, width: i64, diagonal: bool) -> ZMultiPoly {
+    let arms = ZMultiPoly {}
+    let theta = if diagonal { std.f64.PI * 0.25 } else { 0.0 }
+    for i in 0..2u64 {
+        collect(mut arms, rounded(center, vec(0.0, 0.0), reach, width.to_f64() * 0.5, 0.0, theta + i.to_f64() * std.f64.HALF_PI))
+    }
+    move arms
+}
+
+/// The land itself is separate copper. Only the four spokes of the pour
+/// overlap it, continuing through the thermal gap to the surrounding fill.
 pub fn thermal_cutout(pad: Pad, gap: i64, width: i64, diagonal: bool) -> ZMultiPoly {
     let envelope = pad_clearance(pad, gap)
     if width <= 0 { return envelope }
-    let keep = pad_clearance(pad, 0)
-    let reach = pad.width.to_f64() + pad.height.to_f64() + gap.to_f64() + 1.0
-    let theta = if diagonal { std.f64.PI * 0.25 } else { 0.0 }
-    for i in 0..2u64 {
-        collect(mut keep, rounded(pad.center, vec(0.0, 0.0), reach, width.to_f64() * 0.5, 0.0, theta + i.to_f64() * std.f64.HALF_PI))
-    }
-    difference(envelope, keep)
+    // Rotated tangent vertices can extend past the nominal radius.
+    let .Some(box) = envelope.bbox() else { return envelope }
+    let reach = length(displacement(box.lo, box.hi)) * 0.5 + 2.0
+    difference(envelope, cross(pad.center, reach, width, diagonal))
 }
 
 priv fn rings_touch(a: ZRing, b: ZRing) -> bool {
@@ -76,7 +82,7 @@ priv fn rings_touch(a: ZRing, b: ZRing) -> bool {
     false
 }
 
-// Anchors are solid lands or vias. A boundary contact counts as connected.
+// Anchors are connected lands or vias. A boundary contact counts as connected.
 priv fn touches(p: ZPolyWithHoles, anchors: ZMultiPoly) -> bool {
     let .Some(box) = p.outer.bbox() else { return false }
     for anchor in anchors.polys {
@@ -104,29 +110,26 @@ pub fn filter_islands(move copper: ZMultiPoly, anchors: ZMultiPoly, mode: Island
 // Orthogonal hatch aligned to the lower left corner of the clipped pour.
 // Intersect last so the strips cannot reintroduce copper inside a keepout.
 pub fn hatched(copper: ZMultiPoly, hatch: Hatch) -> ZMultiPoly {
-    hatch_with_lands(copper, hatch, ZMultiPoly {}, 0)
+    clip_hatch(copper, hatch, ZMultiPoly {})
 }
 
-priv fn hatch_with_lands(copper: ZMultiPoly, hatch: Hatch, anchors: ZMultiPoly, thermal_gap: i64) -> ZMultiPoly {
+priv fn clip_hatch(copper: ZMultiPoly, hatch: Hatch, move strips: ZMultiPoly) -> ZMultiPoly {
     let .Some(box) = copper.bbox() else { return ZMultiPoly {} }
     if hatch.width <= 0 { return ZMultiPoly {} }
     if hatch.gap <= 0 { return copper.clone() }
-    // A solid collar around each anchor reaches the next hatch strip.
-    // Intersecting with cleared copper preserves every thermal cutout.
-    let strips = offset(anchors, thermal_gap + hatch.gap + hatch.width, .Round)
     let x = box.lo.x
     while x < box.hi.x {
-        let end = std.num.min(box.hi.x, x + hatch.width)
+        let end = std.num.min(box.hi.x, x.checked_add(hatch.width) ?? box.hi.x)
         collect(mut strips, rect(x, box.lo.y, end, box.hi.y))
         if end == box.hi.x { break }
-        x = end + hatch.gap
+        x = end.checked_add(hatch.gap) ?? box.hi.x
     }
     let y = box.lo.y
     while y < box.hi.y {
-        let end = std.num.min(box.hi.y, y + hatch.width)
+        let end = std.num.min(box.hi.y, y.checked_add(hatch.width) ?? box.hi.y)
         collect(mut strips, rect(box.lo.x, y, box.hi.x, end))
         if end == box.hi.y { break }
-        y = end + hatch.gap
+        y = end.checked_add(hatch.gap) ?? box.hi.y
     }
     intersection(copper, strips)
 }
@@ -141,7 +144,24 @@ priv fn nearby(zone_box: ZBox, shape: ZBox, size: i64, gap: i64) -> bool {
     padded == std.i64.MAX || expanded(shape, padded).intersects(zone_box)
 }
 
-priv fn add_feature(z: Zone, zone_box: ZBox, o: Obstacle, mut copper: ZMultiPoly, mut cuts: ZMultiPoly, mut anchors: ZMultiPoly) {
+// Short connecting strips reach the grid even when the entire pad lies
+// in a hatch cell. A solid collar of one pitch would flood adjacent cells.
+priv fn add_anchor(z: Zone, pad: Pad, thermal: bool, mut anchors: ZMultiPoly, mut links: ZMultiPoly) {
+    let land = pad_clearance(pad, 0)
+    if z.hatch is .Some(h) && h.width > 0 && h.gap > 0 && land.bbox() is .Some(box) {
+        let diagonal = thermal && z.diagonal
+        let width = if thermal { z.spoke_width } else { h.width }
+        let gap = if thermal { z.thermal_gap } else { 0 }
+        let pitch = h.gap.to_f64() + h.width.to_f64()
+        let radius = length(displacement(box.lo, box.hi)) * 0.5
+        let reach = radius + gap.to_f64() + if diagonal { length(vec(pitch, pitch)) } else { pitch }
+        if !thermal { collect(mut links, land.clone()) }
+        if width > 0 { collect(mut links, cross(pad.center, reach, width, diagonal)) }
+    }
+    collect(mut anchors, move land)
+}
+
+priv fn add_feature(z: Zone, zone_box: ZBox, o: Obstacle, mut copper: ZMultiPoly, mut cuts: ZMultiPoly, mut anchors: ZMultiPoly, mut links: ZMultiPoly) {
     if o.layer != -1 && o.layer != z.layer { return }
     let same = z.net != 0 && z.net == o.net
     let gap = std.num.max(0, std.num.max(z.clearance, o.clearance))
@@ -152,7 +172,10 @@ priv fn add_feature(z: Zone, zone_box: ZBox, o: Obstacle, mut copper: ZMultiPoly
         },
         .Keepout(shape) => {
             let .Some(box) = shape.bbox() else { return }
-            if nearby(zone_box, box, 0, gap) { collect(mut cuts, offset(shape, gap, .Round)) }
+            // The polygon already defines the full excluded region.
+            if zone_box.intersects(box) {
+                for p in shape.polys { cuts.polys.push(p.normalized()) }
+            }
         },
         .Pour { copper: higher, priority } => {
             if priority > z.priority {
@@ -165,19 +188,22 @@ priv fn add_feature(z: Zone, zone_box: ZBox, o: Obstacle, mut copper: ZMultiPoly
             if !same && nearby(zone_box, bounds(a, b), width, gap) { collect(mut cuts, track_clearance(a, b, width, gap)) }
         },
         .Via { center, diameter } => {
-            // A hatch collar can extend beyond the land itself.
+            // A hatch link can extend beyond the land itself.
             if !(same && z.hatch.is_some()) && !nearby(zone_box, bounds(center, center), diameter, gap) { return }
-            if same { collect(mut anchors, via_clearance(center, diameter, 0)) }
-            else { collect(mut cuts, via_clearance(center, diameter, gap)) }
+            if same {
+                let pad = Pad { center, width: diameter, height: diameter, shape: .Circle }
+                add_anchor(z, pad, false, mut anchors, mut links)
+            } else { collect(mut cuts, via_clearance(center, diameter, gap)) }
         },
         .Land(pad) => {
-            let reach = if same && z.connection == .Thermal { std.num.max(gap, z.thermal_gap) } else { gap }
+            let style = pad.zone_connect ?? z.connection
+            let reach = if same && style == .Thermal { std.num.max(gap, z.thermal_gap) } else { gap }
             if !(same && z.hatch.is_some()) && !nearby(zone_box, bounds(pad.center, pad.center), std.num.max(pad.width, pad.height), reach) { return }
-            if !same || z.connection == .None {
+            if !same || style == .None {
                 collect(mut cuts, pad_clearance(pad, gap))
             } else {
-                collect(mut anchors, pad_clearance(pad, 0))
-                if z.connection == .Thermal {
+                add_anchor(z, pad, style == .Thermal, mut anchors, mut links)
+                if style == .Thermal {
                     collect(mut cuts, thermal_cutout(pad, z.thermal_gap, z.spoke_width, z.diagonal))
                 }
             }
@@ -328,11 +354,10 @@ priv fn subtract_cuts(base: ZMultiPoly, move cuts: ZMultiPoly) -> ZMultiPoly {
     move copper
 }
 
-priv fn finish_fill(z: Zone, move base: ZMultiPoly, move cuts: ZMultiPoly, anchors: ZMultiPoly) -> ZMultiPoly {
+priv fn finish_fill(z: Zone, move base: ZMultiPoly, move cuts: ZMultiPoly, anchors: ZMultiPoly, move links: ZMultiPoly) -> ZMultiPoly {
     let copper = subtract_cuts(base, move cuts)
     if z.hatch is .Some(h) {
-        let margin = if z.connection == .Thermal { z.thermal_gap } else { 0 }
-        copper = hatch_with_lands(copper, h, anchors, margin)
+        copper = clip_hatch(copper, h, move links)
     }
     if z.min_thickness > 1 {
         // Morphological opening removes narrow bridges. Clip once more to
@@ -347,9 +372,10 @@ priv fn pour(z: Zone, obstacles: Vec<Obstacle>, previous: Vec<Obstacle>) -> ZMul
     let base = z.outline.clone()
     let cuts = ZMultiPoly {}
     let anchors = ZMultiPoly {}
-    for o in obstacles { add_feature(z, zone_box, o, mut base, mut cuts, mut anchors) }
-    for o in previous { add_feature(z, zone_box, o, mut base, mut cuts, mut anchors) }
-    finish_fill(z, move base, move cuts, anchors)
+    let links = ZMultiPoly {}
+    for o in obstacles { add_feature(z, zone_box, o, mut base, mut cuts, mut anchors, mut links) }
+    for o in previous { add_feature(z, zone_box, o, mut base, mut cuts, mut anchors, mut links) }
+    finish_fill(z, move base, move cuts, anchors, move links)
 }
 
 pub fn fill(z: Zone, obstacles: Vec<Obstacle>) -> ZMultiPoly { pour(z, obstacles, []) }

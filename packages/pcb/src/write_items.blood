@@ -58,6 +58,8 @@ fn write_zone(mut out: str, z: Zone) {
         out.push(" (fill")
         if f.enabled { out.push(" yes") }
         atom_field(mut out, "mode", f.mode)
+        length(mut out, "hatch_thickness", f.hatch_thickness)
+        length(mut out, "hatch_gap", f.hatch_gap)
         length(mut out, "thermal_gap", f.thermal_gap)
         length(mut out, "thermal_bridge_width", f.thermal_bridge_width)
         atom_field(mut out, "smoothing", f.smoothing)
@@ -101,6 +103,8 @@ fn write_graphic(mut out: str, g: Graphic, prefix: str) {
     atom_field(mut out, "fill", g.fill)
     if g.knockout { out.push(" (layer ${quoted(g.layer)} knockout)") }
     else { string_field(mut out, "layer", g.layer) }
+    if g.named_net { out.push(" (net ${quoted(g.net_name)})") }
+    else if g.net != 0 { out.push(" (net ${g.net})") }
     bit(mut out, "unlocked", g.unlocked)
     if g.kind == .TextBox && g.rotation != 0.0 { out.push(" (angle ${decimal(g.rotation)})") }
     string_field(mut out, "uuid", g.uuid)

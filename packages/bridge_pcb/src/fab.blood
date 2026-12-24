@@ -167,13 +167,24 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { st
             }
         }
         fab_art(mut out,names,f.graphics,pose(f))
+        fab_zones(mut out,names,f.zones)
     }
     let rings = active_via_layers(b)?
     let front = tented(b.setup.extra,"front",true)
     let back = tented(b.setup.extra,"back",true)
     for id in 0..b.vias.len() {
         let v: view pcb.Via = b.vias[id]
-        out.drills.push(gerber.FabDrillHole { start: gp(v.at), diameter: v.drill, plated: true })
+        if v.layers.len() != 2 { fail gerber.Invalid { reason: "Expected two via layer endpoints" } }
+        let a = index(names,v.layers[0])
+        let btm = index(names,v.layers[1])
+        let first = std.num.min(a,btm)
+        let last = std.num.max(a,btm)
+        if first == last || last >= count { fail gerber.Invalid { reason: "Invalid via drill span" } }
+        let span: Option<gerber.DrillSpan> = .None
+        if first != 0 || last != count-1 {
+            span = .Some(gerber.DrillSpan { first, last, back: count-1 })
+        }
+        out.drills.push(gerber.FabDrillHole { start: gp(v.at), diameter: v.drill, plated: true, span })
         let covered = 0u64
         for side in 0..2u64 {
             let i = side*(count-1)
@@ -199,23 +210,31 @@ pub fn to_fab(b: pcb.Board) -> gerber.FabBoard fails { std.Overflow, gerber.Inva
     }
     for a in b.arcs {
         let i = index(names,a.layer)
-        if i < names.len() && curve(a.start,a.mid,a.end) is .Some(c) {
+        if i >= names.len() { continue }
+        if curve(a.start,a.mid,a.end) is .Some(c) {
             out.layers[i].arcs.push(gerber.FabArc { start: gp(a.start), end: gp(a.end), center: gp(c.center),
                 clockwise: c.sweep > 0.0, width: a.width })
+        } else {
+            out.layers[i].tracks.push(gerber.FabTrack { start: gp(a.start), end: gp(a.end), width: a.width })
         }
     }
-    for z in b.zones {
+    fab_zones(mut out,names,b.zones)
+    fab_art(mut out,names,b.graphics,identity())
+    move out
+}
+
+// Embedded zone coordinates are already in board space.
+fn fab_zones(mut out: gerber.FabBoard, names: Vec<str>, zones: Vec<pcb.Zone>) {
+    for z in zones {
         if z.keepout.is_some() { continue }
         for p in z.filled_polygons {
             for i in 0..names.len()-7 {
                 if names[i] == p.layer || (p.layer.is_empty() && on(z.layers,names[i])) {
-                    out.layers[i].zones.push(gerber.FabZonePoly { outer: [gp(v) for v in p.points.vertices] })
+                    out.layers[i].zones.push(gerber.FabZonePoly { outer: [gp(v) for v in contour(p.points)] })
                 }
             }
         }
     }
-    fab_art(mut out,names,b.graphics,identity())
-    move out
 }
 pub struct Plot { layer: str, name: str, text: str, stats: gerber.GerberStats }
 

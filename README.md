@@ -81,34 +81,34 @@ Choose one of these commands for your client session.
 
 - **KiCad IPC** implements a subset of the API using varint-framed protobuf. The optional `--json` mode accepts one command per line. `SaveDocument` writes the open document back to disk.
 - **MCP** exposes 25 live tools. Open a design with `kicad_open_project`, inspect nets and items, edit tracks and vias, run checks, render previews or export files. Use `kicad_commit_transaction` to group and commit edits, then `kicad_save_project` to persist them to the open design.
-- **File safety** applies separately to exports and saves. Give MCP tools a relative output name such as `preview.svg`. Exports and renders stay under the output root (default `out/` beside the design) and cannot overwrite KiCad design files. An explicit save updates the open source file. Work on a copy when testing edits.
+- **File safety** applies separately to exports and saves. Give MCP tools a relative output name such as `preview.svg`. Exports and renders stay under the output root (default `out/` beside the design) and cannot overwrite KiCad design files. Output paths reject DOS short names and extensions beginning with `.kic`. An explicit save updates the open source file. Work on a copy when testing edits.
 
 ### Optional fixtures
 
-[The independent .NET scanner](scripts/test-real.ps1) compares CLI counts against boards and schematics in a directory. Supply at least one of each. For project JSON round trips, `kicad_pro` checks every regular `*.kicad_pro` file directly inside `KICAD_BLOOD_FIXTURE_DIR`. The self-contained tests run without this variable.
+[The independent .NET scanner](scripts/test-real.ps1) compares CLI counts against boards and schematics in a directory. Supply at least one of each. For project JSON round trips, `kicad_pro` checks every regular `*.kicad_pro` file directly inside `KICAD_BLOOD_FIXTURE_DIR`. The CLI smoke test discovers every `*.kicad_pcb`, and the schematic tests round-trip `*.kicad_sch` and `libs/*.kicad_sym` in that directory. The self-contained tests run without this variable.
 
 ```powershell
 .\scripts\test-real.ps1 -Directory .\example-project
 $env:KICAD_BLOOD_FIXTURE_DIR = (Resolve-Path .\example-project).Path
-blood test packages/kicad_pro
+blood test packages/kicad_pro packages/cli packages/sch
 ```
 
 ## Measured benchmarks
 
-These release-build measurements come from one Windows machine running Blood 0.0.22. The `kicad-blood bench` input was a 4.34 MB 4-layer reference board (262 footprints, 958 pads, 2,345 tracks, 513 vias, 43 zones). ERC was timed separately on the associated schematic. Times describe individual operations and will vary with hardware and design complexity.
+The table shows median times from five `kicad-blood bench` runs on one Windows machine using a Blood 0.0.22 release build. The 4.34 MB 4-layer reference board has 262 footprints, 958 pads, 2,345 tracks, 513 vias and 43 zones. The ERC row comes from an earlier, separate measurement on the associated schematic. Times vary with hardware and design complexity.
 
 | Operation | Workload or output | Time |
 | --- | --- | ---: |
-| PCB parse | 4,344,578 bytes | 22.1 ms |
-| DRC | Full board, including 34.3 ms in the core checker | 42.3 ms |
-| Gerber X2 | 11 layers | 11.6 ms |
-| Excellon drill | 2 files | 1.7 ms |
-| IPC-D-356 | 137,295 bytes | 2.7 ms |
-| STEP AP214 | 3.2 MB | 9.0 ms |
-| SVG | 1.83 MB | 3.7 ms |
-| PNG | 1600 × 1200 pixels | 30.0 ms |
+| PCB parse | 4,344,578 bytes | 20.8 ms |
+| DRC | Full board, 0 findings | 48.4 ms |
+| Gerber X2 | 11 layers | 19.1 ms |
+| Excellon drill | 2 files | 9.3 ms |
+| IPC-D-356 | 135,675 bytes | 9.4 ms |
+| STEP AP214 | 3.2 MB | 9.6 ms |
+| SVG | 1.83 MB | 4.5 ms |
+| PNG | 1600 × 1200 pixels | 33.2 ms |
 | Pick-and-place (CPL) | 10.6 KB | 0.20 ms |
-| GUI tessellation | 344,804 triangles | 58.3 ms |
+| GUI tessellation | 344,804 triangles | 64.3 ms |
 | ERC | 8 sheets, 1,150 pins | 4 ms |
 
 ## Workspace architecture

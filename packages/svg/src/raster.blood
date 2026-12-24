@@ -19,8 +19,8 @@ priv struct Camera {
 }
 
 priv fn Camera.project(c: Camera, p: Point) -> XY {
-    XY { x: (p.x - c.origin.x).to_f64() * c.scale + c.left,
-         y: (p.y - c.origin.y).to_f64() * c.scale + c.top }
+    XY { x: (p.x.to_f64() - c.origin.x.to_f64()) * c.scale + c.left,
+         y: (p.y.to_f64() - c.origin.y.to_f64()) * c.scale + c.top }
 }
 
 priv fn Camera.stroke(c: Camera, width: i64) -> f64 {
@@ -178,9 +178,9 @@ pub struct InvalidSize {}
 /// Match SVG preserveAspectRatio="xMidYMid meet". Cap allocation at 64 megapixels.
 pub fn rasterize(scene: Scene, options: Options, width: u64, height: u64) -> Frame fails { InvalidSize } {
     if width == 0 || height == 0 || width > 67108864 / height { fail InvalidSize {} }
+    let v = scene.checked_view_box(options)?
     let bg = (options.theme.background() << 8) | 255
     let f = Frame { width, height, pixels: Vec.filled(width * height, bg) }
-    let v = scene.view_box(options)
     let scale = std.f64.min(width.to_f64() / v.width.to_f64(), height.to_f64() / v.height.to_f64())
     let c = Camera { origin: point(v.x, v.y), scale, mirror: options.theme.mirrored(),
         left: (width.to_f64() - v.width.to_f64() * scale) / 2.0,

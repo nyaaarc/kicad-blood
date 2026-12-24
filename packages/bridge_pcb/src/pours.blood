@@ -6,8 +6,8 @@ fn zr(v: Vec<geom.Pt>, t: pcb.Placement) -> zone.ZRing {
 }
 fn outline(z: pcb.Zone, t: pcb.Placement) -> zone.ZMultiPoly {
     if z.polygons.is_empty() { return zone.ZMultiPoly {} }
-    let p = zone.ZPolyWithHoles { outer: zr(z.polygons[0].points.vertices,t) }
-    for i in 1..z.polygons.len() { p.holes.push(zr(z.polygons[i].points.vertices,t)) }
+    let p = zone.ZPolyWithHoles { outer: zr(contour(z.polygons[0].points),t) }
+    for i in 1..z.polygons.len() { p.holes.push(zr(contour(z.polygons[i].points),t)) }
     zone.ZMultiPoly { polys: [p.normalized()] }
 }
 fn keepouts(mut obstacles: Vec<zone.Obstacle>, zones: Vec<pcb.Zone>, t: pcb.Placement, names: Vec<str>) {
@@ -45,6 +45,72 @@ fn world_ring(ring: zone.ZRing, t: pcb.Placement) -> zone.ZRing {
     zone.ZRing { points: [zp(world(t,pt(q.x,q.y))) for q in ring.points] }
 }
 
+fn pad_connection(p: pcb.Pad) -> Option<zone.Connection> {
+    match p.zone_connect ?? -1 {
+        0 => .Some(.None), 1 => .Some(.Thermal), 2 => .Some(.Solid),
+        3 => if p.kind == .ThruHole { .Some(.Thermal) } else { .Some(.Solid) },
+        _ => .None,
+    }
+}
+
+fn polygon_land(p: pcb.Pad, t: pcb.Placement) -> zone.ZPolyWithHoles fails { std.Overflow } {
+    let .Some(poly) = pad_polygon(p) else { fail std.Overflow {} }
+    zone.ZPolyWithHoles { outer: world_ring(poly.outer,t), holes: [world_ring(h,t) for h in poly.holes] }
+}
+
+// Polygonal pads are fixed copper, so the zone library sees them as pours,
+// without Land's connection override. Clip their same-net relief into the
+// working outline. Foreign nets still clear the entire physical land.
+fn polygon_reliefs(mut z: zone.Zone, b: pcb.Board, layer: str, thru_only: bool) fails { std.Overflow } {
+    if z.net == 0 { return }
+    for f in b.footprints {
+        for p in f.pads {
+            if p.net != z.net || !on(p.layers,layer) || p.kind == .NpThruHole { continue }
+            let polygon = p.shape is .Custom | .Trapezoid
+            let inherited_thru = thru_only && p.kind == .ThruHole && pad_connection(p).is_none()
+            if !polygon && !inherited_thru { continue }
+            let style = if inherited_thru { zone.Connection.Thermal } else { pad_connection(p) ?? z.connection }
+            if style == .Solid { continue }
+            let t = land(pcb.pad_world(f,p)?,p)
+            let gap = p.thermal_gap ?? z.thermal_gap
+            let width = p.thermal_bridge_width ?? z.spoke_width
+            if !polygon {
+                let shape: zone.PadShape = match p.shape {
+                    .Circle => .Circle, .Oval => .Oval, .RoundRect => .RoundRect { radius: radius(p) }, _ => .Rect,
+                }
+                let pad = zone.Pad { center: zp(t.at), shape, width: p.size.x, height: p.size.y, degrees: -t.rotation }
+                z.outline = zone.difference(z.outline,zone.thermal_cutout(pad,gap,width,z.diagonal))
+                continue
+            }
+            let area = zone.ZMultiPoly { polys: [polygon_land(p,t)?] }
+            if style == .None { gap = std.num.max(z.clearance,(p.clearance ?? 0).checked_add(2)?) }
+            let cut = zone.offset(area,gap,.Round)
+            if style == .Thermal && width > 0 && cut.bbox() is .Some(box) {
+                let x = t.at.x-width/2
+                let y = t.at.y-width/2
+                let vertical = zone.rect(x,box.lo.y,x+width,box.hi.y)
+                let horizontal = zone.rect(box.lo.x,y,box.hi.x,y+width)
+                cut = zone.difference(cut,zone.union(vertical,horizontal))
+            }
+            z.outline = zone.difference(z.outline,cut)
+        }
+    }
+}
+
+fn fixed_copper(mut out: Vec<zone.Obstacle>, zones: Vec<pcb.Zone>, names: Vec<str>, rules: PourRules) {
+    for z in zones {
+        if z.keepout.is_some() { continue }
+        for p in z.filled_polygons {
+            for i in 0..names.len() {
+                if p.layer != names[i] && !(p.layer.is_empty() && on(z.layers,names[i])) { continue }
+                let copper = zone.polygon(zr(contour(p.points),identity()))
+                out.push(zone.Obstacle { layer: i.to_i64(), net: z.net, clearance: rules.gap(z.net),
+                    feature: .Pour { copper: move copper, priority: std.i64.MAX } })
+            }
+        }
+    }
+}
+
 fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64>) -> Vec<zone.Obstacle> fails { std.Overflow } {
     let out: Vec<zone.Obstacle> = []
     let loops = pcb.outline_loops(b)?
@@ -57,6 +123,7 @@ fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64
     keepouts(mut out,b.zones,identity(),names)
     for f in b.footprints {
         keepouts(mut out,f.zones,identity(),names)
+        fixed_copper(mut out,f.zones,names,rules)
         for p in f.pads {
             let origin = pcb.pad_world(f,p)?
             let t = land(origin,p)
@@ -73,9 +140,7 @@ fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64
                 let shape: zone.PadShape = match p.shape {
                     .Circle => .Circle, .Oval => .Oval, .RoundRect => .RoundRect { radius: radius(p) }, .Rect => .Rect,
                     .Custom | .Trapezoid => {
-                        let .Some(poly) = pad_polygon(p) else { fail std.Overflow {} }
-                        let land = zone.ZPolyWithHoles { outer: world_ring(poly.outer,t),
-                            holes: [world_ring(h,t) for h in poly.holes] }
+                        let land = polygon_land(p,t)?
                         // Fixed polygonal copper has priority over pours.
                         out.push(zone.Obstacle { layer: i.to_i64(), net: p.net, clearance,
                             feature: .Pour { copper: zone.ZMultiPoly { polys: [move land] }, priority: std.i64.MAX } })
@@ -83,10 +148,11 @@ fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64
                     },
                 }
                 out.push(zone.Obstacle { layer: i.to_i64(), net: p.net, clearance,
-                    feature: .Land(zone.Pad { center: zp(t.at), width: p.size.x, height: p.size.y, shape, degrees: -t.rotation }) })
+                    feature: .Land(zone.Pad { center: zp(t.at), width: p.size.x, height: p.size.y, shape, degrees: -t.rotation, zone_connect: pad_connection(p) }) })
             }
         }
     }
+    for o in move art_obstacles(b,names,rules)? { out.push(move o) }
     for s in b.segments {
         out.push(zone.Obstacle { layer: index(names,s.layer).to_i64(), net: s.net, clearance: rules.gap(s.net),
             feature: .Track { a: zp(s.start), b: zp(s.end), width: s.width } })
@@ -177,9 +243,15 @@ pub fn refill_zones_with_project(mut b: pcb.Board, project: Option<kicad_pro.Pro
                 edge_clearance: rules.edge, min_thickness: z.min_thickness ?? 0,
                 connection: if z.connect_pads == "no" { .None } else { .Solid } }
             if z.fill is .Some(fill) {
+                if fill.mode == "hatch" || fill.mode == "hatched" {
+                    let width = fill.hatch_thickness ?? std.num.max(item.min_thickness,500000)
+                    let gap = fill.hatch_gap ?? 1000000
+                    if width <= 0 || gap <= 0 { fail std.Overflow {} }
+                    item.hatch = .Some(zone.Hatch { width, gap })
+                }
                 item.thermal_gap = fill.thermal_gap ?? 0
                 item.spoke_width = fill.thermal_bridge_width ?? 0
-                if z.connect_pads != "yes" && z.connect_pads != "no" && item.spoke_width > 0 {
+                if z.connect_pads != "yes" && z.connect_pads != "no" && z.connect_pads != "thru_hole_only" && item.spoke_width > 0 {
                     item.connection = .Thermal
                 }
             }
@@ -187,6 +259,7 @@ pub fn refill_zones_with_project(mut b: pcb.Board, project: Option<kicad_pro.Pro
             // nanometres. Leave one nm for each rounding step.
             item.clearance = item.clearance.checked_add(2)?
             if item.edge_clearance is .Some(gap) { item.edge_clearance = .Some(gap.checked_add(2)?) }
+            polygon_reliefs(mut item,b,names[i],z.connect_pads == "thru_hole_only")?
             owners.push(id)
             zones.push(move item)
         }
