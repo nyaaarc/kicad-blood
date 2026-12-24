@@ -1,0 +1,47 @@
+namespace spice
+
+test "complete cir with source, RLC, controlled sources, diode and analyses" {
+    let c = lowpass()?
+    let tap = c.node("tap")
+    c.add("L1", 2, tap, .L(0.001))?
+    c.add("G1", tap, 0, .Vccs { cp: 1, cn: 2, gain: 0.1 })?
+    c.add("E1", tap, 0, .Vcvs { cp: 2, cn: 0, gain: 2.0 })?
+    c.add("D1", tap, 0, .Diode { saturation: 1e-14, ideality: 1.0 })?
+    let deck = Deck.new("Filter")
+    deck.analysis(.Op)
+    deck.circuit(c)
+    deck.analysis(.Dc { source: "V1", start: 0.0, stop: 5.0, step: 0.1 })
+    deck.analysis(.Ac { sweep: .Decade(10), start: 1.0, stop: 10000.0 })
+    deck.analysis(.Tran { step: 1e-6, stop: 0.01 })
+    assert deck.emit() == ".title Filter\nV1 in 0 DC 5.0 AC 1.0 0.0\nR1 in out 1000.0\nC1 out 0 1e-6\nL1 out tap 0.001\nG1 tap 0 in out 0.1\nE1 tap 0 out 0 2.0\nD1 tap 0 mdl_D1\n.model mdl_D1 D(IS=1e-14 N=1.0)\n.op\n.dc V1 0.0 5.0 0.1\n.ac dec 10 1.0 10000.0\n.tran 1e-6 0.01\n.end\n"
+}
+
+test "model cards, external transistors and hierarchical circuit" {
+    let child = Deck.new("unused")
+    child.external("Q1", .Bjt { collector: "c", base: "b", emitter: "0" }, "small")
+    child.external("2", .Diode { anode: "b", cathode: "c" }, "clamp")
+    let deck = Deck.new("Stage")
+    deck.include("models/diode library.lib")
+    deck.model("small", "NPN", "BF=120")
+    deck.model("switch", "NMOS", "VTO=2")
+    deck.external("1", .Mosfet { drain: "d", gate: "g", source: "0", bulk: "0", parameters: "L=1u W=10u" }, "switch")
+    deck.subckt("stage", ["c", "b"], child)
+    deck.instance("X1", ["d", "g"], "stage")
+    deck.analysis(.Ac { sweep: .Linear(20), start: 1.0, stop: 10.0 })
+    assert deck.emit() == ".title Stage\n.include \"models/diode library.lib\"\n.model small NPN(BF=120)\n.model switch NMOS(VTO=2)\nM1 d g 0 0 switch L=1u W=10u\n.subckt stage c b\nQ1 c b 0 small\nD2 b c clamp\n.ends stage\nX1 d g stage\n.ac lin 20 1.0 10.0\n.end\n"
+}
+
+test "pulse and sinusoidal independent sources" {
+    let c = Circuit.new()
+    let x = c.node("x")
+    let pulse = Source { wave: .Pulse { low: 0.0, high: 5.0, delay: 1.0, rise: 2.0, fall: 1.0, width: 1.0, period: 6.0 } }
+    assert pulse.at(0.5) == 0.0 && pulse.at(2.0) == 2.5
+    assert pulse.at(3.5) == 5.0 && pulse.at(4.5) == 2.5
+    assert pulse.at(6.0) == 0.0 && pulse.at(8.0) == 2.5
+    c.add("V1", x, 0, .V(move pulse))?
+    c.add("I1", 0, x, .I(Source { dc: 1.0, ac: 0.1, phase_deg: -90.0,
+        wave: .Sin { offset: 1.0, amplitude: 2.0, hz: 50.0, delay: 0.0, damping: 0.0, phase_deg: 30.0 } }))?
+    let deck = Deck.new("Sources")
+    deck.circuit(c)
+    assert deck.emit() == ".title Sources\nV1 x 0 DC 0.0 PULSE(0.0 5.0 1.0 2.0 1.0 1.0 6.0)\nI1 0 x DC 1.0 AC 0.1 -90.0 SIN(1.0 2.0 50.0 0.0 0.0 30.0)\n.end\n"
+}

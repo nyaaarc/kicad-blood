@@ -1,0 +1,63 @@
+namespace spice
+
+test "divider, interned ground and a floating node error" {
+    let c = Circuit.new()
+    let a = c.node("supply")
+    let b = c.node("tap")
+    assert c.node("GND") == 0
+    assert c.node("TAP") == b
+    c.add("V1", a, 0, .V(Source { dc: 12.0 }))?
+    c.add("R1", a, b, .R(2000.0))?
+    c.add("R2", b, 0, .R(1000.0))?
+    let x = c.op()?
+    assert x.len() == 3 && x[0] == 0.0
+    assert (x[b] - 4.0).abs() < 1e-10
+    let floating = c.node("float")
+    assert floating == 3
+    let bad = try c.op()
+    assert bad.is_err()
+}
+
+test "loaded Wheatstone bridge" {
+    let c = Circuit.new()
+    let a = c.node("a")
+    let b = c.node("b")
+    let d = c.node("d")
+    c.add("V1", a, 0, .V(Source { dc: 10.0 }))?
+    c.add("R1", a, b, .R(1000.0))?
+    c.add("R2", b, 0, .R(2000.0))?
+    c.add("R3", a, d, .R(2000.0))?
+    c.add("R4", d, 0, .R(1000.0))?
+    c.add("R5", b, d, .R(1000.0))?
+    let x = c.op()?
+    assert (x[b] - 40.0 / 7.0).abs() < 1e-10
+    assert (x[d] - 30.0 / 7.0).abs() < 1e-10
+}
+
+test "controlled sources and current polarity" {
+    let c = Circuit.new()
+    let a = c.node("in")
+    let b = c.node("e")
+    let d = c.node("out")
+    c.add("I1", 0, a, .I(Source { dc: 0.001 }))?
+    c.add("R1", a, 0, .R(1000.0))?
+    c.add("E1", b, 0, .Vcvs { cp: a, cn: 0, gain: 3.0 })?
+    c.add("G1", d, 0, .Vccs { cp: b, cn: a, gain: 0.002 })?
+    c.add("R2", d, 0, .R(1000.0))?
+    let x = c.op()?
+    assert (x[b] - 3.0).abs() < 1e-10
+    assert (x[d] + 4.0).abs() < 1e-10
+}
+
+test "Shockley forward bias converges to KCL" {
+    let c = Circuit.new()
+    let a = c.node("anode")
+    let b = c.node("supply")
+    c.add("V1", b, 0, .V(Source { dc: 5.0 }))?
+    c.add("R1", b, a, .R(1000.0))?
+    c.add("D1", a, 0, .Diode { saturation: 1e-12, ideality: 1.0 })?
+    let x = c.op()?
+    assert x[a] > 0.57 && x[a] < 0.58
+    let current = 1e-12 * ((x[a] / 0.025864925786).exp() - 1.0)
+    assert (current - (5.0 - x[a]) / 1000.0).abs() < 1e-12
+}

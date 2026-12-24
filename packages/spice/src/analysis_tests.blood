@@ -1,0 +1,104 @@
+namespace spice
+
+priv fn lowpass() -> Circuit fails { SimError } {
+    let c = Circuit.new()
+    let a = c.node("in")
+    let b = c.node("out")
+    c.add("V1", a, 0, .V(Source { dc: 5.0, ac: 1.0 }))?
+    c.add("R1", a, b, .R(1000.0))?
+    c.add("C1", b, 0, .C(1e-6))?
+    c
+}
+
+test "linear and decade AC sweeps hit the RC corner" {
+    let c = lowpass()?
+    let corner = 1000.0 / std.f64.TAU
+    let linear = c.ac(.Linear(3), corner * 0.5, corner * 1.5)?
+    let decade = c.ac(.Decade(10), corner / 10.0, corner * 10.0)?
+    assert linear.len() == 3 && decade.len() == 21
+    let v = linear[1].volts[2]
+    assert (v.re - 0.5).abs() < 1e-12 && (v.im + 0.5).abs() < 1e-12
+    assert (v.db() + 3.01029995664).abs() < 1e-10
+    assert (v.phase_deg() + 45.0).abs() < 1e-10
+    assert (decade[10].hz - corner).abs() < 1e-10
+    assert (decade[10].volts[2].phase_deg() + 45.0).abs() < 1e-10
+    assert decade[0].volts[2].db() > decade[20].volts[2].db()
+    let op = c.op()?
+    assert (op[2] - 5.0).abs() < 1e-12
+}
+
+test "RC step reaches one time constant with either integrator" {
+    let c = lowpass()?
+    let exact = 5.0 * (1.0 - 1.0 / std.f64.E)
+    let trap = c.tran(.Trapezoidal, 1e-5, 0.001)?
+    let euler = c.tran(.BackwardEuler, 1e-6, 0.001)?
+    assert trap.len() == 101 && euler.len() == 1001
+    assert trap[0].volts[2] == 0.0
+    assert (trap[100].volts[2] - exact).abs() < 0.00002
+    assert (euler[1000].volts[2] - exact).abs() < 0.001
+}
+
+test "RL decay and partial last time step" {
+    let c = Circuit.new()
+    let a = c.node("in")
+    let b = c.node("out")
+    c.add("V1", a, 0, .V(Source { dc: 1.0 }))?
+    c.add("R1", a, b, .R(10.0))?
+    c.add("L1", b, 0, .L(0.01))?
+    let samples = c.tran(.Trapezoidal, 1e-5, 0.001002)?
+    assert samples.len() == 102 && samples[101].time == 0.001002
+    assert (samples[100].volts[b] - 1.0 / std.f64.E).abs() < 1e-5
+    let dc = c.op()?
+    assert dc[b].abs() < 1e-12
+}
+
+test "series RLC at resonance and sine startup" {
+    let c = Circuit.new()
+    let a = c.node("in")
+    let b = c.node("L")
+    let d = c.node("C")
+    let hz = 1000.0 / std.f64.TAU
+    c.add("V1", a, 0, .V(Source { ac: 1.0, phase_deg: 90.0,
+        wave: .Sin { offset: 0.0, amplitude: 1.0, hz, delay: 0.0, damping: 0.0, phase_deg: 0.0 } }))?
+    c.add("R1", a, b, .R(1.0))?
+    c.add("L1", b, d, .L(0.001))?
+    c.add("C1", d, 0, .C(0.001))?
+    let ac = c.ac(.Linear(1), hz, hz)?
+    assert (ac[0].volts[d].re - 1.0).abs() < 1e-10
+    assert ac[0].volts[d].im.abs() < 1e-10
+    let samples = c.tran(.Trapezoidal, 1e-5, 0.04)?
+    assert (samples[4000].volts[d] + 40.0f64.cos()).abs() < 0.0001
+}
+
+test "diode small-signal resistance and AC current phase" {
+    let c = Circuit.new()
+    let a = c.node("anode")
+    c.add("I1", 0, a, .I(Source { dc: 0.001, ac: 1.0, phase_deg: -90.0 }))?
+    c.add("D1", a, 0, .Diode { saturation: 1e-12, ideality: 1.5 })?
+    let points = c.ac(.Linear(1), 1.0, 1.0)?
+    let incremental = 1.5 * 0.025864925786 / (0.001 + 1e-12)
+    assert points[0].volts[a].re.abs() < 1e-10
+    assert (points[0].volts[a].im + incremental).abs() < 1e-8
+}
+
+test "reject invalid analysis parameters and avoid duplicate stop time" {
+    let c = lowpass()?
+    let zero = try c.tran(.Trapezoidal, 0.0, 0.001)
+    let decreasing = try c.ac(.Linear(10), 10.0, 1.0)
+    let invalid = try c.ac(.Decade(0), 1.0, 10.0)
+    assert zero.is_err() && decreasing.is_err() && invalid.is_err()
+    let samples = c.tran(.BackwardEuler, 0.3, 0.9)?
+    assert samples.len() == 4 && samples[3].time == 0.9
+}
+
+test "pulse drives a capacitor through the transient source path" {
+    let c = Circuit.new()
+    let p = c.node("p")
+    c.add("I1", 0, p, .I(Source { wave: .Pulse { low: 0.0, high: 2.0, delay: 0.5,
+        rise: 0.0, fall: 0.0, width: 0.5, period: 2.0 } }))?
+    c.add("C1", p, 0, .C(1.0))?
+    let samples = c.tran(.BackwardEuler, 0.25, 1.25)?
+    assert samples[1].volts[p] == 0.0
+    assert samples[2].volts[p] == 0.5
+    assert samples[5].volts[p] == 1.0
+}

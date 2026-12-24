@@ -1,0 +1,124 @@
+namespace spice
+
+@derive(Copy)
+pub enum Wave {
+    Constant,
+    Pulse { low: f64, high: f64, delay: f64, rise: f64, fall: f64, width: f64, period: f64 },
+    Sin { offset: f64, amplitude: f64, hz: f64, delay: f64, damping: f64, phase_deg: f64 },
+}
+
+pub struct Source {
+    pub dc: f64 = 0.0,
+    pub ac: f64 = 0.0,
+    pub phase_deg: f64 = 0.0,
+    pub wave: Wave = .Constant,
+}
+
+pub fn Source.at(s: Source, time: f64) -> f64 {
+    match s.wave {
+        .Constant => s.dc,
+        .Sin { offset, amplitude, hz, delay, damping, phase_deg } => {
+            let t = (time - delay).max(0.0)
+            offset + amplitude * (-damping * t).exp() * (std.f64.TAU * hz * t + phase_deg * std.f64.PI / 180.0).sin()
+        },
+        .Pulse { low, high, delay, rise, fall, width, period } => {
+            if time < delay { return low }
+            let t = time - delay
+            if period > 0.0 { t = t.rem_euclid(period) }
+            if t < rise { return low + (high - low) * t / rise }
+            t -= rise
+            if t < width { return high }
+            t -= width
+            if t < fall { return high + (low - high) * t / fall }
+            low
+        },
+    }
+}
+
+pub enum Device {
+    R(f64), C(f64), L(f64), V(Source), I(Source),
+    Vcvs { cp: u64, cn: u64, gain: f64 },
+    Vccs { cp: u64, cn: u64, gain: f64 },
+    Diode { saturation: f64, ideality: f64 },
+}
+
+priv struct Part {
+    name: str, p: u64, n: u64, device: Device, branch: u64,
+}
+
+pub struct Circuit {
+    priv nodes: Vec<str>,
+    priv parts: Vec<Part>,
+    priv branches: u64,
+    priv nonlinear: bool,
+}
+
+pub fn Circuit.new() -> Circuit {
+    Circuit { nodes: ["0"], parts: [], branches: 0, nonlinear: false }
+}
+
+/// Intern a node and return its index in every solution. Ground is always 0.
+pub fn Circuit.node(mut c: Circuit, name: str) -> u64 {
+    let key = std.text.ascii_lower_str(name)
+    if key == "gnd" { return 0 }
+    for i in 0..c.nodes.len() {
+        if std.text.ascii_lower_str(c.nodes[i]) == key { return i }
+    }
+    c.nodes.push(name.clone())
+    c.nodes.len() - 1
+}
+
+priv fn prefix(device: Device) -> str {
+    match device {
+        .R(_) => "R", .L(_) => "L", .C(_) => "C", .V(_) => "V", .I(_) => "I",
+        .Vcvs { .. } => "E", .Vccs { .. } => "G", .Diode { .. } => "D",
+    }
+}
+
+priv fn token(s: str) -> bool {
+    !s.is_empty() && !s.contains(" ") && !s.contains("\t") && !s.contains("\n") && !s.contains("\r")
+}
+
+/// Supply a full SPICE reference or just its suffix. Current flows from p to n.
+pub fn Circuit.add(mut c: Circuit, reference: str, p: u64, n: u64, move device: Device) fails { SimError } {
+    let count = c.nodes.len()
+    if p >= count || n >= count || !token(reference) || !token(c.nodes[p]) || !token(c.nodes[n]) {
+        fail .Invalid
+    }
+    let name = designator(prefix(device), reference)
+    let key = std.text.ascii_lower_str(name)
+    for part in c.parts {
+        if std.text.ascii_lower_str(part.name) == key { fail .Invalid }
+    }
+    match device {
+        .R(v) | .L(v) | .C(v) => { if !v.is_finite() || v <= 0.0 { fail .Invalid } },
+        .Vcvs { cp, cn, gain } | .Vccs { cp, cn, gain } => {
+            if cp >= count || cn >= count || !gain.is_finite() || !token(c.nodes[cp]) || !token(c.nodes[cn]) {
+                fail .Invalid
+            }
+        },
+        .Diode { saturation, ideality } => {
+            if saturation <= 0.0 || ideality <= 0.0 || !saturation.is_finite() || !ideality.is_finite() {
+                fail .Invalid
+            }
+            c.nonlinear = true
+        },
+        .V(s) | .I(s) => { if !valid_source(s) { fail .Invalid } },
+    }
+    let branch = c.branches
+    if device is .V(_) | .Vcvs { .. } | .L(_) | .C(_) { c.branches += 1 }
+    c.parts.push(Part { name, p, n, device, branch })
+}
+
+priv fn valid_source(s: Source) -> bool {
+    if !s.dc.is_finite() || !s.ac.is_finite() || !s.phase_deg.is_finite() { return false }
+    match s.wave {
+        .Constant => true,
+        .Sin { offset, amplitude, hz, delay, damping, phase_deg } =>
+            offset.is_finite() && amplitude.is_finite() && hz.is_finite() && delay.is_finite() &&
+            damping.is_finite() && phase_deg.is_finite() && hz >= 0.0 && delay >= 0.0,
+        .Pulse { low, high, delay, rise, fall, width, period } =>
+            low.is_finite() && high.is_finite() && (delay + rise + fall + width + period).is_finite() &&
+            delay >= 0.0 && rise >= 0.0 && fall >= 0.0 && width >= 0.0 && period > 0.0,
+    }
+}

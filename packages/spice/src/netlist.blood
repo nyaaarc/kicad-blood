@@ -1,0 +1,113 @@
+namespace spice
+
+pub enum Analysis {
+    Op,
+    Dc { source: str, start: f64, stop: f64, step: f64 },
+    Ac { sweep: Sweep, start: f64, stop: f64 },
+    Tran { step: f64, stop: f64 },
+}
+
+/// Export-only model cards and external devices stay out of the MNA circuit.
+/// Net names, pin lists, model parameters and paths are trusted SPICE text.
+pub struct Deck { priv title: str, priv body: str, priv analyses: str }
+
+pub fn Deck.new(title: str) -> Deck {
+    Deck { title: title.clone(), body: "", analyses: "" }
+}
+
+priv fn source_card(s: Source) -> str {
+    let line = "DC ${s.dc}"
+    if s.ac != 0.0 { line.push(" AC ${s.ac} ${s.phase_deg}") }
+    match s.wave {
+        .Constant => {},
+        .Pulse { low, high, delay, rise, fall, width, period } =>
+            line.push(" PULSE($low $high $delay $rise $fall $width $period)"),
+        .Sin { offset, amplitude, hz, delay, damping, phase_deg } =>
+            line.push(" SIN($offset $amplitude $hz $delay $damping $phase_deg)"),
+    }
+    line
+}
+
+/// Emit all simulated elements, including a local model for each Shockley diode.
+pub fn Deck.circuit(mut deck: Deck, c: Circuit) {
+    for part in c.parts {
+        let name: view str = part.name
+        deck.body.push("$name ${c.nodes[part.p]} ${c.nodes[part.n]} ")
+        match part.device {
+            .R(v) | .C(v) | .L(v) => deck.body.push("$v"),
+            .V(s) | .I(s) => deck.body.push(source_card(s)),
+            .Vcvs { cp, cn, gain } | .Vccs { cp, cn, gain } =>
+                deck.body.push("${c.nodes[cp]} ${c.nodes[cn]} $gain"),
+            .Diode { saturation, ideality } =>
+                deck.body.push("mdl_$name\n.model mdl_$name D(IS=$saturation N=$ideality)"),
+        }
+        deck.body.push("\n")
+    }
+}
+
+pub fn Deck.include(mut deck: Deck, path: str) {
+    deck.body.push(".include \"$path\"\n")
+}
+
+pub fn Deck.model(mut deck: Deck, name: str, kind: str, parameters: str) {
+    deck.body.push(".model $name $kind($parameters)\n")
+}
+
+priv fn designator(kind: str, reference: str) -> str {
+    if !reference.is_empty() && std.text.ascii_lower(reference.byte(0)) == std.text.ascii_lower(kind.byte(0)) {
+        return reference.clone()
+    }
+    "$kind$reference"
+}
+
+pub enum External {
+    Diode { anode: str, cathode: str },
+    Bjt { collector: str, base: str, emitter: str },
+    Mosfet { drain: str, gate: str, source: str, bulk: str, parameters: str },
+}
+
+pub fn Deck.external(mut deck: Deck, reference: str, pins: External, model: str) {
+    match pins {
+        .Diode { anode, cathode } =>
+            deck.body.push("${designator("D", reference)} $anode $cathode $model"),
+        .Bjt { collector, base, emitter } =>
+            deck.body.push("${designator("Q", reference)} $collector $base $emitter $model"),
+        .Mosfet { drain, gate, source, bulk, parameters } => {
+            deck.body.push("${designator("M", reference)} $drain $gate $source $bulk $model")
+            if !parameters.is_empty() { deck.body.push(" $parameters") }
+        },
+    }
+    deck.body.push("\n")
+}
+
+pub fn Deck.instance(mut deck: Deck, reference: str, nodes: [str], name: str) {
+    deck.body.push(designator("X", reference))
+    for node in nodes { deck.body.push(" $node") }
+    deck.body.push(" $name\n")
+}
+
+/// Embed only the child circuit body, leaving title and analyses at top level.
+pub fn Deck.subckt(mut deck: Deck, name: str, pins: [str], child: Deck) {
+    deck.body.push(".subckt $name")
+    for pin in pins { deck.body.push(" $pin") }
+    deck.body.push("\n${child.body}.ends $name\n")
+}
+
+pub fn Deck.analysis(mut deck: Deck, analysis: Analysis) {
+    match analysis {
+        .Op => deck.analyses.push(".op\n"),
+        .Dc { source, start, stop, step } => deck.analyses.push(".dc $source $start $stop $step\n"),
+        .Tran { step, stop } => deck.analyses.push(".tran $step $stop\n"),
+        .Ac { sweep, start, stop } => {
+            let spec = match sweep {
+                .Linear(n) => "lin $n",
+                .Decade(n) => "dec $n",
+            }
+            deck.analyses.push(".ac $spec $start $stop\n")
+        },
+    }
+}
+
+pub fn Deck.emit(deck: Deck) -> str {
+    ".title ${deck.title}\n${deck.body}${deck.analyses}.end\n"
+}

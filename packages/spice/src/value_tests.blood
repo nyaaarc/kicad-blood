@@ -1,0 +1,25 @@
+namespace spice
+
+test "engineering values, RKM marks and units" {
+    assert parse_value("4k7")? == 4700.0
+    assert parse_value("4R7")? == 4.7
+    assert parse_value("1Meg")? == 1e6
+    assert (parse_value("22p")? - 22e-12).abs() < 1e-24
+    assert (parse_value("100n")? - 1e-7).abs() < 1e-19
+    assert parse_value("10k")? == 10000.0
+    assert parse_value("2k2")? == 2200.0
+    assert parse_value("1G")? == 1e9
+    assert parse_value("100m")? == 0.1
+    assert parse_value("100M")? == 0.1
+    assert (parse_value(" 4.7µF ")? - 4.7e-6).abs() < 1e-18
+    assert (parse_value("4.7u")? - 4.7e-6).abs() < 1e-18
+    assert parse_value("-2.5e-3")? == -0.0025
+    assert parse_value("1kΩ")? == 1000.0
+}
+
+test "reject malformed values" {
+    for s in ["", ".", "k", "1e", "5k.1", "2.5k4", "1xx", "1k2k"] {
+        let result = try parse_value(s)
+        assert result.is_err()
+    }
+}

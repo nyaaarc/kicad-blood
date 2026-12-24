@@ -1,0 +1,74 @@
+namespace spice
+
+/// Linear counts both endpoints. Decade counts intervals per decade.
+@derive(Copy)
+pub enum Sweep { Linear(u64), Decade(u64) }
+
+pub struct AcPoint { pub hz: f64, pub volts: Vec<Complex> }
+
+priv fn frequency(c: Circuit, bias: Vec<f64>, hz: f64) -> AcPoint fails { SimError } {
+    let m = assemble(c, .Ac(std.f64.TAU * hz), bias, [])?
+    let a = Vec.with_capacity<Complex>(m.a.len())
+    for i in 0..m.a.len() { a.push(Complex { re: m.a[i], im: m.imag[i] }) }
+    let volts = eliminate(move a, m.n)?
+    volts.truncate(c.nodes.len())
+    AcPoint { hz, volts }
+}
+
+/// Small-signal analysis. Linearize diodes once at the DC operating point.
+pub fn Circuit.ac(c: Circuit, sweep: Sweep, start: f64, stop: f64) -> Vec<AcPoint> fails { SimError } {
+    if !start.is_finite() || !stop.is_finite() || start <= 0.0 || stop < start { fail .Invalid }
+    let bias = if c.nonlinear { c.op()? } else { [] }
+    let points: Vec<AcPoint> = []
+    match sweep {
+        .Linear(count) => {
+            if count == 0 { fail .Invalid }
+            for i in 0..count {
+                let hz = if i == 0 { start } else if i == count - 1 { stop } else {
+                    start + (stop - start) * (i.to_f64() / (count - 1).to_f64())
+                }
+                points.push(frequency(c, bias, hz)?)
+            }
+        },
+        .Decade(density) => {
+            if density == 0 { fail .Invalid }
+            let span = stop.log10() - start.log10()
+            let last = (span * density.to_f64() + 1e-10).floor().to_u64()
+            for i in 0..=last {
+                let exponent = i.to_f64() / density.to_f64()
+                let hz = if i == 0 { start } else if (exponent - span).abs() < 1e-12 { stop }
+                    else { 10.0f64.pow(start.log10() + exponent) }
+                points.push(frequency(c, bias, hz)?)
+            }
+        },
+    }
+    points
+}
+
+@derive(Copy)
+pub enum Integration { BackwardEuler, Trapezoidal }
+
+pub struct Sample { pub time: f64, pub volts: Vec<f64> }
+
+/// Zero initial capacitor voltages and inductor currents. Includes t=0 and
+/// the exact stop time, taking a shorter final step when necessary.
+pub fn Circuit.tran(c: Circuit, method: Integration, step: f64, stop: f64) -> Vec<Sample> fails { SimError } {
+    if !step.is_finite() || !stop.is_finite() || step <= 0.0 || stop < 0.0 { fail .Invalid }
+    let count = c.nodes.len()
+    let old = solve_real(c, .Initial, zeros(count + c.branches))?
+    let samples: Vec<Sample> = [Sample { time: 0.0, volts: old.slice(0, count) }]
+    let previous = 0.0f64
+    let trap = method is .Trapezoidal
+    while previous < stop {
+        // Snap endpoint roundoff to stop, avoiding a spurious near-zero step.
+        let grid = samples.len().to_f64() * step
+        let t = if stop - grid <= 4.0 * std.f64.EPSILON * stop { stop } else { grid }
+        if t <= previous { fail .Invalid }
+        let mode = Mode.Time { t, dt: t - previous, trap }
+        let next = solve_real(c, mode, old)?
+        samples.push(Sample { time: t, volts: next.slice(0, count) })
+        old = next
+        previous = t
+    }
+    samples
+}

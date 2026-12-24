@@ -1,0 +1,78 @@
+namespace spice
+
+@derive(Copy)
+pub enum SimError { Invalid, Singular, NonFinite, NoConvergence }
+
+@derive(Copy)
+pub struct Complex { pub re: f64 = 0.0, pub im: f64 = 0.0 }
+
+pub fn Complex.magnitude(z: Complex) -> f64 { z.re.hypot(z.im) }
+pub fn Complex.db(z: Complex) -> f64 { 20.0 * z.magnitude().log10() }
+pub fn Complex.phase_deg(z: Complex) -> f64 { z.im.atan2(z.re) * 180.0 / std.f64.PI }
+
+priv trait Scalar {
+    fn size(x: Self) -> f64
+    fn minus_product(x: Self, a: Self, b: Self) -> Self
+    fn divided(x: Self, y: Self) -> Self
+}
+
+impl Scalar for f64 {
+    fn size(x: f64) -> f64 { x.abs() }
+    fn minus_product(x: f64, a: f64, b: f64) -> f64 { x - a * b }
+    fn divided(x: f64, y: f64) -> f64 { x / y }
+}
+
+impl Scalar for Complex {
+    fn size(x: Complex) -> f64 { x.magnitude() }
+    fn minus_product(x: Complex, a: Complex, b: Complex) -> Complex {
+        Complex { re: x.re - (a.re * b.re - a.im * b.im), im: x.im - (a.re * b.im + a.im * b.re) }
+    }
+    fn divided(x: Complex, y: Complex) -> Complex {
+        // Scale by the larger component so small admittances need no squaring.
+        if y.re.abs() >= y.im.abs() {
+            let r = y.im / y.re
+            let d = y.re + y.im * r
+            return Complex { re: (x.re + x.im * r) / d, im: (x.im - x.re * r) / d }
+        }
+        let r = y.re / y.im
+        let d = y.im + y.re * r
+        Complex { re: (x.re * r + x.im) / d, im: (x.im * r - x.re) / d }
+    }
+}
+
+// Row-major augmented matrix. Include node zero as a fixed zero-voltage row.
+priv fn eliminate<T: Scalar + Copy>(move a: Vec<T>, n: u64) -> Vec<T> fails { SimError } {
+    let stride = n + 1
+    for k in 0..n {
+        let pivot = k
+        for i in (k + 1)..n {
+            if a[i * stride + k].size() > a[pivot * stride + k].size() { pivot = i }
+        }
+        if a[pivot * stride + k].size() == 0.0 { fail .Singular }
+        if pivot != k {
+            for j in k..stride {
+                a.swap(k * stride + j, pivot * stride + j)
+            }
+        }
+        for i in (k + 1)..n {
+            if a[i * stride + k].size() == 0.0 { continue }
+            let factor = a[i * stride + k].divided(a[k * stride + k])
+            for j in (k + 1)..stride {
+                let idx = i * stride + j
+                let reduced = a[idx].minus_product(factor, a[k * stride + j])
+                a[idx] = reduced
+            }
+        }
+    }
+    let result = Vec.with_capacity<T>(n)
+    for i in 0..n { result.push(a[i * stride + n].clone()) }
+    let row = n
+    while row > 0 {
+        row -= 1
+        let v = result[row].clone()
+        for j in (row + 1)..n { v = v.minus_product(a[row * stride + j], result[j]) }
+        result[row] = v.divided(a[row * stride + row])
+        if !result[row].size().is_finite() { fail .NonFinite }
+    }
+    result
+}

@@ -1,0 +1,179 @@
+namespace spice
+
+// Real matrices stay real throughout DC and time stepping. AC adds a second
+// plane for imaginary coefficients and combines the two at factorization.
+priv struct System { n: u64, a: Vec<f64>, imag: Vec<f64> }
+
+priv fn zeros(n: u64) -> Vec<f64> {
+    let values = Vec.with_capacity<f64>(n)
+    for i in 0..n { values.push(0.0) }
+    values
+}
+
+priv fn System.add(mut m: System, row: u64, col: u64, value: f64) {
+    if row != 0 { m.a[row * (m.n + 1) + col] += value }
+}
+
+priv fn System.j(mut m: System, row: u64, col: u64, value: f64) {
+    if row != 0 { m.imag[row * (m.n + 1) + col] += value }
+}
+
+priv fn System.current(mut m: System, p: u64, n: u64, value: f64) {
+    let rhs = m.n
+    m.add(p, rhs, -value)
+    m.add(n, rhs, value)
+}
+
+priv fn System.g(mut m: System, p: u64, n: u64, cp: u64, cn: u64, gain: f64) {
+    m.add(p, cp, gain)
+    m.add(p, cn, -gain)
+    m.add(n, cp, -gain)
+    m.add(n, cn, gain)
+}
+
+@derive(Copy)
+priv enum Mode {
+    Dc, Ac(f64), Initial, Time { t: f64, dt: f64, trap: bool },
+}
+
+priv fn excitation(source: Source, mode: Mode) -> Complex {
+    match mode {
+        .Dc => Complex { re: source.dc },
+        .Initial => Complex { re: source.at(0.0) },
+        .Time { t, .. } => Complex { re: source.at(t) },
+        .Ac(_) => {
+            let angle = source.phase_deg * std.f64.PI / 180.0
+            Complex { re: source.ac * angle.cos(), im: source.ac * angle.sin() }
+        },
+    }
+}
+
+// Auxiliary current unknowns let L and C share the same ordering across
+// analyses. In DC the capacitor is open and the inductor is shorted.
+priv fn reactive(mut m: System, part: Part, b: u64, mode: Mode, old: Vec<f64>, value: f64, cap: bool) {
+    let p = part.p
+    let n = part.n
+    let rhs = m.n
+    if mode is .Initial {
+        if cap {
+            m.add(b, p, 1.0)
+            m.add(b, n, -1.0)
+        } else { m.add(b, b, 1.0) }
+        return
+    }
+    if cap { m.add(b, b, 1.0) }
+    else {
+        m.add(b, p, 1.0)
+        m.add(b, n, -1.0)
+    }
+    match mode {
+        .Ac(omega) => {
+            if cap {
+                m.j(b, p, -omega * value)
+                m.j(b, n, omega * value)
+            } else { m.j(b, b, -omega * value) }
+        },
+        .Time { dt, trap, .. } => {
+            let k = if trap { 2.0 * value / dt } else { value / dt }
+            let v = old[p] - old[n]
+            if cap {
+                m.add(b, p, -k)
+                m.add(b, n, k)
+                m.add(b, rhs, -k * v - (if trap { old[b] } else { 0.0 }))
+            } else {
+                m.add(b, b, -k)
+                m.add(b, rhs, -k * old[b] - (if trap { v } else { 0.0 }))
+            }
+        },
+        .Dc | .Initial => {},
+    }
+}
+
+priv fn assemble(c: Circuit, mode: Mode, guess: Vec<f64>, old: Vec<f64>) -> System fails { SimError } {
+    let size = c.nodes.len() + c.branches
+    let cells = size * (size + 1)
+    let ac = mode is .Ac(_)
+    let m = System { n: size, a: zeros(cells), imag: if ac { zeros(cells) } else { [] } }
+    m.a[0] = 1.0
+    for part in c.parts {
+        let p = part.p
+        let n = part.n
+        let b = c.nodes.len() + part.branch
+        if part.device is .V(_) | .Vcvs { .. } | .L(_) | .C(_) {
+            m.add(p, b, 1.0)
+            m.add(n, b, -1.0)
+        }
+        match part.device {
+            .R(r) => m.g(p, n, p, n, 1.0 / r),
+            .C(v) => reactive(mut m, part, b, mode, old, v, true),
+            .L(v) => reactive(mut m, part, b, mode, old, v, false),
+            .I(s) => {
+                let drive = excitation(s, mode)
+                m.current(p, n, drive.re)
+                if ac {
+                    m.j(p, size, -drive.im)
+                    m.j(n, size, drive.im)
+                }
+            },
+            .V(s) => {
+                let drive = excitation(s, mode)
+                m.add(b, p, 1.0)
+                m.add(b, n, -1.0)
+                m.add(b, size, drive.re)
+                if ac { m.j(b, size, drive.im) }
+            },
+            .Vccs { cp, cn, gain } => m.g(p, n, cp, cn, gain),
+            .Vcvs { cp, cn, gain } => {
+                m.add(b, p, 1.0)
+                m.add(b, n, -1.0)
+                m.add(b, cp, -gain)
+                m.add(b, cn, gain)
+            },
+            .Diode { saturation, ideality } => {
+                // Shockley tangent at the current iterate (27 degrees C).
+                let vt = ideality * 0.025864925786
+                let v = guess[p] - guess[n]
+                let forward = saturation * (v / vt).exp()
+                let g = forward / vt
+                if !g.is_finite() { fail .NonFinite }
+                m.g(p, n, p, n, g)
+                if !ac { m.current(p, n, forward - saturation - g * v) }
+            },
+        }
+    }
+    m
+}
+
+priv fn solve_real(c: Circuit, mode: Mode, old: Vec<f64>) -> Vec<f64> fails { SimError } {
+    let n = c.nodes.len() + c.branches
+    let guess = if c.nonlinear { old.clone() } else { [] }
+    for iteration in 0..128u64 {
+        let matrix = assemble(c, mode, guess, old)?
+        let next = eliminate(move matrix.a, n)?
+        if !c.nonlinear { return next }
+        let error = 0.0f64
+        let damping = 1.0f64
+        for part in c.parts {
+            if part.device is .Diode { ideality, .. } {
+                let v = guess[part.p] - guess[part.n]
+                let delta = (next[part.p] - next[part.n]) - v
+                error = error.max(delta.abs())
+                // Limit forward junction steps, leaving reverse steps unrestricted.
+                if delta > 0.1 * ideality { damping = damping.min(0.1 * ideality / delta) }
+            }
+        }
+        if error < 1e-11 { return next }
+        for i in 0..n {
+            let step = damping * (next[i] - guess[i])
+            guess[i] += step
+        }
+    }
+    fail .NoConvergence
+}
+
+/// Node voltages in Circuit.node order, including ground.
+pub fn Circuit.op(c: Circuit) -> Vec<f64> fails { SimError } {
+    let x = solve_real(c, .Dc, zeros(c.nodes.len() + c.branches))?
+    x.truncate(c.nodes.len())
+    x
+}
