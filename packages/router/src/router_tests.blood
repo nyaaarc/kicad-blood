@@ -1,0 +1,274 @@
+namespace router
+
+fn pt(x: i64, y: i64, layer: u64) -> Point {
+    Point { x: x * 500000, y: y * 500000, layer }
+}
+
+fn pair(id: u64, a: Point, b: Point) -> Net {
+    Net { id, pads: [Terminal { at: a }, Terminal { at: b }] }
+}
+
+fn crossing(layers: u64) -> Board {
+    Board {
+        cols: 17, rows: 17, layers, pitch: 500000, present: 500,
+        nets: [pair(1,pt(0,8,0),pt(16,8,0)),pair(2,pt(8,0,0),pt(8,16,0))],
+    }
+}
+
+test "Prim contracts existing copper and still connects coincident layers" {
+    let pads = [
+        Terminal { at: pt(0,0,0), island: 7 },
+        Terminal { at: pt(10,0,0), island: 7 },
+        Terminal { at: pt(13,4,0) },
+        Terminal { at: pt(13,4,1) },
+        Terminal { at: pt(13,5,1) },
+    ]
+    let tree = ratsnest(42,pads,.Euclidean)
+    assert tree.wires.len() == 3
+    assert tree.euclidean_nm == 3000000.0
+    assert tree.manhattan_nm == 4000000
+    assert tree.wires[0].net == 42
+    assert tree.wires[0].a == pads[1].at
+    assert ratsnest(42,pads,.Manhattan).manhattan_nm == 4000000
+    assert ratsnest(42,[],.Manhattan).wires.is_empty()
+}
+
+fn via_count(solution: Solution) -> u64 {
+    let count = 0u64
+    for path in solution.routes {
+        for s in strokes(path) {
+            if s.a.layer != s.b.layer { count = count + 1 }
+        }
+    }
+    count
+}
+
+test "two layer crossing negotiates a clean bridge and preserves endpoints" {
+    let board = crossing(2)
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.routes.len() == 2
+    assert sol.initial_conflicts > 0
+    assert sol.history_cells > 0
+    assert sol.iterations > 1
+    assert via_count(sol) >= 2
+    assert sol.audit.clean()
+    assert audit(board,sol.routes).clean()
+}
+
+test "four layer crossing uses an inner plane with back copper unavailable" {
+    let board = crossing(4)
+    board.blocks.push(Block { lo: pt(7,7,3), hi: pt(9,9,3) })
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.clean()
+    assert sol.audit.missing == 0 && sol.audit.shorts == 0 && sol.audit.clearance == 0
+    assert via_count(sol) >= 2
+    let inner = false
+    for path in sol.routes {
+        for p in path.points {
+            if p.layer == 1 || p.layer == 2 { inner = true }
+        }
+    }
+    assert inner
+}
+
+test "cap returns the unresolved short instead of claiming success" {
+    let board = crossing(2)
+    board.max_iterations = 1
+    let .Some(sol) = route(board) else { assert false; return }
+    assert !sol.audit.clean()
+    assert sol.audit.shorts == 1
+    assert sol.audit.clearance == 1
+    assert sol.iterations == 1
+}
+
+test "six layer through vias honor every intermediate keepout" {
+    let board = Board { cols: 5, rows: 5, layers: 6, pitch: 500000,
+        nets: [pair(5,pt(2,2,0),pt(2,2,5))],
+        blocks: [Block { lo: pt(2,2,3), hi: pt(2,2,3) }],
+    }
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.clean()
+    assert via_count(sol) == 1
+    assert sol.routes[0].points.len() >= 4
+    assert (layer_name(0,6) ?? "") == "F.Cu"
+    assert (layer_name(4,6) ?? "") == "In4.Cu"
+    assert (layer_name(5,6) ?? "") == "B.Cu"
+    assert layer_name(6,6).is_none()
+}
+
+test "fully blocked wall is disconnected and off-grid pads are rejected" {
+    let board = Board { cols: 9, rows: 9, layers: 2, pitch: 500000,
+        nets: [pair(1,pt(0,4,0),pt(8,4,0))],
+        blocks: [Block { lo: pt(4,0,0), hi: pt(4,8,1) }],
+    }
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.missing == 1
+    assert !sol.audit.clean()
+    board.nets[0].pads[0].at.x = 1
+    assert route(board).is_none()
+}
+
+test "optimizer merges collinear runs, removes via excursions and shortens a detour" {
+    let a = pt(0,3,0)
+    let b = pt(8,3,0)
+    let board = Board { cols: 9, rows: 9, layers: 2, pitch: 500000, nets: [pair(1,a,b)] }
+    let branch = Route {
+        wire: Airwire { net: 1, a, b }, rules: Rules {},
+        points: [a,pt(1,3,0),pt(2,3,0),pt(2,3,1),pt(3,4,1),pt(4,3,1),pt(4,3,0),b],
+    }
+    let result = optimize(board,branch,[])
+    assert result.len() == 2
+    assert result[0] == a && result[1] == b
+    assert track_length(result) < track_length(branch.points)
+    branch.points = result
+    assert audit(board,[branch]).clean()
+}
+
+test "chamfer cuts a clear right angle but cannot cut across a pad" {
+    let board = Board { cols: 9, rows: 9, layers: 2, pitch: 500000 }
+    let a = pt(0,1,0)
+    let b = pt(7,5,0)
+    let branch = Route { wire: Airwire { net: 3, a, b }, rules: Rules {}, points: [a,pt(7,1,0),b] }
+    let result = optimize(board,branch,[])
+    assert result.len() == 4
+    assert result[1] == pt(6,1,0) && result[2] == pt(7,2,0)
+    let corner = Point { x: 3250000, y: 750000 }
+    board.blocks.push(Block { lo: corner, hi: corner, owner: .Some(2) })
+    assert optimize(board,branch,[]).len() == 3
+}
+
+test "diagonal crossing has a short even without shared grid cells" {
+    let board = Board { cols: 2, rows: 2, layers: 2, pitch: 500000,
+        nets: [pair(1,pt(0,0,0),pt(1,1,0)),pair(2,pt(0,1,0),pt(1,0,0))],
+    }
+    let paths = plan(board)
+    for path in mut paths { path.points = [path.wire.a,path.wire.b] }
+    let result = audit(board,paths)
+    assert result.shorts == 1 && result.clearance == 1
+    paths[0].points.clear()
+    assert audit(board,paths).missing == 1
+}
+
+test "clearance considers both net rules, odd widths and exact boundary" {
+    let a = stroke(1,Rules { width: 150001 },pt(0,0,0),pt(10,0,0))
+    let b = stroke(2,Rules { width: 249999, clearance: 300000 },pt(0,1,0),pt(10,1,0))
+    assert !conflict(a,b,false)
+    b.diameter = b.diameter + 1
+    assert conflict(a,b,false)
+    assert !conflict(a,b,true)
+}
+
+test "trace length includes signed arcs and skew is absolute" {
+    let line = Airwire { net: 1, a: pt(0,0,0), b: pt(3,4,0) }
+    let arc = Arc { radius: 1000000, sweep_udeg: -90000000 }
+    let length = trace_length([line],[arc])
+    assert skew(length,4070796.32679) < 0.001
+    assert skew(4070796.32679,length) < 0.001
+}
+
+test "multi-fold length tuning meets nm tolerance, avoids obstacles and respects spacing" {
+    let board = Board { cols: 21, rows: 21, pitch: 500000, layers: 2,
+        blocks: [Block { lo: pt(0,11,0), hi: pt(20,20,0) }],
+    }
+    let wire = Airwire { net: 1, a: pt(0,10,0), b: pt(20,10,0) }
+    let spec = Tuning { wire, rules: Rules {}, target_nm: 18000001, tolerance_nm: 1, max_amplitude: 1500000 }
+    let .Some(path) = meander(board,spec,[]) else { assert false; return }
+    assert path[0] == wire.a && path[path.len()-1] == wire.b
+    assert path.len() >= 12
+    assert skew(track_length(path),spec.target_nm.to_f64()) <= 1.0
+    for p in path { assert p.y <= wire.a.y && p.y >= wire.a.y - spec.max_amplitude }
+    assert fits(board,spec,path,[])
+    spec.tolerance_nm = 0
+    assert meander(board,spec,[]).is_none()
+    spec.target_nm = 9000000
+    assert meander(board,spec,[]).is_none()
+}
+
+test "dense breakout resolves initial crossing conflicts through negotiation" {
+    let board = breakout()
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.clean()
+    assert sol.initial_conflicts >= 9
+    assert sol.routes.len() == 6
+    assert sol.history_cells > 0 && sol.iterations > 1
+    assert audit(board,sol.routes).clean()
+}
+
+test "existing T junction, through via and pad interior form one island" {
+    let net = pair(4,pt(2,4,0),pt(5,4,2))
+    net.copper.push(Copper { a: pt(0,4,0), b: pt(8,4,0) })
+    net.copper.push(Copper { a: pt(5,1,0), b: pt(5,4,0) })
+    net.copper.push(Copper { a: pt(5,4,0), b: pt(5,4,3) })
+    assert net_ratsnest(net,.Euclidean).wires.is_empty()
+    net.pads.push(Terminal { at: pt(10,4,0) })
+    let tree = net_ratsnest(net,.Manhattan)
+    assert tree.wires.len() == 1
+    assert tree.manhattan_nm == 1000000
+    let board = Board { cols: 11, rows: 9, layers: 4, pitch: 500000, nets: [net] }
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.clean() && sol.routes.len() == 1
+    assert sol.routes[0].wire.a == pt(8,4,0) || sol.routes[0].wire.b == pt(8,4,0)
+}
+
+test "overlapping fixed pads are not declared routable or negotiated away" {
+    let board = Board { cols: 4, rows: 4, layers: 2, pitch: 500000, nets: [
+        Net { id: 1, pads: [Terminal { at: pt(1,1,0), diameter: 600000 }] },
+        Net { id: 2, pads: [Terminal { at: pt(2,1,0), diameter: 500000 }] },
+    ] }
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.shorts == 1 && sol.audit.clearance == 1
+    assert sol.iterations == 0
+}
+
+test "copper obstacle and widened pad force a detour at a large translated origin" {
+    let a = Point { x: 90000000000000001, y: -40000000000000000 }
+    let b = Point { x: a.x + 6000000, y: a.y }
+    let middle = Point { x: a.x + 3000000, y: a.y }
+    let foreign = Net { id: 2, pads: [Terminal { at: middle, diameter: 1100000 }], copper: [
+        Copper { a: middle, b: Point { x: middle.x, y: middle.y + 1500000 } },
+    ] }
+    let board = Board { cols: 13, rows: 9, layers: 2, pitch: 500000, origin_x: a.x,
+        origin_y: a.y - 2000000, nets: [pair(1,a,b),foreign] }
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.clean() && sol.routes.len() == 1
+    assert track_length(sol.routes[0].points) > 6000000.0
+    assert sol.routes[0].points[0] == a
+}
+
+test "tuning a vertical reversed span honors neighboring copper" {
+    let board = Board { cols: 11, rows: 11, pitch: 500000, layers: 2 }
+    let wire = Airwire { net: 1, a: pt(5,9,1), b: pt(5,1,1) }
+    let keep = Airwire { net: 2, a: pt(6,0,1), b: pt(6,10,1) }
+    let neighbor = Route { wire: keep, rules: Rules {}, points: [keep.a,keep.b] }
+    let spec = Tuning { wire, rules: Rules {}, target_nm: 6000000, tolerance_nm: 0, max_amplitude: 1000000 }
+    let .Some(path) = meander(board,spec,[neighbor]) else { assert false; return }
+    assert track_length(path) == 6000000.0
+    for p in path { assert p.x <= wire.a.x }
+    spec.max_amplitude = 100000
+    assert meander(board,spec,[]).is_none()
+    spec.target_nm = 4000000
+    let .Some(direct) = meander(board,spec,[]) else { assert false; return }
+    assert direct.len() == 2
+}
+
+test "a single fold can use the lower tolerance limit at maximum amplitude" {
+    let board = Board { cols: 5, rows: 5, pitch: 500000, layers: 2 }
+    let wire = Airwire { net: 1, a: pt(0,0,0), b: pt(1,0,0) }
+    let spec = Tuning { wire, rules: Rules {}, target_nm: 2500004, tolerance_nm: 4, max_amplitude: 1000000 }
+    let .Some(path) = meander(board,spec,[]) else { assert false; return }
+    assert track_length(path) == 2500000.0
+    spec.tolerance_nm = 3
+    assert meander(board,spec,[]).is_none()
+}
+
+test "a multi-pad net routes every MST branch and rejects a broken path" {
+    let net = pair(2,pt(0,0,0),pt(10,10,0))
+    net.pads.push(Terminal { at: pt(3,6,1) })
+    net.pads.push(Terminal { at: pt(5,10,0) })
+    let board = Board { cols: 11, rows: 11, layers: 2, pitch: 500000, nets: [net] }
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.routes.len() == 3 && sol.audit.clean()
+    sol.routes[0].points[0] = pt(2,1,0)
+    let bad = audit(board,sol.routes)
+    assert bad.invalid == 1 && bad.missing == 1
+}

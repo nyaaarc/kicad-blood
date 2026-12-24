@@ -1,0 +1,42 @@
+namespace router
+
+fn breakout() -> Board {
+    let board = Board { cols: 21, rows: 21, layers: 4, pitch: 500000, present: 300 }
+    for i in 0u64..3 {
+        let pos = 8 + 2 * i.to_i64()
+        let horizontal = Net { id: i, pads: [
+            Terminal { at: Point { x: 0, y: pos*board.pitch } },
+            Terminal { at: Point { x: 20*board.pitch, y: pos*board.pitch } },
+        ] }
+        let vertical = Net { id: i+3, pads: [
+            Terminal { at: Point { x: pos*board.pitch, y: 0 } },
+            Terminal { at: Point { x: pos*board.pitch, y: 20*board.pitch } },
+        ] }
+        board.nets.push(horizontal)
+        board.nets.push(vertical)
+    }
+    board
+}
+
+pub fn bench_breakout(mut b: std.perf.Bencher) -> u64 {
+    let board = breakout()
+    let checksum = 0u64
+    while b.step() {
+        if route(board) is .Some(sol) {
+            checksum = checksum + sol.iterations + sol.history_cells + sol.routes.len()
+        }
+    }
+    checksum
+}
+
+pub fn bench_ratsnest(mut b: std.perf.Bencher) -> u64 {
+    let pads = Vec.new<Terminal>()
+    for i in 0i64..128 {
+        pads.push(Terminal { at: Point { x: (i*31%127)*500000, y: (i*53%131)*500000 } })
+    }
+    let checksum = 0u64
+    while b.step() {
+        checksum = checksum + ratsnest(1,pads,.Euclidean).manhattan_nm.to_u64()
+    }
+    checksum
+}

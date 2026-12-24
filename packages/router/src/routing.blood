@@ -1,0 +1,210 @@
+namespace router
+
+@derive(Copy)
+pub struct Audit {
+    missing: u64 = 0, invalid: u64 = 0, blocked: u64 = 0,
+    shorts: u64 = 0, clearance: u64 = 0,
+}
+
+pub fn Audit.clean(a: Audit) -> bool {
+    a.missing == 0 && a.invalid == 0 && a.blocked == 0 && a.shorts == 0 && a.clearance == 0
+}
+
+pub struct Solution {
+    routes: Vec<Route>, audit: Audit, iterations: u64,
+    initial_conflicts: u64, history_cells: u64,
+}
+
+fn valid_rules(r: Rules) -> bool {
+    r.width > 0 && r.width <= 100000000 && r.clearance >= 0 && r.clearance <= 100000000 &&
+        r.drill > 0 && r.drill < r.via_diameter && r.via_diameter <= 100000000
+}
+
+// Bound differences for the exact integer geometry predicates, independently
+// of the absolute board origin.
+fn local(board: Board, p: Point) -> bool {
+    p.x >= board.origin_x - 1000000000000000 && p.x <= board.origin_x + 1000000000000000 &&
+        p.y >= board.origin_y - 1000000000000000 && p.y <= board.origin_y + 1000000000000000
+}
+
+/// Reject off-grid terminals instead of silently moving pads. Blocks and
+/// optimized chamfers can have arbitrary nm coordinates.
+pub fn valid(board: Board) -> bool {
+    if board.layers < 2 || board.layers > 64 || board.pitch <= 0 || board.pitch > 100000000 ||
+        board.cols == 0 || board.rows == 0 || board.cols > 10000000 || board.rows > 10000000 ||
+        board.origin_x < -9000000000000000000 || board.origin_x > 9000000000000000000 ||
+        board.origin_y < -9000000000000000000 || board.origin_y > 9000000000000000000 ||
+        board.max_iterations == 0 || board.max_iterations > 10000 ||
+        board.via_cost <= 0 || board.wrong_way < 0 || board.history < 0 || board.present < 0 ||
+        board.via_cost > 100000000 || board.wrong_way > 100000000 ||
+        board.history > 100000000 || board.present > 100000000 { return false }
+    for b in board.blocks {
+        if !local(board,b.lo) || !local(board,b.hi) || b.clearance < 0 || b.clearance > 100000000 ||
+            b.lo.x > b.hi.x || b.lo.y > b.hi.y || b.lo.layer > b.hi.layer || b.hi.layer >= board.layers {
+            return false
+        }
+    }
+    let ids = Set.new<u64>()
+    for net in board.nets {
+        if !ids.insert(net.id) || !valid_rules(net.rules) { return false }
+        for edge in net.copper {
+            if !inside(board,edge.a) || !inside(board,edge.b) || !aligned(edge.a,edge.b) ||
+                point(board,index(board,edge.a)) != edge.a || point(board,index(board,edge.b)) != edge.b ||
+                edge.a == edge.b { return false }
+        }
+        for pad in net.pads {
+            if !inside(board,pad.at) || point(board,index(board,pad.at)) != pad.at ||
+                pad.diameter < 0 || pad.diameter > 100000000 { return false }
+        }
+    }
+    true
+}
+
+fn plan(board: Board) -> Vec<Route> {
+    let paths = Vec.new<Route>()
+    for net in board.nets {
+        let tree = net_ratsnest(net,.Euclidean)
+        for wire in tree.wires {
+            paths.push(Route { wire, rules: net.rules, points: [] })
+        }
+    }
+    paths
+}
+
+fn connected(route: Route) -> bool {
+    let n = route.points.len()
+    n >= 2 && route.points[0] == route.wire.a && route.points[n-1] == route.wire.b
+}
+
+fn same_branch(a: Route, b: Route) -> bool {
+    a.wire.net == b.wire.net && a.wire.a == b.wire.a && a.wire.b == b.wire.b &&
+        a.rules.width == b.rules.width && a.rules.clearance == b.rules.clearance &&
+        a.rules.via_diameter == b.rules.via_diameter && a.rules.drill == b.rules.drill
+}
+
+fn record(mut report: Audit, mut copper: Vec<Stroke>, move s: Stroke) {
+    for other in copper {
+        if conflict(s,other,false) {
+            report.clearance = report.clearance + 1
+            if conflict(s,other,true) { report.shorts = report.shorts + 1 }
+        }
+    }
+    copper.push(s)
+}
+
+/// Audit the complete MST branch set emitted by route. Each path must join the
+/// specified endpoints continuously with planar octilinear edges or vias.
+/// Clearance counts include contact. Shorts are the subset touching copper.
+pub fn audit(board: Board, paths: [Route]) -> Audit {
+    if !valid(board) { return Audit { invalid: 1 } }
+    let expected = plan(board)
+    let report = Audit {}
+    for branch in expected {
+        let count = 0u64
+        for path in paths {
+            if same_branch(branch,path) && connected(path) { count = count + 1 }
+        }
+        if count == 0 { report.missing = report.missing + 1 }
+        if count > 1 { report.invalid = report.invalid + 1 }
+    }
+    let copper = Vec.new<Stroke>()
+    for net in board.nets {
+        for s in move fixed_copper(net) {
+            record(mut report,mut copper,move s)
+        }
+    }
+    for path in paths {
+        let known = for branch in expected {
+            if same_branch(branch,path) { break true }
+        } else { false }
+        if !known || (!path.points.is_empty() && !connected(path)) {
+            report.invalid = report.invalid + 1
+            continue
+        }
+        for s in move strokes(path) {
+            if !inside(board,s.a) || !inside(board,s.b) || !aligned(s.a,s.b) || s.a == s.b {
+                report.invalid = report.invalid + 1
+                continue
+            }
+            for block in board.blocks {
+                if hits_block(s,block) { report.blocked = report.blocked + 1 }
+            }
+            record(mut report,mut copper,move s)
+        }
+    }
+    report
+}
+
+fn others(paths: [Route], net: u64) -> Vec<Stroke> {
+    let obstacles = Vec.new<Stroke>()
+    for path in paths {
+        if path.wire.net != net {
+            for s in move strokes(path) { obstacles.push(s) }
+        }
+    }
+    obstacles
+}
+
+// Re-expand only conflicted segments into resources. Charging both endpoints
+// covers diagonal edge crossings even when no two grid vertices coincide.
+fn penalize(board: Board, paths: [Route], mut history: Map<u64,i64>) {
+    let hot = Set.new<u64>()
+    for path in paths {
+        let obstacles = others(paths,path.wire.net)
+        for s in strokes(path) {
+            if sharing(s,obstacles) == 0 { continue }
+            let a = s.a
+            while a != s.b {
+                let b = Point {
+                    x: a.x + axis(s.b.x-a.x)*board.pitch,
+                    y: a.y + axis(s.b.y-a.y)*board.pitch, layer: s.b.layer,
+                }
+                if sharing(stroke(s.net,path.rules,a,b),obstacles) > 0 {
+                    let _ = hot.insert(index(board,a))
+                    let _ = hot.insert(index(board,b))
+                }
+                a = b
+            }
+        }
+    }
+    for cell in hot.items_view() {
+        let cost = (history.lookup(cell) ?? 0) + board.history
+        history.insert(cell,cost)
+    }
+}
+
+/// PathFinder with sequential rip-up, rotating priority and increasing sharing
+/// prices. None denotes invalid input. An incomplete solution keeps failed
+/// branches with empty paths for the caller to inspect.
+pub fn route(board: Board) -> Option<Solution> {
+    if !valid(board) { return .None }
+    let paths = plan(board)
+    let history = Map.new<u64,i64>()
+    let initial = 0u64
+    let iterations = 0u64
+    let report = audit(board,paths)
+    let fixed_conflicts = report.clearance
+    while iterations < board.max_iterations && !paths.is_empty() && !report.clean() {
+        let present = board.present * (iterations + 1).to_i64()
+        for offset in 0..paths.len() {
+            let i = (offset + iterations) % paths.len()
+            let wire = paths[i].wire
+            let obstacles = others(paths,wire.net)
+            let points = search(board,wire,paths[i].rules,obstacles,history,present)
+            paths[i].points = points
+        }
+        iterations = iterations + 1
+        report = audit(board,paths)
+        if iterations == 1 { initial = report.clearance }
+        if report.clearance == fixed_conflicts { break }
+        penalize(board,paths,mut history)
+    }
+    if report.clean() {
+        for i in 0..paths.len() {
+            let points = optimize(board,paths[i],paths)
+            paths[i].points = points
+        }
+        report = audit(board,paths)
+    }
+    .Some(Solution { routes: paths, audit: report, iterations, initial_conflicts: initial, history_cells: history.len() })
+}

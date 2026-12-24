@@ -1,0 +1,153 @@
+namespace router
+
+@derive(Copy)
+pub struct Rules {
+    width: i64 = 150000, clearance: i64 = 150000,
+    via_diameter: i64 = 600000, drill: i64 = 300000,
+}
+
+/// Existing track or through-via in the owning net's width class.
+@derive(Copy)
+pub struct Copper { a: Point, b: Point }
+
+pub struct Net {
+    id: u64, rules: Rules = Rules {}, pads: Vec<Terminal>, copper: Vec<Copper> = [],
+}
+
+/// Closed rectangular keepout or pad on the inclusive layer range lo..hi.
+/// Copper belonging to owner may enter. Coordinates need not be on grid.
+pub struct Block {
+    lo: Point, hi: Point, owner: Option<u64> = .None, clearance: i64 = 0,
+}
+
+/// Bounds constrain centerlines. Costs are in units of 1/1000 of a grid step.
+/// Even layers prefer horizontal tracks, odd layers prefer vertical tracks.
+pub struct Board {
+    cols: u64, rows: u64, layers: u64, pitch: i64,
+    origin_x: i64 = 0, origin_y: i64 = 0,
+    via_cost: i64 = 8000, wrong_way: i64 = 150,
+    present: i64 = 1200, history: i64 = 2000, max_iterations: u64 = 24,
+    nets: Vec<Net> = [], blocks: Vec<Block> = [],
+}
+
+pub struct Route { wire: Airwire, rules: Rules, points: Vec<Point> }
+
+/// A via spans the whole stack, regardless of the entry and exit layers.
+struct Stroke { a: Point, b: Point, diameter: i64, clearance: i64, net: u64 }
+
+fn stroke(net: u64, rules: Rules, a: Point, b: Point) -> Stroke {
+    let diameter = if a.layer == b.layer { rules.width } else { rules.via_diameter }
+    Stroke { a, b, net, diameter, clearance: rules.clearance }
+}
+
+fn axis(n: i64) -> i64 { if n < 0 { -1 } else if n > 0 { 1 } else { 0 } }
+
+fn aligned(a: Point, b: Point) -> bool {
+    let dx = magnitude(b.x - a.x)
+    let dy = magnitude(b.y - a.y)
+    if a.layer != b.layer { return dx == 0 && dy == 0 }
+    dx == 0 || dy == 0 || dx == dy
+}
+
+// Signed distance numerator for octilinear centerlines. Unit steps keep
+// products small even when the board uses a large absolute coordinate offset.
+fn side(a: Point, b: Point, p: Point) -> i64 {
+    axis(b.x - a.x) * (p.y - a.y) - axis(b.y - a.y) * (p.x - a.x)
+}
+
+fn gap(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    std.num.max(std.num.min(a,b), std.num.min(c,d)) - std.num.min(std.num.max(a,b), std.num.max(c,d))
+}
+
+// Compare 4 * distance^2 to the squared sum of diameters, retaining half-nm
+// radii. Reject large displacements before squaring to avoid i64 overflow.
+fn near_point(a: Point, b: Point, p: Point, limit: i64, closed: bool) -> bool {
+    let sx = axis(b.x - a.x)
+    let sy = axis(b.y - a.y)
+    let t = sx * (p.x - a.x) + sy * (p.y - a.y)
+    let d = if t <= 0 || t >= manhattan(a,b) {
+        let end = if t <= 0 { a } else { b }
+        let dx = 2 * magnitude(p.x - end.x)
+        let dy = 2 * magnitude(p.y - end.y)
+        if dx > limit || dy > limit { return false }
+        dx * dx + dy * dy
+    } else {
+        let h = magnitude(side(a,b,p))
+        if h > limit { return false }
+        if sx != 0 && sy != 0 { 2 * h * h } else { 4 * h * h }
+    }
+    d < limit * limit || (closed && d == limit * limit)
+}
+
+fn straddles(a: Point, b: Point, c: Point, d: Point) -> bool {
+    axis(side(a,b,c)) * axis(side(a,b,d)) <= 0
+}
+
+fn near(a: Point, b: Point, c: Point, d: Point, limit: i64, closed: bool) -> bool {
+    let x = gap(a.x,b.x,c.x,d.x)
+    let y = gap(a.y,b.y,c.y,d.y)
+    if 2 * x > limit || 2 * y > limit { return false }
+    if x <= 0 && y <= 0 && straddles(a,b,c,d) && straddles(c,d,a,b) { return true }
+    near_point(a,b,c,limit,closed) || near_point(a,b,d,limit,closed) ||
+        near_point(c,d,a,limit,closed) || near_point(c,d,b,limit,closed)
+}
+
+fn conflict(a: Stroke, b: Stroke, contact: bool) -> bool {
+    a.net != b.net && proximity(a,b,contact)
+}
+
+fn proximity(a: Stroke, b: Stroke, contact: bool) -> bool {
+    if a.a.layer == a.b.layer && b.a.layer == b.b.layer && a.a.layer != b.a.layer { return false }
+    let clearance = if contact { 0 } else { std.num.max(a.clearance,b.clearance) }
+    near(a.a,a.b,b.a,b.b,a.diameter + b.diameter + 2 * clearance,clearance == 0)
+}
+
+fn hits_block(s: Stroke, block: Block) -> bool {
+    if block.owner is .Some(id) { if id == s.net { return false } }
+    let a = block.lo
+    let c = block.hi
+    if s.a.layer == s.b.layer && (s.a.layer < a.layer || s.a.layer > c.layer) { return false }
+    let clearance = std.num.max(s.clearance,block.clearance)
+    let limit = s.diameter + 2 * clearance
+    if 2 * gap(s.a.x,s.b.x,a.x,c.x) > limit || 2 * gap(s.a.y,s.b.y,a.y,c.y) > limit { return false }
+    if s.a.x >= a.x && s.a.x <= c.x && s.a.y >= a.y && s.a.y <= c.y { return true }
+    let b = Point { x: c.x, y: a.y }
+    let d = Point { x: a.x, y: c.y }
+    near(s.a,s.b,a,b,limit,clearance == 0) || near(s.a,s.b,b,c,limit,clearance == 0) ||
+        near(s.a,s.b,c,d,limit,clearance == 0) || near(s.a,s.b,d,a,limit,clearance == 0)
+}
+
+fn disk(net: Net, pad: Terminal) -> Stroke {
+    let diameter = if pad.diameter == 0 { net.rules.width } else { pad.diameter }
+    Stroke { a: pad.at, b: pad.at, diameter, clearance: net.rules.clearance, net: net.id }
+}
+
+fn blocked(board: Board, s: Stroke) -> bool {
+    for block in board.blocks { if hits_block(s,block) { return true } }
+    for net in board.nets {
+        if net.id == s.net { continue }
+        for pad in net.pads {
+            if conflict(s,disk(net,pad),false) { return true }
+        }
+        for edge in net.copper {
+            if conflict(s,stroke(net.id,net.rules,edge.a,edge.b),false) { return true }
+        }
+    }
+    false
+}
+
+fn strokes(path: Route) -> Vec<Stroke> {
+    let out = Vec.new<Stroke>()
+    for i in 1..path.points.len() {
+        out.push(stroke(path.wire.net,path.rules,path.points[i-1],path.points[i]))
+    }
+    out
+}
+
+fn sharing(s: Stroke, obstacles: [Stroke]) -> i64 {
+    let count = 0i64
+    for other in obstacles {
+        if conflict(s,other,false) { count = count + 1 }
+    }
+    count
+}

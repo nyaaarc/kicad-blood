@@ -1,0 +1,123 @@
+namespace router
+
+@derive(Copy)
+struct Entry { cell: u64, cost: i64, score: i64 }
+
+fn earlier(a: Entry, b: Entry) -> bool {
+    a.score < b.score || (a.score == b.score && a.cost > b.cost)
+}
+
+fn enqueue(mut heap: Vec<Entry>, e: Entry) {
+    let i = heap.len()
+    heap.push(e)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !earlier(heap[i],heap[parent]) { break }
+        heap.swap(i,parent)
+        i = parent
+    }
+}
+
+fn dequeue(mut heap: Vec<Entry>) -> Entry {
+    let top = heap[0]
+    let n = heap.len() - 1
+    heap.swap(0,n)
+    heap.truncate(n)
+    let i = 0u64
+    while i * 2 + 1 < n {
+        let child = i * 2 + 1
+        if child + 1 < n && earlier(heap[child+1],heap[child]) { child = child + 1 }
+        if !earlier(heap[child],heap[i]) { break }
+        heap.swap(i,child)
+        i = child
+    }
+    top
+}
+
+fn inside(board: Board, p: Point) -> bool {
+    p.layer < board.layers && p.x >= board.origin_x && p.y >= board.origin_y &&
+        p.x <= board.origin_x + (board.cols - 1).to_i64() * board.pitch &&
+        p.y <= board.origin_y + (board.rows - 1).to_i64() * board.pitch
+}
+
+fn index(board: Board, p: Point) -> u64 {
+    let x = ((p.x - board.origin_x) / board.pitch).to_u64()
+    let y = ((p.y - board.origin_y) / board.pitch).to_u64()
+    (p.layer * board.rows + y) * board.cols + x
+}
+
+fn point(board: Board, cell: u64) -> Point {
+    let x = board.origin_x + (cell % board.cols).to_i64() * board.pitch
+    let y = board.origin_y + ((cell / board.cols) % board.rows).to_i64() * board.pitch
+    Point { x, y, layer: cell / (board.cols * board.rows) }
+}
+
+fn estimate(board: Board, a: Point, b: Point) -> i64 {
+    let x = magnitude(a.x - b.x) / board.pitch
+    let y = magnitude(a.y - b.y) / board.pitch
+    let via = if a.layer == b.layer { 0i64 } else { board.via_cost }
+    std.num.max(x,y)*1000 + std.num.min(x,y)*414 + via
+}
+
+@derive(Copy)
+struct Visit { cost: i64, parent: u64 }
+
+// Lazy decrease-key keeps the frontier compact and avoids clearing an entire
+// multi-layer grid per airwire. Stale entries are skipped upon extraction.
+fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke],
+          history: Map<u64,i64>, present: i64) -> Vec<Point> {
+    let start = index(board,wire.a)
+    let finish = index(board,wire.b)
+    let seen = Map.new<u64,Visit>()
+    seen.insert(start,Visit { cost: 0, parent: start })
+    let heap = Vec.new<Entry>()
+    enqueue(mut heap,Entry { cell: start, cost: 0, score: estimate(board,wire.a,wire.b) })
+    while !heap.is_empty() {
+        let current = dequeue(mut heap)
+        let .Some(visit) = seen.lookup(current.cell) else { continue }
+        if current.cost != visit.cost { continue }
+        if current.cell == finish {
+            let path = Vec.new<Point>()
+            let cell = finish
+            while cell != start {
+                path.push(point(board,cell))
+                let .Some(prev) = seen.lookup(cell) else { return [] }
+                cell = prev.parent
+            }
+            path.push(wire.a)
+            path.reverse()
+            return compact(path)
+        }
+        let a = point(board,current.cell)
+        for dir in 0..9 + board.layers {
+            let b = a
+            let step = board.via_cost
+            if dir < 9 {
+                if dir == 4 { continue }
+                let dx = (dir % 3).to_i64() - 1
+                let dy = (dir / 3).to_i64() - 1
+                b.x = a.x + dx * board.pitch
+                b.y = a.y + dy * board.pitch
+                if !inside(board,b) { continue }
+                step = if dx != 0 && dy != 0 { 1414 } else { 1000 }
+                if (a.layer % 2 == 0 && dx == 0) || (a.layer % 2 == 1 && dy == 0) {
+                    step = step + board.wrong_way
+                }
+            } else {
+                b.layer = dir - 9
+                if b.layer == a.layer { continue }
+            }
+            let next = index(board,b)
+            let base = current.cost + step + (history.lookup(next) ?? 0)
+            let previous = seen.lookup(next)
+            if previous is .Some(old) { if base >= old.cost { continue } }
+            let s = stroke(wire.net,rules,a,b)
+            if blocked(board,s) { continue }
+            let cost = base + present * sharing(s,obstacles)
+            if previous is .Some(old) { if cost >= old.cost { continue } }
+            seen.insert(next,Visit { cost, parent: current.cell })
+            enqueue(mut heap,Entry { cell: next, cost, score: cost + estimate(board,b,wire.b) })
+        }
+    }
+    []
+}

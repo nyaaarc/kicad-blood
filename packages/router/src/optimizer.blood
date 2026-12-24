@@ -1,0 +1,72 @@
+namespace router
+
+fn straight(a: Point, b: Point, c: Point) -> bool {
+    a.layer == b.layer && b.layer == c.layer &&
+        axis(b.x - a.x) == axis(c.x - b.x) && axis(b.y - a.y) == axis(c.y - b.y)
+}
+
+fn compact(points: [Point]) -> Vec<Point> {
+    let out = Vec.new<Point>()
+    for p in points {
+        let n = out.len()
+        if n > 0 && out[n-1] == p { continue }
+        if n >= 2 && straight(out[n-2],out[n-1],p) {
+            out[n-1] = p
+        } else { out.push(p) }
+    }
+    out
+}
+
+fn clear(board: Board, route: Route, a: Point, b: Point, obstacles: [Stroke]) -> bool {
+    let s = stroke(route.wire.net,route.rules,a,b)
+    !blocked(board,s) && sharing(s,obstacles) == 0
+}
+
+/// Simplify one branch against fixed copper and other nets. Only its endpoints
+/// are anchors. Split a tree into branches at junctions before simplifying.
+pub fn optimize(board: Board, route: Route, others: [Route]) -> Vec<Point> {
+    let obstacles = Vec.new<Stroke>()
+    for other in others {
+        if other.wire.net != route.wire.net {
+            for s in move strokes(other) { obstacles.push(s) }
+        }
+    }
+    let pts = compact(route.points)
+    if pts.len() < 3 { return pts }
+    // Farthest visible octilinear shortcut. Also removes via excursions and
+    // collapses stacked layer changes at a common location into one barrel.
+    let short = Vec.new<Point>()
+    short.push(pts[0])
+    let i = 0u64
+    while i + 1 < pts.len() {
+        let j = pts.len() - 1
+        while j > i + 1 {
+            if aligned(pts[i],pts[j]) && clear(board,route,pts[i],pts[j],obstacles) { break }
+            j = j - 1
+        }
+        if pts[j] != pts[i] { short.push(pts[j]) }
+        i = j
+    }
+    if short.len() < 3 { return short }
+    let out = Vec.new<Point>()
+    out.push(short[0])
+    for k in 1..short.len()-1 {
+        let a = out[out.len()-1]
+        let b = short[k]
+        let c = short[k+1]
+        let right = (a.x == b.x && b.y == c.y) || (a.y == b.y && b.x == c.x)
+        if right && a.layer == b.layer && b.layer == c.layer {
+            let cut = std.num.min(board.pitch,std.num.min(manhattan(a,b),manhattan(b,c)))
+            let u = Point { x: b.x + axis(a.x-b.x)*cut, y: b.y + axis(a.y-b.y)*cut, layer: b.layer }
+            let v = Point { x: b.x + axis(c.x-b.x)*cut, y: b.y + axis(c.y-b.y)*cut, layer: b.layer }
+            if cut > 0 && clear(board,route,u,v,obstacles) {
+                out.push(u)
+                out.push(v)
+                continue
+            }
+        }
+        out.push(b)
+    }
+    out.push(short[short.len()-1])
+    compact(out)
+}

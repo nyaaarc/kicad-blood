@@ -1,0 +1,125 @@
+namespace router
+
+/// Copper layers are numbered from zero at the front to layers - 1 at the back.
+@derive(Copy, Eq)
+pub struct Point { x: i64, y: i64, layer: u64 = 0 }
+
+pub fn layer_name(layer: u64, layers: u64) -> Option<str> {
+    if layers < 2 || layer >= layers { return .None }
+    if layer == 0 { return .Some("F.Cu") }
+    if layer == layers - 1 { return .Some("B.Cu") }
+    .Some("In$layer.Cu")
+}
+
+fn magnitude(n: i64) -> i64 { if n < 0 { -n } else { n } }
+
+pub fn manhattan(a: Point, b: Point) -> i64 {
+    magnitude(a.x - b.x) + magnitude(a.y - b.y)
+}
+
+/// Planar lengths exclude via barrels. Subtract in integer nm before conversion.
+pub fn distance(a: Point, b: Point) -> f64 {
+    let dx = (a.x - b.x).to_f64()
+    let dy = (a.y - b.y).to_f64()
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Pads and attachment points on existing copper. A nonzero island number
+/// electrically joins all its points within this net, even on different layers.
+@derive(Copy)
+pub struct Terminal { at: Point, island: u64 = 0, diameter: i64 = 0 }
+
+@derive(Copy)
+pub struct Airwire { net: u64, a: Point, b: Point }
+
+pub struct Ratsnest {
+    wires: Vec<Airwire> = [],
+    manhattan_nm: i64 = 0,
+    euclidean_nm: f64 = 0.0,
+}
+
+@derive(Copy, Eq)
+pub enum Metric { Manhattan, Euclidean }
+
+/// Dense Prim with zero-weight edges for existing connectivity. Zero planar
+/// length across different layers is still an airwire requiring a via.
+pub fn ratsnest(net: u64, pads: [Terminal], metric: Metric) -> Ratsnest {
+    let result = Ratsnest {}
+    let used = Vec.new<bool>()
+    let best = Vec.new<f64>()
+    let parent = Vec.new<u64>()
+    for i in 0..pads.len() {
+        used.push(false)
+        best.push(if i == 0 { 0.0 } else { std.f64.MAX })
+        parent.push(0)
+    }
+    for _ in 0..pads.len() {
+        let pick = pads.len()
+        for i in 0..pads.len() {
+            if !used[i] && (pick == pads.len() || best[i] < best[pick]) { pick = i }
+        }
+        used[pick] = true
+        let p = pads[pick]
+        if pick != 0 && best[pick] >= 0.0 {
+            let a = pads[parent[pick]].at
+            let b = p.at
+            result.wires.push(Airwire { net, a, b })
+            result.manhattan_nm = result.manhattan_nm + manhattan(a, b)
+            result.euclidean_nm = result.euclidean_nm + distance(a, b)
+        }
+        for i in 0..pads.len() {
+            if used[i] { continue }
+            let q = pads[i]
+            let joined = p.at == q.at || (p.island != 0 && p.island == q.island)
+            let cost = if joined { -1.0 } else if metric == .Manhattan {
+                manhattan(p.at, q.at).to_f64()
+            } else { distance(p.at, q.at) }
+            if cost < best[i] {
+                best[i] = cost
+                parent[i] = pick
+            }
+        }
+    }
+    result
+}
+
+
+fn fixed_copper(net: Net) -> Vec<Stroke> {
+    let parts = Vec.new<Stroke>()
+    for pad in net.pads { parts.push(disk(net,pad)) }
+    for edge in net.copper { parts.push(stroke(net.id,net.rules,edge.a,edge.b)) }
+    parts
+}
+
+fn root(parent: [u64], i: u64) -> u64 {
+    let node = i
+    while parent[node] != node { node = parent[node] }
+    node
+}
+
+/// In addition to caller-supplied islands, contract physically touching copper
+/// including pads on a segment interior and vias on intervening layers.
+/// Airwire candidates are pad centers and existing track/via endpoints.
+pub fn net_ratsnest(net: Net, metric: Metric) -> Ratsnest {
+    let parts = fixed_copper(net)
+    let parent = Vec.new<u64>()
+    for i in 0..parts.len() {
+        parent.push(i)
+        for j in 0..i {
+            let joined = i < net.pads.len() && net.pads[i].island != 0 &&
+                net.pads[i].island == net.pads[j].island
+            if joined || proximity(parts[i],parts[j],true) {
+                let x = root(parent,i)
+                let y = root(parent,j)
+                parent[std.num.max(x,y)] = std.num.min(x,y)
+            }
+        }
+    }
+    let anchors = Vec.new<Terminal>()
+    for i in 0..parts.len() {
+        let island = root(parent,i) + 1
+        anchors.push(Terminal { at: parts[i].a, island })
+        if parts[i].a != parts[i].b { anchors.push(Terminal { at: parts[i].b, island }) }
+    }
+    ratsnest(net.id,anchors,metric)
+}

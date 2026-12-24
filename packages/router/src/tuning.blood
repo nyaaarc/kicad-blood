@@ -1,0 +1,111 @@
+namespace router
+
+/// Signed central angle in millionths of a degree. Direction does not affect length.
+@derive(Copy)
+pub struct Arc { radius: i64, sweep_udeg: i64 }
+
+pub fn arc_length(arc: Arc) -> f64 {
+    let turn = arc.sweep_udeg.to_f64() / 360000000.0
+    let length = arc.radius.to_f64() * std.f64.TAU * turn
+    if length < 0.0 { -length } else { length }
+}
+
+pub fn track_length(points: [Point]) -> f64 {
+    let total = 0.0f64
+    for i in 1..points.len() { total = total + distance(points[i-1],points[i]) }
+    total
+}
+
+/// Straight segments and arcs are disjoint parts of the same trace. Arc chords
+/// should not also be supplied as straight segments.
+pub fn trace_length(segments: [Airwire], arcs: [Arc]) -> f64 {
+    let total = 0.0f64
+    for s in segments { total = total + distance(s.a,s.b) }
+    for arc in arcs { total = total + arc_length(arc) }
+    total
+}
+
+pub fn skew(positive_nm: f64, negative_nm: f64) -> f64 {
+    if positive_nm > negative_nm { positive_nm - negative_nm } else { negative_nm - positive_nm }
+}
+
+pub struct Tuning {
+    wire: Airwire, rules: Rules, target_nm: i64, tolerance_nm: i64, max_amplitude: i64,
+}
+
+fn offset(wire: Airwire, along: i64, across: i64) -> Point {
+    let dx = axis(wire.b.x - wire.a.x)
+    let dy = axis(wire.b.y - wire.a.y)
+    Point { x: wire.a.x + dx * along - dy * across,
+            y: wire.a.y + dy * along + dx * across, layer: wire.a.layer }
+}
+
+fn fits(board: Board, spec: Tuning, path: [Point], obstacles: [Stroke]) -> bool {
+    let space = 2 * (spec.rules.width + spec.rules.clearance)
+    for i in 1..path.len() {
+        if !inside(board,path[i]) { return false }
+        let s = stroke(spec.wire.net,spec.rules,path[i-1],path[i])
+        if blocked(board,s) || sharing(s,obstacles) != 0 { return false }
+        // Non-adjacent runs must not collapse into a copper shortcut.
+        for j in 1..i-1 {
+            if near(s.a,s.b,path[j-1],path[j],space,spec.rules.clearance == 0) { return false }
+        }
+    }
+    true
+}
+
+fn trombone(wire: Airwire, n: i64, rise: i64, start: i64, pitch: i64, sign: i64) -> Vec<Point> {
+    let path = Vec.new<Point>()
+    path.push(wire.a)
+    for i in 0..n {
+        let x = start + i * 2 * pitch
+        let height = sign * (rise / n + (if i < rise % n { 1i64 } else { 0i64 }))
+        path.push(offset(wire,x,0))
+        path.push(offset(wire,x,height))
+        path.push(offset(wire,x+pitch,height))
+        path.push(offset(wire,x+pitch,0))
+    }
+    path.push(wire.b)
+    compact(path)
+}
+
+/// Replace one horizontal or vertical span with rectangular tuning folds.
+/// Each nm of rise adds exactly two nm of length. Search both sides and
+/// center/edge placements. None means no tested placement met the constraints.
+pub fn meander(board: Board, spec: Tuning, other_routes: [Route]) -> Option<Vec<Point>> {
+    let wire = spec.wire
+    if !valid(board) || !valid_rules(spec.rules) || !inside(board,wire.a) || !inside(board,wire.b) ||
+        wire.a.layer != wire.b.layer || (wire.a.x != wire.b.x && wire.a.y != wire.b.y) ||
+        wire.a == wire.b || spec.tolerance_nm < 0 || spec.target_nm < 0 ||
+        spec.target_nm > 1000000000000000 || spec.max_amplitude < 0 ||
+        spec.max_amplitude > 1000000000000000 { return .None }
+    let span = manhattan(wire.a,wire.b)
+    let extra = spec.target_nm - span
+    let obstacles = others(other_routes,wire.net)
+    let direct: Vec<Point> = [wire.a,wire.b]
+    if magnitude(extra) <= spec.tolerance_nm && fits(board,spec,direct,obstacles) {
+        return .Some(direct)
+    }
+    let pitch = spec.rules.width + std.num.max(1i64,spec.rules.clearance)
+    if extra <= 0 || spec.max_amplitude < pitch { return .None }
+    let minimum = std.num.max(1i64,(extra - spec.tolerance_nm + 1) / 2)
+    let first = (minimum + spec.max_amplitude - 1) / spec.max_amplitude
+    let capacity = (span / pitch + 1) / 2
+    for n in first..=capacity {
+        let desired = extra / 2
+        let height = if desired / n >= spec.max_amplitude {
+            n * spec.max_amplitude
+        } else { std.num.max(desired,n * pitch) }
+        if magnitude(2 * height - extra) > spec.tolerance_nm { break }
+        let slack = span - (2*n-1) * pitch
+        let starts = [slack/2,0i64,slack]
+        let signs = [1i64,-1i64]
+        for start in starts {
+            for sign in signs {
+                let path = trombone(wire,n,height,start,pitch,sign)
+                if fits(board,spec,path,obstacles) { return .Some(path) }
+            }
+        }
+    }
+    .None
+}
