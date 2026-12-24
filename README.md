@@ -4,7 +4,7 @@ A headless toolkit for reading, checking and editing KiCad designs in Blood.
 
 [![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-b42336)](workspace.blood)
 ![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-d97706)
-![License: unspecified](https://img.shields.io/badge/license-unspecified-64748b)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 [![GitHub repository](https://img.shields.io/badge/GitHub-nyaaarc%2Fkicad--blood-24292f?logo=github)](https://github.com/nyaaarc/kicad-blood)
 
 > [!WARNING]
@@ -15,7 +15,7 @@ A headless toolkit for reading, checking and editing KiCad designs in Blood.
 > **Before sending a board to a fab**, inspect the fabrication files in an independent CAM viewer. Cross-check the exports and rerun DRC and ERC in official KiCad.
 
 > [!NOTE]
-> **No affiliation.** This independent project has no affiliation with or endorsement from the KiCad Project or Anomaly. Its source is public, but the repository does not specify a license.
+> **No affiliation.** This independent project has no affiliation with or endorsement from the KiCad Project or Anomaly.
 
 ## What is kicad-blood?
 
@@ -53,8 +53,10 @@ Syntax errors include the path and one-based line and column. Exit codes are `0`
 To compare the CLI counts with an independent .NET scanner, point [the optional test script](scripts/test-real.ps1) at a directory containing both a board and a schematic. It reads the designs without modifying them.
 
 ```powershell
-.\scripts\test-real.ps1 -Directory ..\hardware-projects\custom-kvm\hardware\kicad
+.\scripts\test-real.ps1 -Directory .\example-project
 ```
+
+The optional `custom-kvm` integration tests use `KICAD_BLOOD_FIXTURE_DIR`. Set it to the directory containing the matching `custom-kvm.kicad_pro`, `custom-kvm.kicad_pcb`, `custom-kvm.kicad_sch`, child sheets and `libs/custom_kvm.kicad_sym`. Each test skips its external checks when the variable is unset or its files are missing. The in-memory tests always run.
 
 ## Measured early benchmarks
 
@@ -102,3 +104,9 @@ See [Architecture](ARCHITECTURE.md) for the parser's ownership model, geometry c
 - **Agent workflows.** Connect the server to real design files and the package implementations. Opening a path currently records it in memory, and saving creates an in-memory snapshot. Some advertised tools still lack a backend.
 - **Interactive editor.** The [viewport](packages/gui/HOST.md) needs a window and rendering host. Interactive track placement does not enforce clearances or avoid obstacles.
 - **KiCad parity.** Build a regression suite comparing round trips, rule reports and fabrication outputs with official KiCad across a wider range of designs.
+
+## License
+
+Copyright (c) 2026 nyaaarc
+
+kicad-blood is source-available under `MITNC-1.1`. The [LICENSE](LICENSE) grants permissive MIT-style rights to non-Excluded parties, subject to its notice and redistribution requirements. Its exclusions make it incompatible with the GPL and the OSI Open Source Definition.

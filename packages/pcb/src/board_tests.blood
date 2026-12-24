@@ -46,14 +46,13 @@ fn verify_kvm(b: Board) needs { std.r#test.Asserts } fails { std.Overflow } {
 }
 
 test "custom-kvm real board integration and round trip" {
+    let empty = write_pcb(parse_pcb("(kicad_pcb)")?)?
+    assert write_pcb(parse_pcb(empty)?)? == empty
+
     provide { std.sys.Host } {
-        let local = r#""#
-        let configured = std.sys.Env.var_non_empty("KICAD_BLOOD_KVM_BOARD")
-        if configured.is_none() && !std.sys.Fs.exists(local)? {
-            std.sys.Stdio.eprintln("custom-kvm fixture absent. Set KICAD_BLOOD_KVM_BOARD to run integration.")
-            return
-        }
-        let path = configured ?? local
+        let .Some(root) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
+        let path = std.path.join(root, "custom-kvm.kicad_pcb")
+        if !std.sys.Fs.exists(path)? { return }
         let b = parse_pcb(std.sys.Fs.read_text(path)?)?
         verify_kvm(b)?
         let output = write_pcb(b)?

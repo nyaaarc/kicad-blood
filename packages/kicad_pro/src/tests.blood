@@ -1,8 +1,12 @@
 namespace kicad_pro
 
 test "real custom-kvm project and canonical round trip" {
+    let empty = write(parse("{}")?)?
+    assert write(parse(empty)?)? == empty
+
     provide { std.sys.Host } {
-        let path = r#""#
+        let .Some(root) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
+        let path = std.path.join(root, "custom-kvm.kicad_pro")
         if std.sys.Fs.exists(path)? {
             let p = parse(std.sys.Fs.read_text(path)?)?
             assert (p.meta.filename ?? "") == "custom-kvm.kicad_pro"

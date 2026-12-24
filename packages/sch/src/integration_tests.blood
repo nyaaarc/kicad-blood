@@ -1,22 +1,24 @@
 namespace sch
 
-// The external fixture is read-only. Other checkouts run the self-contained
-// hierarchy tests even when the hardware repository isn't installed.
-priv fn fixture_root() -> str {
-    ""
-}
-
 test "custom-kvm library and all eight pages round trip" {
+    let empty = write(parse("(kicad_sch)")?)
+    assert write(parse(empty.clone())?) == empty
+
     provide { std.sys.Host } {
-        let root = fixture_root()
-        let file = "$root/custom-kvm.kicad_sch"
-        if std.sys.Fs.exists(file)? {
-            let lib = load_library("$root/libs/custom_kvm.kicad_sym")?
+        let .Some(root) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
+        let file = std.path.join(root, "custom-kvm.kicad_sch")
+        let library = std.path.join(root, "libs/custom_kvm.kicad_sym")
+        if std.sys.Fs.exists(file)? && std.sys.Fs.exists(library)? {
+            let lib = load_library(library)?
             assert lib.symbols.len() == 38
             let encoded = write_library(lib)
             let decoded = parse_library(encoded.clone())?
             assert write_library(decoded) == encoded
-            let project = load_project(file)?
+            // A partial checkout can be missing a child sheet at any depth.
+            let project = try { load_project(file)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => return
+                _ => ?
+            }
             assert project.pages.len() == 8
             assert project.pages[0].schematic.sheets.len() == 7
             let count = 0u64
@@ -62,7 +64,7 @@ test "custom-kvm library and all eight pages round trip" {
             assert dig.nodes.len() == 102
             let .Some(clk) = flat.find_net("/H1_I2S_BCLK") else { assert false; return }
             assert clk.nodes.len() == 2 && clk.nodes[0].path != clk.nodes[1].path
-            let board = "$root/custom-kvm.kicad_pcb"
+            let board = std.path.join(root, "custom-kvm.kicad_pcb")
             if std.sys.Fs.exists(board)? { compare_board(flat, std.sys.Fs.read_text(board)?)? }
         }
     }
