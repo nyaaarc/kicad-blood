@@ -1,0 +1,168 @@
+# kicad-blood
+
+> Fast headless KiCad CLI, 25-tool MCP server and KiCad IPC subset. Use the CLI for repeatable checks, renders and fabrication packages, MCP for live board queries and edits, and IPC for KiCad API integrations.
+
+## Start here
+
+- [Repository](https://github.com/nyaaarc/kicad-blood): Examples, benchmarks and limitations.
+- [Agent skill](https://raw.githubusercontent.com/nyaaarc/kicad-blood/main/skills/kicad-blood/SKILL.md): Portable workflow for checks, edits, visual review and export.
+- [Contributor guide](https://github.com/nyaaarc/kicad-blood/blob/main/AGENTS.md): Build, test and geometry conventions.
+
+## Install
+
+Check `kicad-blood --version` first. If missing, run the installer for the host.
+
+**macOS / Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nyaaarc/kicad-blood/main/scripts/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://raw.githubusercontent.com/nyaaarc/kicad-blood/main/scripts/install.ps1 | iex
+```
+
+If the release asset is missing, the installers fall back to source. Source builds use Git, Blood 0.0.22, LLVM/Clang and a platform linker. On Windows use Developer PowerShell with C++ Build Tools and the Windows SDK.
+
+To force a source build on macOS or Linux, run
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nyaaarc/kicad-blood/main/scripts/install.sh | sh -s -- --from-source
+```
+
+From a Windows checkout run `.\scripts\install.ps1 -FromSource`. Verify `kicad-blood --help` with the install directory on `PATH`.
+
+## Register MCP
+
+Choose one client. It launches `kicad-blood mcp serve` over stdio.
+
+**Claude Code**
+
+```sh
+claude mcp add kicad-blood -- kicad-blood mcp serve
+```
+
+**Codex CLI**
+
+```sh
+codex mcp add kicad-blood -- kicad-blood mcp serve
+```
+
+**Cursor, Claude Desktop and other `mcpServers` clients** — merge this entry into your JSON configuration.
+
+```json
+{
+  "mcpServers": {
+    "kicad-blood": { "command": "kicad-blood", "args": ["mcp", "serve"] }
+  }
+}
+```
+
+[OpenCode](https://opencode.ai/docs/mcp-servers/) uses its own configuration. Run `opencode mcp add kicad-blood -- kicad-blood mcp serve`.
+
+Restart the client and check that `kicad_open_project` is available. If the client cannot find `kicad-blood`, use the executable's absolute path in the server command.
+
+## Agent workflow
+
+1. Call `kicad_open_project` with `{"path":"example.kicad_pro"}` on a working copy. Use an absolute path if the server's working directory differs. A project needs a matching board or schematic. Call the relevant summaries and record baseline DRC/ERC findings.
+2. Get net names with `kicad_list_nets`. Query `kicad_query_items` with filters such as `{"type":"pad","ref":"R1"}`. Use returned IDs and check `kicad_ratsnest` before editing.
+3. Call `kicad_commit_transaction` with `{"action":"begin"}` and retain the returned `id`. Edit in the same session and refill affected zones. On failure send `{"action":"rollback","id":"<returned-id>"}` to the same tool. Otherwise send `{"action":"commit","id":"<returned-id>"}`. Commit changes memory only.
+4. Run `kicad_run_drc` and, when a schematic is loaded, `kicad_run_erc` with `{"severity":"all"}`. Inspect DRC `violations` and `unconnected_items` and ERC `sheets[].violations`. Compare types, severities, exclusions and affected items with the baseline. A successful CLI exit only confirms report generation.
+5. Call `kicad_render_png` with `{"output":"review.png","dpi":150}`. Inspect the returned file for misplaced parts, copper, labels and outline errors. Use `sch export png` for individual sheets. Resolve unexpected changes before saving.
+6. When the edit is ready to persist, call `kicad_save_project` with `{}`. It writes the board in mixed projects. CLI commands read disk, so use the saved path for the ZIP. Omit `--sch` to derive the BOM from board footprints.
+
+```sh
+kicad-blood pcb export fab-zip example.kicad_pcb --sch example.kicad_sch -o example-fab.zip
+```
+
+## CLI reference
+
+Prefix each line with `kicad-blood`. Brackets mark optional arguments and `|` separates alternatives. The first format or theme listed is the default.
+
+```text
+--help | -h | --version | version
+sexpr check FILE
+sexpr stats FILE
+bench BOARD
+
+pcb info BOARD
+pcb drc BOARD [--project PRO] [--dru DRU] [--format report|json] [-o FILE]
+pcb fill-zones BOARD [--project PRO] [-o BOARD]
+pcb route BOARD [--project PRO] [-o BOARD]
+pcb import ses BOARD SESSION [-o BOARD]
+pcb export gerbers BOARD [--layers F.Cu,B.Cu,...] [-o DIR]
+pcb export drill BOARD [-o DIR]
+pcb export ipc356 BOARD [-o FILE]
+pcb export dsn BOARD [-o FILE]
+pcb export step BOARD [--board-only] [-o FILE]
+pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
+pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [-o FILE]
+pcb export png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--width PX] [--height PX] [-o FILE]
+pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
+
+sch info ROOT
+sch erc ROOT [--project PRO] [--format report|json] [-o FILE]
+sch annotate ROOT [-o ROOT]
+sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
+sch export netlist ROOT [--format kicad|xml] [-o FILE]
+sch export spice ROOT [-o FILE]
+sch export svg SHEET [-o FILE]
+sch export png SHEET [--width PX] [--height PX] [-o FILE]
+
+import eagle FILE -o BOARD
+import easyeda FILE -o BOARD
+ipc serve [--json] [--project FILE]
+mcp serve [--output-root DIR]
+```
+
+- `BOARD` is a `.kicad_pcb`, `ROOT` is the hierarchy's root `.kicad_sch` and `SHEET` is one `.kicad_sch`. `SESSION` is a Specctra `.ses` file.
+- Checks discover same-stem project settings (`.kicad_pro`) and board DRC rules (`.kicad_dru`). Use `--project` and `--dru` to override their paths.
+- Reports go to stdout by default. Exports go beside the input and edits default to new files. Gerbers and drill use directories. Both top-level imports require `-o`.
+- `sexpr check` checks syntax only. `sexpr stats` reports bytes, node counts and depth. `bench` times the board pipeline.
+
+## MCP tools
+
+Use `tools/list` for live schemas. Send JSON objects, using `{}` for no arguments. In raw JSON-RPC, check for `error` or `result.isError` before parsing the JSON text in `result.content[0].text`.
+
+`?` marks an optional field. Omit the suffix in JSON. Supply `id` to the transaction tool only for `commit` and `rollback`, where it is required. Unknown fields are rejected.
+
+| Tool | Purpose | Arguments |
+| --- | --- | --- |
+| `kicad_open_project` | Open a design and its same-stem companions. | `path` |
+| `kicad_save_project` | Atomically write the active board or standalone schematic to its open path. | — |
+| `kicad_board_summary` | Count board layers, nets, footprints and other items. | — |
+| `kicad_schematic_summary` | Summarize the sheet hierarchy, symbols, wires and nets. | — |
+| `kicad_query_items` | Match all filters and return item IDs. Request type `pad` explicitly for pads. | `type?`, `net?`, `ref?`, `layer?`, `bbox?` |
+| `kicad_list_nets` | List named board nets. | — |
+| `kicad_ratsnest` | Find unrouted connections for one net or the board. | `net?` |
+| `kicad_place_footprint` | Place a library footprint with a unique reference. New pads start unconnected. | `footprint`, `ref`, `x`, `y`, `layer?`, `rotation?` |
+| `kicad_move_item` | Move a supported item by UUID to an absolute position. | `id`, `x`, `y`, `rotation?`, `layer?` |
+| `kicad_add_track` | Add a straight copper segment. | `net`, `layer`, `x`, `y`, `end_x`, `end_y`, `width` |
+| `kicad_add_via` | Place a plated via. Require `drill < diameter`. | `net`, `x`, `y`, `diameter`, `drill`, `start_layer?`, `end_layer?` |
+| `kicad_delete_items` | Delete a batch of item UUIDs atomically. | `ids` |
+| `kicad_commit_transaction` | Begin, commit or roll back a board transaction. | `action`, `id?`, `message?` |
+| `kicad_run_drc` | Check board rules and connectivity. | `severity?` |
+| `kicad_run_erc` | Check schematic electrical rules. | `severity?` |
+| `kicad_fill_zones` | Refill all copper zones or selected zone UUIDs. | `ids?` |
+| `kicad_autoroute` | Route pending connections with optional net and layer restrictions. | `net?`, `layers?`, `width?`, `clearance?` |
+| `kicad_export_gerbers` | Plot all or selected Gerber layers to a directory. | `output`, `layers?` |
+| `kicad_export_drill` | Write Excellon drill files to a directory. | `output` |
+| `kicad_export_ipc356` | Write an IPC-D-356 test netlist. | `output` |
+| `kicad_export_step` | Export a STEP board assembly. | `output` |
+| `kicad_export_bom` | Write a schematic BOM as CSV. | `output` |
+| `kicad_export_pos` | Write board placements as CSV. | `output` |
+| `kicad_render_png` | Render board layers to a PNG file. | `output`, `dpi?`, `layers?` |
+| `kicad_render_svg` | Render board layers to an SVG file. | `output`, `layers?` |
+
+- Coordinates are absolute millimeters from -10000 to 10000. `bbox` is `[minX,minY,maxX,maxY]`. Distances are positive millimeters up to 1000. Rotation is in degrees and `dpi` is a positive integer.
+- `ids` and `layers` are nonempty arrays of distinct nonempty strings. Other text fields take nonempty strings. Use exact net names, KiCad layer names such as `F.Cu` and footprint names such as `Resistor_SMD:R_0603_1608Metric`.
+- `action` accepts `begin`, `commit` or `rollback`. `severity` accepts `error`, `warning` or `all`.
+
+## File safety and limits
+
+- MCP renders and exports stay under `--output-root DIR`, defaulting to `out/` beside the design. Use relative output names. Traversal, unsafe links or aliases, DOS short names, extensions starting with `.kic`, `fp-lib-table` and `sym-lib-table` are rejected.
+- `kicad_save_project` overwrites the open source file. Finish the transaction first. Opening another project replaces the session. Choose separate destinations for CLI `-o` outputs.
+- Non-uniform per-layer padstacks and chamfered pads are rejected. Zone filling omits custom `.kicad_dru` clearance rules. PNG output is capped at 67,108,864 pixels.
+- Before manufacturing, inspect exported layers and drills in an independent CAM viewer and cross-check the design, DRC and ERC in official KiCad.

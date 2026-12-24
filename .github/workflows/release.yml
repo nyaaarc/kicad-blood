@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (defaults to the selected tag or nearest reachable v* tag)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ref.outputs.tag }}
+      commit: ${{ steps.ref.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve one tagged commit for all runners
+        id: ref
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ -z "$TAG" ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              TAG=$GITHUB_REF_NAME
+            else
+              TAG=$(git describe --tags --match 'v*' --abbrev=0 HEAD)
+            fi
+          fi
+          [[ "$TAG" =~ ^v[A-Za-z0-9._+-]+$ ]] || { echo 'Expected a v* release tag'; exit 1; }
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: kicad-blood-linux-x86_64.tar.gz
+          - os: windows-latest
+            asset: kicad-blood-windows-x86_64.zip
+          - os: macos-15
+            asset: kicad-blood-macos-arm64.tar.gz
+    env:
+      BLOOD_VERSION: "0.0.22"
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install Clang and LLVM on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm
+
+      - name: Install Blood on Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Configure MSVC and the Windows SDK
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+
+      - name: Set up Clang, LLVM and Blood on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Prefer the hosted image's LLVM installation.
+          $llvm = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$llvm\clang.exe") -or !(Test-Path "$llvm\lld-link.exe")) {
+            choco install llvm --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:Path = "$llvm;$env:Path"
+          $llvm >> $env:GITHUB_PATH
+          $installer = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          Invoke-WebRequest -OutFile $installer -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1"
+          & $installer -Version $env:BLOOD_VERSION -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+
+      - run: clang --version
+      - run: blood --version
+      - name: Build, smoke-test and package on Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          blood build --release -o kicad-blood
+          ./kicad-blood --version
+          COPYFILE_DISABLE=1 tar -czf "$ASSET" kicad-blood
+
+      - name: Build, smoke-test and package on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          blood build --release -o kicad-blood.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\kicad-blood.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -LiteralPath kicad-blood.exe -DestinationPath $env:ASSET
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release-${{ needs.resolve.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kicad-blood-*
+          merge-multiple: true
+          path: dist
+      - name: Checksum and publish all three archives
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          assets=(kicad-blood-linux-x86_64.tar.gz kicad-blood-macos-arm64.tar.gz kicad-blood-windows-x86_64.zip)
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" --verify-tag --generate-notes "${assets[@]}" SHA256SUMS.txt
+          fi

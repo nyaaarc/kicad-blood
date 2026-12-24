@@ -1,97 +1,147 @@
 # kicad-blood
 
-A headless toolkit for reading, checking and editing KiCad designs in Blood.
-
 [![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-b42336)](workspace.blood)
-![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-d97706)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
-[![GitHub repository](https://img.shields.io/badge/GitHub-nyaaarc%2Fkicad--blood-24292f?logo=github)](https://github.com/nyaaarc/kicad-blood)
 
-> [!WARNING]
-> **Experimental, AI-assisted clean-room rewrite.** This project was built rapidly with Blood 0.0.22, itself an early pre-alpha language with no stability guarantees. Expect breaking changes, unsupported KiCad edge cases and bugs.
-
-> [!CAUTION]
-> **Do not manufacture blindly.** Gerber X2, Excellon drill, IPC-D-356, STEP, BOM/CPL, DRC and ERC outputs have not been validated on fabricated hardware or certified for byte-for-byte parity with upstream KiCad across all boards.
-> **Before sending a board to a fab**, inspect the fabrication files in an independent CAM viewer. Cross-check the exports and rerun DRC and ERC in official KiCad.
+Check KiCad boards and schematics, edit copper, render previews and export fabrication files without opening a GUI. One executable provides a CLI, a 25-tool MCP server and KiCad IPC.
 
 > [!NOTE]
-> **No affiliation.** This independent project has no affiliation with or endorsement from the KiCad Project or Anomaly.
+> kicad-blood is a pre-alpha clean-room rewrite in Blood 0.0.22, unaffiliated with KiCad or Anomaly. Before ordering boards, always inspect fabrication exports in an independent CAM viewer and cross-check the design and rule reports in official KiCad.
 
-## What is kicad-blood?
+## Install
 
-The [unified CLI](packages/cli) reads KiCad boards, schematics and project settings. Run design rule checks (DRC) and electrical rule checks (ERC), generate fabrication files, or render a preview without starting a GUI. The same executable serves KiCad IPC and Model Context Protocol (MCP) clients over standard I/O.
+**macOS / Linux**
 
-## Quick start
-
-On Windows x64, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases), [LLVM with Clang](https://github.com/llvm/llvm-project/releases) and the Visual Studio C++ Build Tools with the Windows SDK and linker. Open Developer PowerShell at the repository root. Adjust the paths for your installation.
-
-```powershell
-$env:Path = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:Path"
-blood --version
-clang --version
-blood check
-blood test
-blood lint
-blood build --release -o kicad-blood.exe
-.\kicad-blood.exe --help
+```sh
+curl -fsSL https://raw.githubusercontent.com/nyaaarc/kicad-blood/main/scripts/install.sh | sh
 ```
 
-Replace the example filenames with your own. Use the root sheet for a hierarchical schematic.
+**Windows (PowerShell)**
 
 ```powershell
-$board = ".\example.kicad_pcb"
-$sheet = ".\example.kicad_sch"
-$project = ".\example.kicad_pro"
-
-.\kicad-blood.exe sexpr check $sheet
-.\kicad-blood.exe sexpr stats $board
-.\kicad-blood.exe pcb info $board
-.\kicad-blood.exe pcb drc $board --project $project --format json
-.\kicad-blood.exe sch info $sheet
-.\kicad-blood.exe sch erc $sheet --project $project
-.\kicad-blood.exe pcb export gerbers $board -o .\gerbers
-.\kicad-blood.exe pcb export drill $board -o .\drill
-.\kicad-blood.exe pcb export png $board --width 1600 --height 1200 -o .\preview.png
-.\kicad-blood.exe sch export bom $sheet --format csv -o .\bom.csv
-.\kicad-blood.exe bench $board
+irm https://raw.githubusercontent.com/nyaaarc/kicad-blood/main/scripts/install.ps1 | iex
 ```
 
-Reports default to standard output. Exports default to files beside the input, and editing commands default to new files. Use `-o` to choose the destination. For custom board rules, add `--dru .\example.kicad_dru` to `pcb drc`.
+The [shell](scripts/install.sh) and [PowerShell](scripts/install.ps1) installers verify release downloads and fall back to a source build if the release asset is missing. Open a new terminal if needed, then run `kicad-blood --version`.
 
-| Command | Other workflows |
-| --- | --- |
-| `pcb` | Fill zones, route tracks, import a Specctra SES session, or export IPC-D-356, DSN, STEP, placements, SVG and fabrication ZIPs. |
-| `sch` | Annotate symbols, export netlists and SPICE decks, or render an individual sheet to SVG or PNG. |
-| `import` | Convert an EAGLE or EasyEDA file with `import eagle .\input.brd -o .\converted.kicad_pcb` or `import easyeda .\input.json -o .\converted.kicad_pcb`. |
-| `sexpr` | Use `sexpr check FILE` for syntax only and `sexpr stats FILE` for byte count, node counts and nesting depth. The [kicad_pro](packages/kicad_pro) package handles project JSON. |
-| `ipc`, `mcp` | Serve automation clients over standard I/O. See [Automation](#automation). |
-| `bench` | Time the board pipeline on a local `.kicad_pcb` file. |
+### From source
 
-`sexpr stats` counts each list, atom and quoted string as one node. The outer list has depth 1. Syntax errors include the path and one-based line and column.
+On Linux, macOS or Windows, install [Blood 0.0.22](https://github.com/anomalyco/blood/releases), [LLVM with Clang](https://github.com/llvm/llvm-project/releases) and your platform's linker. On Windows, use Developer PowerShell with the Visual Studio C++ Build Tools and Windows SDK.
 
-### Automation
-
-Choose one of these commands for your client session.
-
-```powershell
-.\kicad-blood.exe ipc serve --project .\example.kicad_pcb
-.\kicad-blood.exe ipc serve --json --project .\example.kicad_pcb
-.\kicad-blood.exe mcp serve --output-root .\out
+```sh
+git clone https://github.com/nyaaarc/kicad-blood.git
+cd kicad-blood
+blood build --release
 ```
 
-- **KiCad IPC** implements a subset of the API using varint-framed protobuf. The optional `--json` mode accepts one command per line. `SaveDocument` writes the open document back to disk.
-- **MCP** exposes 25 live tools. Open a design with `kicad_open_project`, inspect nets and items, edit tracks and vias, run checks, render previews or export files. Use `kicad_commit_transaction` to group and commit edits, then `kicad_save_project` to persist them to the open design.
-- **File safety** applies separately to exports and saves. Give MCP tools a relative output name such as `preview.svg`. Exports and renders stay under the output root (default `out/` beside the design) and cannot overwrite KiCad design files. Output paths reject `fp-lib-table`, `sym-lib-table`, DOS short names and extensions beginning with `.kic`. An explicit save updates the open source file. Work on a copy when testing edits.
+Put the resulting executable on your `PATH` and run `kicad-blood --help`.
 
-### Optional fixtures
+## Use with AI Agents (MCP & Skill)
 
-[The independent .NET scanner](scripts/test-real.ps1) compares CLI counts against boards and schematics in a directory. Supply at least one of each. For project JSON round trips, `kicad_pro` checks every regular `*.kicad_pro` file directly inside `KICAD_BLOOD_FIXTURE_DIR`. The CLI smoke test discovers every `*.kicad_pcb`, and the schematic tests round-trip `*.kicad_sch` and `libs/*.kicad_sym` in that directory. The self-contained tests run without this variable.
+Give your AI agent [this repo URL](https://github.com/nyaaarc/kicad-blood) or [llms.txt](llms.txt) to install, register MCP, and run KiCad workflows automatically. Install the [portable skill](skills/kicad-blood/SKILL.md) with `npx skills add nyaaarc/kicad-blood` or copy its directory into your agent's skills folder.
 
-```powershell
-.\scripts\test-real.ps1 -Directory .\example-project
-$env:KICAD_BLOOD_FIXTURE_DIR = (Resolve-Path .\example-project).Path
-blood test packages/kicad_pro packages/cli packages/sch
+Choose one setup method. The client starts the server over standard I/O.
+
+**Claude Code**
+
+```sh
+claude mcp add kicad-blood -- kicad-blood mcp serve
 ```
+
+**Codex CLI**
+
+```sh
+codex mcp add kicad-blood -- kicad-blood mcp serve
+```
+
+**Cursor, Claude Desktop and other `mcpServers` clients** — merge this entry into your JSON configuration.
+
+```json
+{
+  "mcpServers": {
+    "kicad-blood": { "command": "kicad-blood", "args": ["mcp", "serve"] }
+  }
+}
+```
+
+[OpenCode](https://opencode.ai/docs/mcp-servers/) uses its own configuration. Run `opencode mcp add kicad-blood -- kicad-blood mcp serve`.
+
+Restart the client and check that `kicad_open_project` is available. If the client cannot find `kicad-blood`, use the executable's absolute path in the server command.
+
+## Check a design
+
+Run these commands in a project directory, replacing `example` with your design's name. Use the root schematic for electrical rule checking (ERC).
+
+```sh
+kicad-blood pcb info example.kicad_pcb
+kicad-blood pcb drc example.kicad_pcb --project example.kicad_pro --format json -o drc.json
+kicad-blood sch erc example.kicad_sch --project example.kicad_pro --format json -o erc.json
+kicad-blood pcb export png example.kicad_pcb --width 1600 -o board.png
+kicad-blood sch export png example.kicad_sch --width 1600 -o sheet.png
+```
+
+A successful exit means the check ran. Review `violations` and `unconnected_items` in the design rule check (DRC) report and `sheets[].violations` in the ERC report. Inspect the previews, then package the saved board with a schematic-derived bill of materials.
+
+```sh
+kicad-blood pcb export fab-zip example.kicad_pcb --sch example.kicad_sch -o example-fab.zip
+```
+
+## CLI reference
+
+Prefix each line with `kicad-blood`. Brackets mark optional arguments and `|` separates alternatives. The first format or theme listed is the default.
+
+```text
+--help | -h | --version | version
+sexpr check FILE
+sexpr stats FILE
+bench BOARD
+
+pcb info BOARD
+pcb drc BOARD [--project PRO] [--dru DRU] [--format report|json] [-o FILE]
+pcb fill-zones BOARD [--project PRO] [-o BOARD]
+pcb route BOARD [--project PRO] [-o BOARD]
+pcb import ses BOARD SESSION [-o BOARD]
+pcb export gerbers BOARD [--layers F.Cu,B.Cu,...] [-o DIR]
+pcb export drill BOARD [-o DIR]
+pcb export ipc356 BOARD [-o FILE]
+pcb export dsn BOARD [-o FILE]
+pcb export step BOARD [--board-only] [-o FILE]
+pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
+pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [-o FILE]
+pcb export png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--width PX] [--height PX] [-o FILE]
+pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
+
+sch info ROOT
+sch erc ROOT [--project PRO] [--format report|json] [-o FILE]
+sch annotate ROOT [-o ROOT]
+sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
+sch export netlist ROOT [--format kicad|xml] [-o FILE]
+sch export spice ROOT [-o FILE]
+sch export svg SHEET [-o FILE]
+sch export png SHEET [--width PX] [--height PX] [-o FILE]
+
+import eagle FILE -o BOARD
+import easyeda FILE -o BOARD
+ipc serve [--json] [--project FILE]
+mcp serve [--output-root DIR]
+```
+
+- `BOARD` is a `.kicad_pcb`, `ROOT` is the hierarchy's root `.kicad_sch` and `SHEET` is one `.kicad_sch`. `SESSION` is a Specctra `.ses` file.
+- Checks discover same-stem project settings (`.kicad_pro`) and board DRC rules (`.kicad_dru`). Use `--project` and `--dru` to override their paths.
+- Reports go to stdout by default. Exports go beside the input and edits default to new files. Gerbers and drill use directories. Both top-level imports require `-o`.
+- `sexpr check` checks syntax only. `sexpr stats` reports bytes, node counts and depth. `bench` times the board pipeline.
+
+## Automation
+
+```sh
+kicad-blood mcp serve --output-root ./out
+kicad-blood ipc serve --project example.kicad_pcb
+kicad-blood ipc serve --json --project example.kicad_pcb
+```
+
+- **MCP** — Open a design with `kicad_open_project`. Use `kicad_commit_transaction` to begin, commit or roll back board edits. A commit updates the live session. Check and render it before `kicad_save_project` writes the open file. See [all 25 tools and arguments](llms.txt).
+- **MCP outputs** — Pass relative names such as `preview.png`. Exports and renders stay under `--output-root` (default `out/` beside the design). The server rejects traversal, unsafe aliases, extensions starting with `.kic`, `fp-lib-table` and `sym-lib-table`. Explicit saves write back to the design.
+- **KiCad IPC** — The server implements a subset of the API using varint-framed protobuf over standard I/O. `--json` accepts one command per line. `SaveDocument` persists changes.
 
 ## Measured benchmarks
 
@@ -138,17 +188,12 @@ The [root executable](src/app.blood) supplies host capabilities to `kicad-cli`. 
 | [bridge_sch](packages/bridge_sch) | Integration | Maps sheet hierarchies and project data to ERC, BOM, SPICE and rendering inputs. |
 | [cli](packages/cli) | Integration | Dispatches `pcb`, `sch`, `import`, `ipc`, `mcp`, `bench` and `sexpr`. Connects protocol sessions to real files and engines. |
 
-## Roadmap and current limits
+## Limits
 
-- **Pad geometry.** The parser rejects boards containing KiCad 9 non-uniform per-layer `padstack` definitions or chamfered pads. It never silently flattens these shapes.
-- **Knockout text.** Plots show plain text strokes without the inverted cutout box.
-- **Zone clearance.** `pcb fill-zones` honors project netclass clearances. DRC checks custom `.kicad_dru` zone-clearance rules, but the zone filler does not apply them.
-- **KiCad compatibility.** Expand comparisons of round trips, rule reports and fabrication files across more designs. A successful syntax check alone cannot establish connectivity or manufacturability.
-- **Automation.** Extend IPC command coverage and test saved edits by reopening designs in KiCad. Check [input limits](ARCHITECTURE.md#input-and-output-boundaries) before processing large hierarchies.
-- **Interactive editor.** The [viewport](packages/gui/HOST.md) needs a window and rendering host. Interactive track placement does not enforce clearances or avoid obstacles.
+- The parser rejects non-uniform per-layer padstacks and chamfered pads. Plots draw knockout text as plain strokes.
+- Zone filling uses project netclass clearances. DRC checks custom `.kicad_dru` zone clearances that the filler does not apply.
+- [Input and output limits](ARCHITECTURE.md#input-and-output-boundaries) apply to large designs. The [interactive viewport](packages/gui/HOST.md) requires a host and does not enforce clearances during manual track placement.
 
 ## License
 
-Copyright (c) 2026 nyaaarc
-
-kicad-blood is source-available under `MITNC-1.1`. The [LICENSE](LICENSE) grants permissive MIT-style rights to non-Excluded parties, subject to its notice and redistribution requirements. Its exclusions make it incompatible with the GPL and the OSI Open Source Definition.
+kicad-blood is source-available under [MITNC-1.1](LICENSE). The license grants MIT-style rights to non-Excluded parties, subject to notice and redistribution requirements. Its exclusions make it incompatible with the GPL and the OSI Open Source Definition.
