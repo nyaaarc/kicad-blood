@@ -1,0 +1,73 @@
+namespace kicad
+
+fn dispatch(mut s: Live, cmd: ipc_mcp.Command) -> ipc_mcp.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let error = try {
+        let body = live_command(mut s,cmd)?
+        let result = ipc_mcp.Response { status: 1, body: move body }
+        if cmd.protobuf.is_some() && (cmd.name == "RunDrc" || cmd.name == "RunErc") {
+            // Extension responses carry the KiCad JSON report as a protobuf StringValue.
+            let text = result.body.encode()
+            let payload = std.bytes.Bytes.new()
+            payload.push_byte(10)
+            ipc_mcp.put_varint(mut payload,text.len())
+            payload.push_bytes(text)
+            result.native = .Some(ipc_mcp.Envelope { type_url: "type.googleapis.com/google.protobuf.StringValue",
+                payload: std.bytes.Bytes.into_vec(move payload) })
+        }
+        return move result
+    } catch {
+        Problem { message } => message.clone(),
+        sexpr.SyntaxError { line, column, message, .. } => "$line:$column: $message",
+        std.Malformed { at } => "Malformed input at byte $at",
+        std.sys.IoError { path, kind } => "$path: $kind",
+        sch.ResolveError { path, message } => "$path: $message",
+        std.json.Bad { at, expected, .. } => "Expected $expected at JSON byte $at",
+        kicad_pro.RuleError { offset, message } => "Rule error at $offset: $message",
+        gerber.Invalid { reason } => reason.clone(),
+        std.Overflow { .. } => "Numeric overflow",
+        svg.InvalidSize {} => "Invalid raster size (maximum 64 megapixels)",
+    }
+    ipc_mcp.problem(3,error)
+}
+
+fn serve_json(mut s: Live, token: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let overflow = false
+    loop {
+        let eof = std.sys.Stdio.read_in(mut chunk)? == 0
+        if eof && line.is_empty() { break }
+        if eof { chunk.push_byte(10) }
+        for byte in chunk.view_of() {
+            if byte == 10 {
+                let input = if overflow { "" } else { line.to_str() ?? "" }
+                let reply = ipc_mcp.handle_json(input,token) { cmd => dispatch(mut s,cmd) }
+                std.sys.Stdio.write_out("$reply\n")?
+                line.clear()
+                overflow = false
+            } else if line.len() < 16777216 { line.push_byte(byte) }
+            else { overflow = true }
+        }
+        if eof { break }
+        chunk.clear()
+    }
+}
+
+fn serve(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    let s = Live {}
+    if a.action == "mcp serve" {
+        ipc_mcp.serve_stdio { cmd => dispatch(mut s,cmd) }?
+        return
+    }
+    let path = if !a.project.is_empty() { a.project.clone() } else { std.sys.Env.var_non_empty("KICAD_BLOOD_PROJECT") ?? "" }
+    if !path.is_empty() {
+        let r = dispatch(mut s,ipc_mcp.Command { name: "OpenProject", args: pair("path",.Str(path)) })
+        if r.status != 1 { fail Problem { message: r.message } }
+    }
+    let token = std.sys.Env.var("KICAD_API_TOKEN") ?? ""
+    if a.json { serve_json(mut s,token)? }
+    else { ipc_mcp.serve_binary(token) { cmd => dispatch(mut s,cmd) }? }
+}

@@ -1,0 +1,107 @@
+namespace kicad
+
+fn step_options(b: pcb.Board, only: bool) -> step.StepOptions {
+    let opts = step.StepOptions { board_only: only }
+    if b.general.thickness > 0 { opts.thickness = b.general.thickness }
+    opts
+}
+
+fn render_options(a: Args) -> bridge_pcb.RenderOptions fails { Problem } {
+    let opts = bridge_pcb.RenderOptions {}
+    if a.width > 0 { opts.width = a.width }
+    if a.height > 0 { opts.height = a.height }
+    opts.style.theme = match a.theme {
+        "classic" => .Classic, "bw" => .Print,
+        "fab-top" => .Fab { side: .Top, mask: .Green, finish: .Enig },
+        "fab-bottom" => .Fab { side: .Bottom, mask: .Green, finish: .Enig },
+        _ => .DefaultDark,
+    }
+    if !a.layers.is_empty() {
+        for layer in a.layers {
+            match layer {
+                "F.Cu" | "B.Cu" | "F.SilkS" | "B.SilkS" | "F.CrtYd" | "B.CrtYd" | "Edge.Cuts" => (),
+                _ => {
+                    if !layer.starts_with("In") || !layer.ends_with(".Cu") { fail Problem { message: "Cannot render $layer" } }
+                    if opts.front != "F.Cu" || a.layers.contains("F.Cu") { fail Problem { message: "Choose one front or inner copper layer" } }
+                    opts.front = layer.clone()
+                },
+            }
+        }
+        let hide: Vec<svg.Layer> = []
+        if !a.layers.contains(opts.front) { hide.push(.FCu); hide.push(.FZone); hide.push(.FPad) }
+        if !a.layers.contains("B.Cu") { hide.push(.BCu); hide.push(.BZone); hide.push(.BPad) }
+        if !a.layers.contains("F.SilkS") { hide.push(.FSilk) }
+        if !a.layers.contains("B.SilkS") { hide.push(.BSilk) }
+        if !a.layers.contains("F.CrtYd") { hide.push(.FCourtyard) }
+        if !a.layers.contains("B.CrtYd") { hide.push(.BCourtyard) }
+        if !a.layers.contains("Edge.Cuts") { hide.push(.EdgeCuts) }
+        opts.style.hidden = move hide
+    }
+    move opts
+}
+
+fn board_bom(b: pcb.Board) -> Vec<bom.BomItem> {
+    [bom.BomItem { reference: (f.property("Reference") ?? "").to_owned(), value: (f.property("Value") ?? "").to_owned(),
+        footprint: f.library_link.clone(), dnp: f.attr.dnp, exclude_from_bom: f.attr.exclude_from_bom } for f in b.footprints]
+}
+
+fn plot(dir: str, name: str, text: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if name.contains("/") || name.contains("\\") || name.contains(":") { fail Problem { message: "Invalid plot filename $name" } }
+    std.sys.write_text(std.path.join(dir,name),text)?
+}
+
+fn export_board(b: pcb.Board, a: Args) needs { std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.Malformed, std.Overflow, sexpr.SyntaxError, sch.ResolveError, svg.InvalidSize, gerber.Invalid } {
+    let path = a.output
+    match a.action {
+        "pcb export gerbers" => {
+            let plots = bridge_pcb.export_gerbers(b,a.layers)?
+            std.sys.Fs.make_dir_all(path)?
+            for file in plots { plot(path,file.name,file.text)? }
+        },
+        "pcb export drill" => {
+            let files = bridge_pcb.export_drill(b)?
+            std.sys.Fs.make_dir_all(path)?
+            for file in files { plot(path,file.name,file.text)? }
+        },
+        "pcb export ipc356" => std.sys.write_text(path,bridge_pcb.export_ipc356(b)?)?,
+        "pcb export dsn" => std.sys.write_text(path,bridge_pcb.export_dsn(b)?)?,
+        "pcb export step" => {
+            let model = bridge_pcb.export_step(b,step_options(b,a.board_only)) ?? fail Problem { message: "Invalid STEP outline, dimension or rotation" }
+            std.sys.write_text(path,model)?
+        },
+        "pcb export pos" => {
+            let opts = bom.PlacementOptions {}
+            let text = match a.format {
+                "jlcpcb" => bridge_pcb.export_jlcpcb_cpl(b,opts),
+                "csv" => bom.pos_csv(bridge_pcb.to_placements(b),opts),
+                _ => bridge_pcb.export_pos(b,opts),
+            }
+            std.sys.write_text(path,text)?
+        },
+        "pcb export svg" => std.sys.write_text(path,bridge_pcb.render_svg(b,render_options(a)?)?)?,
+        "pcb export png" => std.sys.Fs.write(path,bridge_pcb.render_png(b,render_options(a)?)?)?,
+        "pcb export fab-zip" => {
+            let items = if a.schematic.is_empty() { board_bom(b) } else { bridge_sch.to_bom_items(sch.load_project(a.schematic)?)? }
+            let zip = bridge_pcb.export_fab_zip(b,items) ?? fail Problem { message: "Could not generate fabrication archive" }
+            std.sys.Fs.write(path,zip)?
+        },
+        _ => fail Problem { message: "Unknown board export" },
+    }
+}
+
+fn export_sheet(p: sch.Project, a: Args) needs { std.sys.Fs }
+    fails { std.sys.IoError, sch.ResolveError, std.Overflow, Problem } {
+    let text = match a.action {
+        "sch export spice" => bridge_sch.export_spice(p) ?? fail Problem { message: "Invalid SPICE deck" },
+        "sch export netlist" => if a.format == "xml" { bridge_sch.export_xml_netlist(p)? } else { bridge_sch.export_kicad_netlist(p)? },
+        _ => match a.format {
+            "jlcpcb" => bridge_sch.export_jlcpcb_bom(p)?,
+            "json" => bridge_sch.export_bom_json(p)?,
+            "md" => bridge_sch.export_bom_markdown(p)?,
+            "html" => bridge_sch.export_bom_html(p)?,
+            _ => bridge_sch.export_bom_csv(p)?,
+        },
+    }
+    std.sys.write_text(a.output,text)?
+}

@@ -1,0 +1,118 @@
+namespace bridge_sch
+
+// Shared with the renderer test. Keep fixture runs read-only.
+fn save_text(name: str, contents: str) fails { std.sys.IoError } {
+    if contents.is_empty() { fail std.sys.IoError { path: name.clone(), kind: .Invalid } }
+}
+
+test "custom-kvm eight-sheet schematic exports" {
+    provide { std.sys.Host } {
+        let sample = sch.parse("(kicad_sch (uuid root))")?
+        assert sch.parse(sch.write(sample))?.uuid == "root"
+        let .Some(dir) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
+        let base = "$dir/custom-kvm"
+        let file = "$base.kicad_sch"
+        if !std.sys.Fs.exists(file)? || !std.sys.Fs.exists("$base.kicad_pro")? { return }
+        let timer = std.time.Timer.start()
+        let project = try { sch.load_project(file)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => return
+            _ => ?
+        }
+        assert project.pages.len() == 8
+        std.sys.Stdio.eprintln("Loaded 8 sheets in ${timer.elapsed_ms()} ms")
+        let pro = kicad_pro.parse(std.sys.Fs.read_text("$base.kicad_pro")?)?
+        verify_erc(project, .Some(move pro))?
+        verify_bom(project)?
+        verify_netlist(project)?
+        let start = std.time.Timer.start()
+        let cir = export_spice(project)?
+        assert cir.starts_with(".title ") && cir.ends_with(".op\n.end\n")
+        assert cir.contains("\nR101 ") && cir.contains("\nC101 ") && cir.contains("\nD101 ")
+        assert cir.contains("\nMQ101 +5V_AUX ") && cir.contains("\nQ102 ") && cir.contains(" 0 ")
+        assert cir.count("\nR") == 82 && cir.count("\nC") == 105
+        assert cir.count("\nD") == 12 && cir.count("\nMQ") == 6 && cir.count("\nQ") == 1
+        std.sys.Stdio.eprintln("SPICE ${cir.len()} bytes in ${start.elapsed_ms()} ms")
+        verify_sheet(project.pages[0], "custom-kvm", "01_power.kicad_sch")?
+        let power = for i in 1u64..project.pages.len() {
+            if project.pages[i].file.ends_with("/01_power.kicad_sch") { break i }
+        } else { 0u64 }
+        assert power != 0
+        verify_sheet(project.pages[power], "01_power", "R101")?
+    }
+}
+
+fn verify_bom(project: sch.Project) needs { std.sys.Clock, std.sys.Stdio }
+    fails { sch.ResolveError, std.Overflow, std.json.Bad } {
+    let start = std.time.Timer.start()
+    let items = to_bom_items(project)?
+    assert items.len() == 262
+    let refs = Set.new<str>()
+    let excluded = 0u64
+    for item in items {
+        if item.exclude_from_bom || item.dnp { excluded += 1 }
+        else { assert refs.insert(item.reference.clone()) }
+    }
+    let csv = export_bom_csv(project)?
+    let jlc = export_jlcpcb_bom(project)?
+    let json = export_bom_json(project)?
+    let rows = std.json.decode<Vec<bom.BomRow>>(json)?
+    for row in rows {
+        assert row.quantity == row.references.len()
+        for reference in row.references { assert refs.remove(reference) }
+    }
+    std.sys.Stdio.eprintln("BOM 262 parts, $excluded excluded, ${rows.len()} groups in ${start.elapsed_ms()} ms")
+    assert refs.len() == 0 && excluded == 18 && rows.len() == 49
+    assert csv.starts_with("Reference,Value,Footprint,Qty,") && csv.count("\r\n") == rows.len() + 1
+    assert jlc.starts_with("Comment,Designator,Footprint,LCSC Part #") && jlc.count("\r\n") == rows.len() + 1
+    assert export_bom_html(project)?.count("<tr>") == rows.len() + 1
+    assert export_bom_markdown(project)?.starts_with("| Reference | Value |")
+}
+
+fn verify_netlist(project: sch.Project) needs { std.sys.Clock, std.sys.Stdio }
+    fails { sch.ResolveError, std.Overflow } {
+    let start = std.time.Timer.start()
+    let design = to_bom_netlist(project)?
+    assert design.components.len() == 262 && design.nets.len() == 252
+    let terminals = Set.new<str>()
+    for net in design.nets {
+        for node in net.nodes { assert terminals.insert("${node.reference}:${node.pin}") }
+        if net.name == "GND" { assert net.nodes.len() == 199 }
+    }
+    assert terminals.len() == 853 && !design.libparts.is_empty()
+    let net = export_kicad_netlist(project)?
+    let xml = export_xml_netlist(project)?
+    assert net.starts_with("(export (version \"E\")") && net.count("(net (code ") == 252
+    assert net.count("(node (ref ") == 853 && net.contains("/H1_I2S_BCLK")
+    assert xml.count("<net code=") == 252 && xml.count("<node ref=") == 853
+    assert xml.count("<comp ref=") == 262 && xml.ends_with("</export>\n")
+    std.sys.Stdio.eprintln("Netlists 252 nets, 853 terminals in ${start.elapsed_ms()} ms")
+}
+
+fn verify_erc(project: sch.Project, settings: Option<kicad_pro.Project>)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { sch.ResolveError, std.Overflow, std.json.Bad, std.NotFound } {
+    let design = to_erc(project, settings)?
+    let pins = 0u64
+    let symbols = 0u64
+    let wires = 0u64
+    let nc = 0u64
+    for page in design.sheets {
+        pins += page.pins.len()
+        symbols += page.symbols.len()
+        wires += page.wires.len()
+        nc += page.no_connects.len()
+    }
+    assert symbols == 559 && pins == 1150 && wires == 998 && nc == 110
+    let start = std.time.Timer.start()
+    let report = run_erc(project, settings)?
+    assert report.sheets.len() == 8 && report.errors == 0
+    std.sys.Stdio.eprintln("ERC $pins pins, ${report.errors} errors, ${report.warnings} warnings in ${start.elapsed_ms()} ms")
+    let options = erc.ReportOptions { source: project.pages[0].file.clone(), date: "2026-12-24T00:00:00Z" }
+    let json = report.json(options)?
+    let text = report.rpt(options)
+    let obj = std.json.Value.parse(json)?
+    assert obj.get("$$schema")?.as_str() == .Some("https://schemas.kicad.org/erc.v1.json")
+    assert obj.get("sheets")?.len() == 8
+    assert text.count("***** Sheet ") == 8 && text.contains("Errors ${report.errors}  Warnings ${report.warnings}")
+    for page in project.pages { assert json.contains(page.path) }
+}

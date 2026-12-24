@@ -1,4 +1,24 @@
 Package {
     name: "kicad-cli"
-    deps: [Dep { name: "sexpr" }]
+    deps: [
+        Dep { name: "sexpr" },
+        Dep { name: "geom" },
+        Dep { name: "kicad_pro" },
+        Dep { name: "pcb" },
+        Dep { name: "sch" },
+        Dep { name: "drc" },
+        Dep { name: "erc" },
+        Dep { name: "gerber" },
+        Dep { name: "step" },
+        Dep { name: "svg" },
+        Dep { name: "zone" },
+        Dep { name: "router" },
+        Dep { name: "bom" },
+        Dep { name: "spice" },
+        Dep { name: "importers" },
+        Dep { name: "ipc_mcp" },
+        Dep { name: "gui" },
+        Dep { name: "bridge_pcb" },
+        Dep { name: "bridge_sch" }
+    ]
 }

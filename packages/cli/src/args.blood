@@ -1,0 +1,164 @@
+namespace kicad
+
+const HELP: str = r#"kicad-blood 0.1.0
+Usage: kicad-blood <command> [options]
+
+  --version | version | --help
+  sexpr check|stats FILE
+  pcb info BOARD
+  pcb drc BOARD [--project PRO] [--dru DRU] [--format report|json] [-o FILE]
+  pcb export gerbers BOARD [-o DIR] [--layers F.Cu,B.Cu,...]
+  pcb export drill BOARD [-o DIR]
+  pcb export ipc356|dsn BOARD [-o FILE]
+  pcb export step BOARD [--board-only] [-o FILE]
+  pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
+  pcb export svg|png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [-o FILE]
+  pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
+  pcb import ses BOARD SESSION [-o BOARD]
+  pcb fill-zones|route BOARD [-o BOARD]
+  sch info ROOT
+  sch erc ROOT [--project PRO] [--format report|json] [-o FILE]
+  sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
+  sch export netlist ROOT [--format kicad|xml] [-o FILE]
+  sch export spice ROOT [-o FILE]
+  sch export svg|png SHEET [-o FILE]
+  sch annotate ROOT [-o ROOT]
+  import eagle|easyeda FILE -o BOARD
+  ipc serve [--json] [--project FILE]
+  mcp serve
+  bench BOARD
+
+PNG accepts --width PX and --height PX. Reports default to stdout.
+Exports default to files beside the input. Edits default to new files.
+IPC uses varint-framed protobuf on stdio, or one JSON command per line.
+"#
+
+struct Usage { message: str }
+struct Problem { message: str }
+struct Args {
+    action: str
+    input: str = ""
+    session: str = ""
+    output: str = ""
+    project: str = ""
+    dru: str = ""
+    schematic: str = ""
+    format: str = ""
+    theme: str = "dark"
+    layers: Vec<str> = []
+    width: u64 = 0
+    height: u64 = 0
+    board_only: bool = false
+    json: bool = false
+}
+
+fn stem(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' || path.byte(i) == '\\' { break }
+        if path.byte(i) == '.' { return path[0..i].clone() }
+    }
+    path.clone()
+}
+
+fn suffix(a: Args) -> str {
+    match a.action {
+        "pcb export gerbers" => "-gerbers", "pcb export drill" => "-drill",
+        "pcb export ipc356" => ".d356", "pcb export step" => ".step",
+        "pcb export pos" => if a.format == "ascii" { ".pos" } else { "-pos.csv" },
+        "pcb export fab-zip" => "-fab.zip", "pcb export dsn" => ".dsn",
+        "pcb import ses" | "pcb route" => "-routed.kicad_pcb",
+        "pcb fill-zones" => "-filled.kicad_pcb",
+        "sch export bom" => if a.format == "jlcpcb" { "-bom.csv" } else { "-bom.${a.format}" },
+        "sch export netlist" => if a.format == "xml" { ".xml" } else { ".net" },
+        "sch export spice" => ".cir", "sch annotate" => "-annotated/root.kicad_sch",
+        "pcb export svg" => "-pcb.svg", "pcb export png" => "-pcb.png",
+        "sch export svg" => "-sch.svg", "sch export png" => "-sch.png",
+        _ => "",
+    }
+}
+
+fn parse_args(args: Vec<str>) -> Args fails { Usage } {
+    let words: Vec<str> = []
+    let flags = Map.new<str,str>()
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if !key.starts_with("-") { words.push(key.clone()); continue }
+        if key == "--help" || key == "-h" { return Args { action: "help" } }
+        if key == "--version" { words.push("version"); continue }
+        if flags.contains(key) { fail Usage { message: "Duplicate option $key" } }
+        if key == "--board-only" || key == "--json" { flags.insert(key.clone(),"yes"); continue }
+        if i == args.len() || args[i].starts_with("-") || args[i].is_empty() {
+            fail Usage { message: "Unknown option or missing value for $key" }
+        }
+        flags.insert(key.clone(),args[i].clone())
+        i += 1
+    }
+    if words.is_empty() { fail Usage { message: "Expected a command" } }
+    let n = if words[0] == "bench" || words[0] == "version" { 1u64 }
+        else if words.len() > 1 && (words[1] == "export" || words[1] == "import") { 3u64 } else { 2u64 }
+    if words.len() < n { fail Usage { message: "Incomplete command" } }
+    let action = std.text.join(words.slice(0,n)," ")
+    let options = match action {
+        "version" | "mcp serve" | "sexpr check" | "sexpr stats" | "bench" | "pcb info" | "sch info" => "",
+        "ipc serve" => "--json --project",
+        "pcb drc" => "-o --project --dru --format",
+        "sch erc" => "-o --project --format",
+        "pcb export gerbers" => "-o --layers",
+        "pcb export step" => "-o --board-only",
+        "pcb export pos" | "sch export bom" | "sch export netlist" => "-o --format",
+        "pcb export svg" => "-o --theme",
+        "pcb export png" => "-o --theme --width --height",
+        "sch export png" => "-o --width --height",
+        "pcb export fab-zip" => "-o --sch",
+        "pcb export drill" | "pcb export ipc356" | "pcb export dsn" | "pcb fill-zones" | "pcb route" |
+        "pcb import ses" | "sch export svg" | "sch export spice" | "sch annotate" | "import eagle" | "import easyeda" => "-o",
+        _ => fail Usage { message: "Unknown command $action" },
+    }
+    let count = if action == "version" || action.ends_with(" serve") { 0u64 }
+        else if action == "pcb import ses" { 2u64 } else { 1u64 }
+    if words.len() != n+count { fail Usage { message: "Expected $count path(s) for $action" } }
+    let a = Args { action: action.clone() }
+    if count > 0 { a.input = words[n].clone() }
+    if count > 1 { a.session = words[n+1].clone() }
+    let formats: Vec<str> = match action {
+        "pcb drc" | "sch erc" => ["report","json"],
+        "pcb export pos" => ["ascii","csv","jlcpcb"],
+        "sch export bom" => ["csv","jlcpcb","json","md","html"],
+        "sch export netlist" => ["kicad","xml"],
+        _ => [""],
+    }
+    a.format = formats[0].clone()
+    for key in flags.keys_view() {
+        if !options.split(" ").contains(key) { fail Usage { message: "Invalid option $key for $action" } }
+        let v = flags.lookup(key) ?? ""
+        match key {
+            "-o" => a.output = v, "--project" => a.project = v, "--dru" => a.dru = v,
+            "--sch" => a.schematic = v, "--format" => a.format = v, "--theme" => a.theme = v,
+            "--json" => a.json = true, "--board-only" => a.board_only = true,
+            "--layers" => {
+                for layer in v.split(",") {
+                    if layer.trim().is_empty() { fail Usage { message: "Empty layer name" } }
+                    a.layers.push(layer.trim().clone())
+                }
+            },
+            _ => {
+                let pixels = std.num.parse_u64(v) ?? 0
+                if pixels == 0 || pixels > 67108864 { fail Usage { message: "Invalid dimension $v" } }
+                if key == "--width" { a.width = pixels } else { a.height = pixels }
+            },
+        }
+    }
+    if !formats.contains(a.format) { fail Usage { message: "Invalid format ${a.format}" } }
+    let themes: Vec<str> = ["dark","classic","bw","fab-top","fab-bottom"]
+    if !themes.contains(a.theme) { fail Usage { message: "Invalid theme ${a.theme}" } }
+    if a.output.is_empty() {
+        if action.starts_with("import ") { fail Usage { message: "$action requires -o" } }
+        let ext = suffix(a)
+        if !ext.is_empty() { a.output = "${stem(a.input)}$ext" }
+    }
+    move a
+}

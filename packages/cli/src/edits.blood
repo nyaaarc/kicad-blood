@@ -1,0 +1,167 @@
+namespace kicad
+
+fn uid() -> str needs { std.sys.Random } fails { Problem } {
+    let id = std.Uuid.v4() ?? fail Problem { message: "Failed to allocate UUID" }
+    id.text()
+}
+
+fn nm(v: std.json.Value, key: str) -> i64 fails { Problem, std.Overflow } {
+    let .Some(n) = (v.get(key) ?? .Null).as_f64() else { fail Problem { message: "Expected numeric $key" } }
+    geom.mm_to_nm(n)?
+}
+
+fn dimension(v: std.json.Value, key: str) -> i64 fails { Problem, std.Overflow } {
+    let n = nm(v,key)?
+    if n <= 0 { fail Problem { message: "Expected positive $key" } }
+    n
+}
+
+fn library_part(b: pcb.Board, path: str, link: str) -> pcb.Footprint needs { std.sys.Fs, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    let dir = std.path.parent(path.replace("\\","/")) ?? "."
+    let parts = link.split(":")
+    if link.ends_with(".kicad_mod") { return pcb.parse_footprint(std.sys.Fs.read_text(link)?)? }
+    if parts.len() == 2 {
+        let base = "$dir/${parts[0]}.pretty"
+        if std.sys.Fs.exists("$dir/fp-lib-table")? {
+            let table = importers.parse_library_table(std.sys.Fs.read_text("$dir/fp-lib-table")?)?
+            for lib in table.libraries {
+                if lib.name != parts[0] || lib.disabled { continue }
+                let vars = Map.new<str,str>()
+                vars.insert("KIPRJMOD",dir.clone())
+                for key in ["KICAD10_FOOTPRINT_DIR","KICAD9_FOOTPRINT_DIR","KICAD8_FOOTPRINT_DIR"] {
+                    if std.sys.Env.var_non_empty(key) is .Some(root) { vars.insert(key.clone(),root.clone()) }
+                }
+                base = importers.expand_uri(lib.uri,vars)
+            }
+        }
+        let file = "$base/${parts[1]}.kicad_mod"
+        if std.sys.Fs.exists(file)? { return pcb.parse_footprint(std.sys.Fs.read_text(file)?)? }
+    }
+    for f in b.footprints { if f.library_link == link { return f.clone() } }
+    fail Problem { message: "Footprint $link unavailable in project library or board" }
+}
+
+fn place(mut b: pcb.Board, path: str, v: std.json.Value, id: str, at: geom.Pt)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    let link = field(v,"footprint")
+    let reference = field(v,"ref")
+    if reference.is_empty() || b.footprint_index(reference).is_some() { fail Problem { message: "Missing or duplicate reference" } }
+    let f = library_part(b,path,link)?
+    if !link.ends_with(".kicad_mod") { f.library_link = link.clone() }
+    let layer = field(v,"layer")
+    if f.layer.is_empty() { f.layer = "F.Cu" }
+    if !f.zones.is_empty() { fail Problem { message: "Cannot place a footprint with embedded rule areas" } }
+    f.uuid = id.clone()
+    f.at = at
+    f.locked = false
+    f.placed = true
+    f.groups.clear()
+    f.extra.retain { x => !x.starts_with("(path ") && !x.starts_with("(sheet") }
+    for p in mut f.pads { p.uuid = uid()?; p.net = 0; p.net_name = ""; p.named_net = false }
+    for g in mut f.graphics { g.uuid = uid()? }
+    let found = false
+    for p in mut f.properties {
+        p.uuid = uid()?
+        if p.name == "Reference" { p.value = reference.clone(); found = true }
+    }
+    if !found { f.properties.push(pcb.Property { name: "Reference", value: reference.clone(), layer: "F.SilkS", uuid: uid()? }) }
+    let angle = (v.get("rotation") ?? .Null).as_f64() ?? 0.0
+    orient(mut f,layer,.Some(angle))?
+    b.footprints.push(move f)
+}
+
+fn create_item(mut b: pcb.Board, path: str, v: std.json.Value, id: str, at: geom.Pt)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    let kind = field(v,"type")
+    if kind == "footprint" { place(mut b,path,v,id,at)?; return }
+    let name = field(v,"net")
+    let .Some(net) = b.net_id(name) else { fail Problem { message: "Unknown net $name" } }
+    let layers = copper_layers(b)
+    if kind == "track" {
+        let layer = field(v,"layer")
+        if !layers.contains(layer) { fail Problem { message: "Unknown copper layer $layer" } }
+        let end = geom.Pt { x: nm(v,"end_x")?, y: nm(v,"end_y")? }
+        pcb.add_segment(mut b,pcb.Segment { start: at, end, net, layer, uuid: id.clone(), width: dimension(v,"width")? })
+    } else if kind == "via" {
+        let size = dimension(v,"diameter")?
+        let drill = dimension(v,"drill")?
+        if drill >= size { fail Problem { message: "Drill must be smaller than diameter" } }
+        let first = (v.get("start_layer") ?? .Null).as_str() ?? "F.Cu"
+        let last = (v.get("end_layer") ?? .Null).as_str() ?? "B.Cu"
+        if !layers.contains(first) || !layers.contains(last) || first == last { fail Problem { message: "Invalid via span" } }
+        let through = first == "F.Cu" && last == "B.Cu"
+        pcb.add_via(mut b,pcb.Via { at, size, drill, net, uuid: id.clone(), layers: [first,last], kind: if through { .Through } else { .Blind } })
+    } else { fail Problem { message: "Unsupported item type $kind" } }
+}
+
+fn move_item(mut b: pcb.Board, v: std.json.Value, id: str, at: geom.Pt) fails { Problem, std.Overflow } {
+    let layer = field(v,"layer")
+    let angle = (v.get("rotation") ?? .Null).as_f64()
+    let layers = copper_layers(b)
+    if !layer.is_empty() && !layers.contains(layer) { fail Problem { message: "Unknown copper layer $layer" } }
+    for f in mut b.footprints {
+        if f.uuid != id { continue }
+        if !f.zones.is_empty() { fail Problem { message: "Cannot move a footprint with embedded rule areas" } }
+        orient(mut f,layer,angle)?
+        f.at = at
+        return
+    }
+    for t in mut b.segments {
+        if t.uuid != id { continue }
+        let dx = t.end.x.checked_sub(t.start.x)?
+        let dy = t.end.y.checked_sub(t.start.y)?
+        if angle is .Some(a) {
+            let length = dx.to_f64().hypot(dy.to_f64())
+            let rad = (a%360.0)*std.f64.PI/180.0
+            dx = (length*rad.cos()).round().to_i64()
+            dy = (-length*rad.sin()).round().to_i64()
+        }
+        t.end.x = if v.get_view("end_x").is_some() { nm(v,"end_x")? } else { at.x.checked_add(dx)? }
+        t.end.y = if v.get_view("end_y").is_some() { nm(v,"end_y")? } else { at.y.checked_add(dy)? }
+        t.start = at
+        if !layer.is_empty() { t.layer = layer.clone() }
+        if v.get_view("width").is_some() { t.width = dimension(v,"width")? }
+        return
+    }
+    for via in mut b.vias {
+        if via.uuid != id { continue }
+        via.at = at
+        if v.get_view("diameter").is_some() { via.size = dimension(v,"diameter")? }
+        if v.get_view("drill").is_some() { via.drill = dimension(v,"drill")? }
+        if via.size <= via.drill { fail Problem { message: "Invalid via drill" } }
+        return
+    }
+    fail Problem { message: "Unknown or immovable item $id" }
+}
+
+fn edit_items(mut b: pcb.Board, path: str, cmd: ipc_mcp.Command) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    if cmd.name == "DeleteItems" {
+        let ids = strings(cmd.args,"ids")
+        if ids.is_empty() { fail Problem { message: "Expected ids" } }
+        for id in ids { if !pcb.delete_by_uuid(mut b,id) { fail Problem { message: "Unknown or repeated id $id" } } }
+        return pair("ids",names(ids))
+    }
+    let items = cmd.args.get("items") ?? .Null
+    if !items.is_array() || items.len() == 0 { fail Problem { message: "Expected items" } }
+    let ids: Vec<str> = []
+    for i in 0..items.len() {
+        let v = items.at(i) ?? .Null
+        let id = field(v,"id")
+        let at = geom.Pt { x: nm(v,"x")?, y: nm(v,"y")? }
+        if cmd.name == "CreateItems" {
+            if id.is_empty() { id = uid()? }
+            else if has_id(b,id) { fail Problem { message: "Duplicate id $id" } }
+            create_item(mut b,path,v,id,at)?
+        } else {
+            if id.is_empty() || ids.contains(id) { fail Problem { message: "Missing or repeated id" } }
+            move_item(mut b,v,id,at)?
+        }
+        ids.push(move id)
+    }
+    query(b,.Null,ids,true)?
+}

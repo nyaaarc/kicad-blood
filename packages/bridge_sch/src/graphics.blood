@@ -1,0 +1,133 @@
+namespace bridge_sch
+
+fn point(p: geom.Pt) -> svg.Point { svg.point(p.x, p.y) }
+
+fn transform(sym: sch.Symbol) -> geom.Transform fails { sch.ResolveError } {
+    let angle = (sym.at.angle % 360 + 360) % 360
+    if angle % 90 != 0 || (sym.mirror != "" && sym.mirror != "x" && sym.mirror != "y") {
+        fail sch.ResolveError { path: sym.uuid.clone(), message: "invalid symbol orientation" }
+    }
+    let turns = match sym.mirror {
+        "x" => angle / 90, "y" => angle / 90 + 2, _ => (360 - angle) / 90,
+    }
+    geom.Transform {
+        turns: turns.to_u8(), mirror_x: sym.mirror.is_empty(),
+        offset: geom.Vec2 { x: sym.at.point.x, y: sym.at.point.y },
+    }
+}
+
+fn text_width(value: str, h: i64) -> i64 { (std.text.char_count(value).to_i64() * 6 * h + 6) / 7 }
+
+fn rectangle(mut scene: svg.Scene, layer: svg.Layer, a: geom.Pt, b: geom.Pt, fill: bool) {
+    let box = geom.BBox.new(a, b)
+    let width = box.max.x - box.min.x
+    let height = box.max.y - box.min.y
+    let center = svg.point(box.min.x + width / 2, box.min.y + height / 2)
+    if fill { scene.rect(.Body, svg.BoxShape { center, width, height }) }
+    scene.rect(layer, svg.BoxShape { center, width, height, stroke: 180000 })
+}
+
+// Find the signed sweep through the middle point, including major arcs.
+fn arc(mut scene: svg.Scene, layer: svg.Layer, a: geom.Pt, mid: geom.Pt, end: geom.Pt) {
+    let u = mid.x.to_f64() - a.x.to_f64()
+    let v = mid.y.to_f64() - a.y.to_f64()
+    let x = end.x.to_f64() - a.x.to_f64()
+    let y = end.y.to_f64() - a.y.to_f64()
+    let d = 2.0 * (u * y - v * x)
+    if d == 0.0 { scene.line(layer, point(a), point(end), 160000); return }
+    let cx = ((u*u + v*v) * y - (x*x + y*y) * v) / d
+    let cy = ((x*x + y*y) * u - (u*u + v*v) * x) / d
+    let start = (-cy).atan2(-cx)
+    let sweep = (y - cy).atan2(x - cx) - start
+    if d > 0.0 && sweep < 0.0 { sweep += std.f64.TAU }
+    if d < 0.0 && sweep > 0.0 { sweep -= std.f64.TAU }
+    scene.arc(layer, svg.Arc {
+        center: svg.point((a.x.to_f64() + cx).round().to_i64(), (a.y.to_f64() + cy).round().to_i64()),
+        radius: cx.hypot(cy).round().to_i64(), start: start * 360.0 / std.f64.TAU,
+        sweep: sweep * 360.0 / std.f64.TAU, width: 160000,
+    })
+}
+
+fn cubic(a: i64, b: i64, c: i64, d: i64, t: f64) -> i64 {
+    let s = 1.0 - t
+    (s*s*s*a.to_f64() + 3.0*s*s*t*b.to_f64() + 3.0*s*t*t*c.to_f64() + t*t*t*d.to_f64()).round().to_i64()
+}
+
+fn graphic(mut scene: svg.Scene, g: sch.Graphic, t: geom.Transform, layer: svg.Layer)
+    fails { std.Overflow } {
+    let fill = g.extra.contains("(type background)") || g.extra.contains("(type outline)")
+    match g.kind {
+        "rectangle" => rectangle(mut scene, layer, t.apply(g.start)?, t.apply(g.end)?, fill),
+        "circle" => scene.circle(layer, point(t.apply(g.center)?), g.radius, if fill { 0i64 } else { 160000i64 }),
+        "arc" => arc(mut scene, layer, t.apply(g.start)?, t.apply(g.mid)?, t.apply(g.end)?),
+        "text" | "text_box" => {
+            if g.at is .Some(at) {
+                let p = t.apply(at.point)?
+                if g.size is .Some(size) {
+                    let other = geom.Pt { x: at.point.x + size.x, y: at.point.y + size.y }
+                    rectangle(mut scene, layer, p, t.apply(other)?, false)
+                }
+                let y = p.y
+                for line in std.text.split(g.text, "\n") {
+                    scene.text(layer, svg.point(p.x, y), line, 1270000, -at.angle.to_f64())
+                    y += 1905000
+                }
+            }
+        },
+        _ => {
+            let pts = Vec.new<svg.Point>()
+            for p in g.points { pts.push(point(t.apply(p)?)) }
+            if g.kind == "bezier" && pts.len() == 4 {
+                let prev = pts[0]
+                for i in 1u64..25 {
+                    let f = i.to_f64() / 24.0
+                    let next = svg.point(cubic(pts[0].x, pts[1].x, pts[2].x, pts[3].x, f),
+                                         cubic(pts[0].y, pts[1].y, pts[2].y, pts[3].y, f))
+                    scene.line(layer, prev, next, 160000)
+                    prev = next
+                }
+            } else {
+                scene.polyline(layer, pts, 160000, false)
+                if fill && pts.len() >= 3 { scene.add(layer, .Polygon { rings: [move pts] }) }
+            }
+        },
+    }
+}
+
+fn pin_base(tip: sch.At, length: i64) -> svg.Point {
+    let p = tip.point
+    match tip.angle {
+        0 => svg.point(p.x + length, p.y), 90 => svg.point(p.x, p.y - length),
+        180 => svg.point(p.x - length, p.y), _ => svg.point(p.x, p.y + length),
+    }
+}
+
+fn draw_symbol(mut scene: svg.Scene, sym: sch.Symbol, def: sch.SymbolDef, path: str)
+    fails { sch.ResolveError, std.Overflow } {
+    let t = transform(sym)?
+    let layer: svg.Layer = if def.power { .Power } else { .Symbol }
+    for u in def.units {
+        if !active(u, sym.effective_unit(path), sym.convert) { continue }
+        for g in u.graphics { graphic(mut scene, g, t, layer)? }
+        for pin in u.pins {
+            if pin.hidden || pin.length == 0 { continue }
+            let tip = sch.pin_at(sym, pin)?
+            let info = pin_info(sym, pin)
+            let name = if def.pin_names_hidden || info.name == "~" { "" } else { move info.name }
+            let number = if def.pin_numbers_hidden { "" } else { pin.number.clone() }
+            scene.pin(point(tip.point), pin_base(tip, pin.length), number, name, 900000)
+        }
+    }
+    for f in sym.properties {
+        if f.name != "Reference" && f.name != "Value" { continue }
+        if f.extra.contains("(hide yes)") || f.extra.contains(" hide)") { continue }
+        let .Some(at) = f.at else { continue }
+        let value = if f.name == "Reference" { sym.reference(path) } else { f.value.clone() }
+        let w = text_width(value, 1270000)
+        let offset = if f.extra.contains("justify left") { 0i64 }
+            else if f.extra.contains("justify right") { w } else { w / 2 }
+        let pos = if at.angle % 180 == 0 { svg.point(at.point.x - offset, at.point.y - 635000) }
+            else { svg.point(at.point.x - 635000, at.point.y + offset) }
+        scene.text(layer, pos, value, 1270000, -at.angle.to_f64())
+    }
+}

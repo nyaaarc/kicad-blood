@@ -1,0 +1,81 @@
+namespace kicad
+
+fn board_summary(b: pcb.Board, path: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("path",.Str(path.clone()))
+    o.push("nets",std.json.Value.from_u64(b.nets.len()))
+    o.push("layers",std.json.Value.from_u64(b.layers.len()))
+    o.push("footprints",std.json.Value.from_u64(b.footprints.len()))
+    o.push("tracks",std.json.Value.from_u64(b.segments.len()))
+    o.push("arcs",std.json.Value.from_u64(b.arcs.len()))
+    o.push("vias",std.json.Value.from_u64(b.vias.len()))
+    o.push("zones",std.json.Value.from_u64(b.zones.len()))
+    o.push("graphics",std.json.Value.from_u64(b.graphics.len()))
+    o.push("items",std.json.Value.from_u64(b.footprints.len()+b.segments.len()+b.arcs.len()+b.vias.len()+b.zones.len()+b.graphics.len()))
+    o.finish()
+}
+
+fn schematic_summary(p: sch.Project) -> std.json.Value fails { sch.ResolveError, std.Overflow } {
+    let symbols = 0u64
+    let wires = 0u64
+    for page in p.pages {
+        symbols += page.schematic.symbols.len()
+        wires += page.schematic.wires.len()
+    }
+    let netlist = sch.extract_netlist(p)?
+    let o = std.json.object()
+    o.push("path",.Str(p.pages[0].file.clone()))
+    o.push("sheets",std.json.Value.from_u64(p.pages.len()))
+    o.push("symbols",std.json.Value.from_u64(symbols))
+    o.push("wires",std.json.Value.from_u64(wires))
+    o.push("components",std.json.Value.from_u64(netlist.components.len()))
+    o.push("nets",std.json.Value.from_u64(netlist.nets.len()))
+    o.finish()
+}
+
+fn settings(a: Args) -> Option<kicad_pro.Project> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = a.project.clone()
+    if path.is_empty() {
+        path = "${stem(a.input)}.kicad_pro"
+        if !std.sys.Fs.exists(path)? { return .None }
+    }
+    .Some(kicad_pro.parse(std.sys.Fs.read_text(path)?)?)
+}
+
+fn rules(a: Args) -> Option<kicad_pro.RuleSet> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, kicad_pro.RuleError } {
+    let path = a.dru.clone()
+    if path.is_empty() {
+        path = "${stem(a.input)}.kicad_dru"
+        if !std.sys.Fs.exists(path)? { return .None }
+    }
+    .Some(kicad_pro.parse_dru(std.sys.Fs.read_text(path)?)?)
+}
+
+fn board_report(b: pcb.Board, a: Args, severity: str) -> str needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, kicad_pro.RuleError, std.Overflow } {
+    let pro = settings(a)?
+    let dru = rules(a)?
+    let input = bridge_pcb.to_drc(b,pro,dru)?
+    let r = drc.check(input.board,input.rules)
+    if severity == "error" || severity == "warning" {
+        r.violations.retain { v => (v.severity is .Warning) == (severity == "warning") }
+        r.unconnected_items.retain { v => (v.severity is .Warning) == (severity == "warning") }
+    }
+    let info = drc.ReportInfo { source: a.input.clone(), date: std.time.format_rfc3339(std.sys.Clock.wall()), kicad_version: "10.0.0" }
+    if a.format == "json" { drc.json_report(input.board,r,info) } else { drc.text_report(input.board,r,info) }
+}
+
+fn sheet_report(p: sch.Project, a: Args, severity: str) -> str needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, sch.ResolveError, std.Overflow } {
+    let r = bridge_sch.run_erc(p,settings(a)?)?
+    if severity == "error" || severity == "warning" {
+        for sheet in mut r.sheets {
+            sheet.violations.retain { v => (v.severity is .Warning) == (severity == "warning") }
+        }
+        if severity == "error" { r.warnings = 0 } else { r.errors = 0 }
+    }
+    let info = erc.ReportOptions { source: a.input.clone(), date: std.time.format_rfc3339(std.sys.Clock.wall()) }
+    if a.format == "json" { r.json(info)? } else { r.rpt(info) }
+}

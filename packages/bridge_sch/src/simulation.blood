@@ -1,0 +1,174 @@
+namespace bridge_sch
+
+struct Terminal { number: str, name: str, node: str }
+
+// SPICE treats whitespace and punctuation such as parentheses as separators.
+fn token(value: str) -> str {
+    let out = ""
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '/' || b == '+' || b == '-' || b == '.' {
+            std.text.push_scalar(mut out, b.to_u32())
+        } else { out.push("_${b}_") }
+    }
+    out
+}
+
+fn node_name(name: str, mut seen: Set<str>) -> str {
+    if std.text.ascii_lower_str(name) == "gnd" || name == "0" { return "0" }
+    let base = if name.is_empty() { "N" } else { token(name) }
+    let result = base.clone()
+    let i = 1u64
+    while !seen.insert(std.text.ascii_lower_str(result)) {
+        i += 1
+        result = "${base}_$i"
+    }
+    result
+}
+
+fn terminal_table(flat: sch.SchNetlist) -> Map<str, Vec<Terminal>> {
+    let table = Map.new<str, Vec<Terminal>>()
+    let seen = Set.new<str>()
+    for net in flat.nets {
+        let name = node_name(net.qualified_name, mut seen)
+        for pin in net.nodes {
+            let pins = table.remove(pin.reference) ?? []
+            pins.push(Terminal {
+                number: pin.pin_number.clone(), name: std.text.ascii_upper_str(pin.pin_name), node: name.clone(),
+            })
+            table.insert(pin.reference.clone(), move pins)
+        }
+    }
+    table
+}
+
+fn sim_field(c: sch.Component, name: str, legacy: str) -> str {
+    let value = sch.property(c.fields, name)
+    if value.is_empty() { sch.property(c.fields, legacy) } else { move value }
+}
+
+fn primitive(c: sch.Component) -> str {
+    let explicit = std.text.ascii_upper_str(sim_field(c, "Sim.Device", "Spice_Primitive"))
+    if !explicit.is_empty() { return explicit }
+    let id = std.text.ascii_upper_str(c.lib_id)
+    if id.contains("MOS") || id.contains("FET") { return "M" }
+    if id.ends_with(":LED") { return "D" }
+    let r = c.reference
+    if r.len() < 2 || !std.text.is_ascii_digit(r.byte(1)) { return "" }
+    std.text.ascii_upper_str(r[0..1].clone())
+}
+
+// Named terminals take precedence over package numbering (e.g. K,A or G,S,D).
+fn ordered_nodes(c: sch.Component, kind: str, mut pins: Vec<Terminal>) -> Vec<str> {
+    pins.sort_by { a, b => bom.compare_refs(a.number, b.number) }
+    let order = std.text.split_whitespace(sch.property(c.fields, "Spice_Node_Sequence").replace(",", " "))
+    let out = Vec.new<str>()
+    if !order.is_empty() {
+        for number in order {
+            for pin in pins { if pin.number == number { out.push(pin.node.clone()); break } }
+        }
+        if out.len() != order.len() { return [] }
+        return out
+    }
+    let roles: Vec<str> = match kind {
+        "D" => ["A", "K"], "Q" => ["C", "B", "E"], "M" => ["D", "G", "S", "B"],
+        "I" | "V" => ["+", "-"], _ => [],
+    }
+    for i in 0..std.num.min(roles.len(), pins.len()) {
+        for j in i..pins.len() {
+            if pins[j].name == roles[i] { pins.swap(i, j); break }
+        }
+    }
+    for pin in pins { out.push(pin.node.clone()) }
+    out
+}
+
+fn linear_device(c: sch.Component, kind: str) -> Option<spice.Device> {
+    let value = sch.property(c.fields, "Spice_Model")
+    if value.is_empty() { value = c.value.clone() }
+    let fields = std.text.split_whitespace(value)
+    if fields.is_empty() { return .None }
+    let first = if fields.len() > 1 && std.text.ascii_upper_str(fields[0]) == "DC" { 1u64 } else { 0u64 }
+    let text = fields[first].clone()
+    if kind == "R" && !text.contains("Meg") { text = text.replace("M", "Meg") }
+    if kind == "C" && text.ends_with("F") { text = text[0..text.len() - 1].clone() }
+    let parsed: Option<f64> = try spice.parse_value(text)
+    let .Some(v) = parsed else { return .None }
+    match kind {
+        "R" => .Some(.R(v)), "C" => .Some(.C(v)), "L" => .Some(.L(v)),
+        "V" => .Some(.V(spice.Source { dc: v })), "I" => .Some(.I(spice.Source { dc: v })),
+        _ => .None,
+    }
+}
+
+fn external_device(mut deck: spice.Deck, c: sch.Component, kind: str, nodes: Vec<str>,
+                   mut includes: Set<str>, mut models: Set<str>) fails { spice.SimError } {
+    let reference = token(c.reference)
+    let path = sim_field(c, "Sim.Library", "Spice_Lib_File")
+    if path.contains("\n") || path.contains("\r") || path.contains("\"") { fail spice.SimError.Invalid }
+    if !path.is_empty() && includes.insert(path.clone()) { deck.include(path) }
+    let model = sim_field(c, "Sim.Name", "Spice_Model")
+    if model.is_empty() { model = c.value.clone() }
+    model = token(model)
+    if kind == "X" {
+        if !model.is_empty() { deck.instance(reference, nodes, model) }
+        return
+    }
+    let identity = std.text.ascii_upper_str("${c.lib_id} ${c.value} $model")
+    let family = match kind {
+        "Q" => if identity.contains("PNP") { "PNP" } else { "NPN" },
+        "M" => if identity.contains("PMOS") || identity.contains("PFET") { "PMOS" } else { "NMOS" },
+        _ => "D",
+    }
+    // Generic built-in models keep discrete parts exportable without a vendor library.
+    if path.is_empty() {
+        model = "${family}_$model"
+        if models.insert(std.text.ascii_lower_str(model)) { deck.model(model, family, "") }
+    }
+    if kind == "D" {
+        deck.external(reference, .Diode { anode: nodes[0].clone(), cathode: nodes[1].clone() }, model)
+    } else if kind == "Q" {
+        deck.external(reference, .Bjt {
+            collector: nodes[0].clone(), base: nodes[1].clone(), emitter: nodes[2].clone(),
+        }, model)
+    } else {
+        deck.external(reference, .Mosfet {
+            drain: nodes[0].clone(), gate: nodes[1].clone(), source: nodes[2].clone(),
+            bulk: nodes[if nodes.len() == 4 { 3u64 } else { 2u64 }].clone(), parameters: "",
+        }, model)
+    }
+}
+
+/// Exports the simulatable subset. X instances require a supplied subcircuit
+/// library. Non-numeric passives and unsupported multi-pin arrays are omitted.
+pub fn to_spice_deck(project: sch.Project, analysis: spice.Analysis) -> spice.Deck
+    fails { sch.ResolveError, std.Overflow, spice.SimError } {
+    let flat = sch.extract_netlist(project)?
+    let table = terminal_table(flat)
+    let deck = spice.Deck.new("KiCad schematic")
+    let circuit = spice.Circuit.new()
+    let includes = Set.new<str>()
+    let models = Set.new<str>()
+    for c in flat.components {
+        if c.exclude_from_sim || c.dnp || c.reference.is_empty() { continue }
+        let kind = primitive(c)
+        let pins = table.remove(c.reference) ?? []
+        let nodes = ordered_nodes(c, kind, mut pins)
+        let n = nodes.len()
+        if (kind == "D" && n == 2) || (kind == "Q" && n == 3) ||
+           (kind == "M" && (n == 3 || n == 4)) || (kind == "X" && n > 0) {
+            external_device(mut deck, c, kind, nodes, mut includes, mut models)?
+        } else if n == 2 && linear_device(c, kind) is .Some(device) {
+            let p = circuit.node(nodes[0])
+            let q = circuit.node(nodes[1])
+            circuit.add(token(c.reference), p, q, move device)?
+        }
+    }
+    deck.circuit(circuit)
+    deck.analysis(analysis)
+    deck
+}
+
+pub fn export_spice(project: sch.Project) -> str fails { sch.ResolveError, std.Overflow, spice.SimError } {
+    to_spice_deck(project, .Op)?.emit()
+}

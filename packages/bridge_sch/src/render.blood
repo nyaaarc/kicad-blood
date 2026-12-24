@@ -1,0 +1,110 @@
+namespace bridge_sch
+
+pub struct RenderOptions {
+    style: svg.Options = svg.Options {}
+    width: u64 = 3840
+    // Zero chooses the sheet's content aspect ratio.
+    height: u64 = 0
+    // Select a placement when a schematic is reused in the project.
+    path: str = ""
+}
+
+fn draw_label(mut scene: svg.Scene, label: sch.Label) {
+    let p = label.at.point
+    let angle = (label.at.angle % 360 + 360) % 360
+    let h = 1270000i64
+    let w = text_width(label.name, h)
+    let vertical = angle == 90 || angle == 270
+    let rotation = if vertical { -90.0f64 } else { 0.0f64 }
+    let layer: svg.Layer = match label.kind {
+        "hierarchical_label" => .Hierarchical, "global_label" => .Global, _ => .Local,
+    }
+    if layer == .Local {
+        let pos = match angle {
+            90 => svg.point(p.x - h - 150000, p.y),
+            180 => svg.point(p.x - w, p.y - h - 150000),
+            270 => svg.point(p.x - h - 150000, p.y + w),
+            _ => svg.point(p.x, p.y - h - 150000),
+        }
+        scene.text(layer, pos, label.name, h, rotation)
+        return
+    }
+    let sign = if angle == 180 || angle == 270 { -1i64 } else { 1i64 }
+    let r = h * 3 / 4
+    let end = w + 2 * h
+    let tip = if layer == .Global { end } else { end - r }
+    let path = Vec.new<svg.Point>()
+    for q in [svg.point(0, 0), svg.point(r, -r), svg.point(end, -r), svg.point(tip, 0),
+              svg.point(end, r), svg.point(r, r)] {
+        if vertical { path.push(svg.point(p.x + q.y, p.y - sign * q.x)) }
+        else { path.push(svg.point(p.x + sign * q.x, p.y + q.y)) }
+    }
+    scene.polyline(layer, path, 150000, true)
+    let offset = if sign > 0 { h } else { -h - w }
+    let pos = if vertical { svg.point(p.x - h / 2, p.y - offset) }
+        else { svg.point(p.x + offset, p.y - h / 2) }
+    scene.text(layer, pos, label.name, h, rotation)
+}
+
+fn draw_block(mut scene: svg.Scene, block: sch.Sheet) {
+    let p = block.at
+    let end = geom.Pt { x: p.x + block.size.x, y: p.y + block.size.y }
+    rectangle(mut scene, .Symbol, p, end, true)
+    scene.text(.Symbol, svg.point(p.x, p.y - 2000000), block.name(), 1270000, 0.0)
+    scene.text(.Symbol, svg.point(p.x, end.y + 600000), block.file(), 1100000, 0.0)
+    for pin in block.pins {
+        let at = pin.at.point
+        let w = text_width(pin.name, 1100000)
+        let pos = if at.x == p.x { svg.point(at.x + 800000, at.y - 550000) }
+            else if at.x == end.x { svg.point(at.x - w - 800000, at.y - 550000) }
+            else if at.y == p.y { svg.point(at.x - 550000, at.y + 800000 + w) }
+            else { svg.point(at.x - 550000, at.y - 800000) }
+        let angle = if at.x == p.x || at.x == end.x { 0.0f64 } else { -90.0f64 }
+        scene.circle(.Hierarchical, point(at), 300000, 0)
+        scene.text(.Hierarchical, pos, pin.name, 1100000, angle)
+    }
+}
+
+fn draw_connections(mut scene: svg.Scene, sheet: sch.Schematic) fails { std.Overflow } {
+    for g in sheet.graphics { graphic(mut scene, g, geom.Transform {}, .Symbol)? }
+    for wire in sheet.wires {
+        for i in 1u64..wire.points.len() { scene.wire(point(wire.points[i - 1]), point(wire.points[i])) }
+    }
+    for bus in sheet.buses {
+        for i in 1u64..bus.points.len() { scene.bus(point(bus.points[i - 1]), point(bus.points[i])) }
+    }
+    for entry in sheet.bus_entries {
+        scene.bus(point(entry.at), svg.point(entry.at.x + entry.size.x, entry.at.y + entry.size.y))
+    }
+    for marker in sheet.junctions { scene.junction(point(marker.at)) }
+    for marker in sheet.no_connects { scene.no_connect(point(marker.at)) }
+    for label in sheet.labels { draw_label(mut scene, label) }
+}
+
+pub fn to_svg_scene(sheet: sch.Schematic, opts: RenderOptions) -> svg.Scene
+    fails { sch.ResolveError, std.Overflow } {
+    let scene = svg.Scene {}
+    draw_connections(mut scene, sheet)?
+    for block in sheet.sheets { draw_block(mut scene, block) }
+    for sym in sheet.symbols { draw_symbol(mut scene, sym, definition(sheet, sym)?, opts.path)? }
+    scene
+}
+
+pub fn render_sheet_svg(sheet: sch.Schematic, opts: RenderOptions) -> str
+    fails { sch.ResolveError, std.Overflow } {
+    svg.render_svg(to_svg_scene(sheet, opts)?, opts.style)
+}
+
+pub fn render_sheet_png(sheet: sch.Schematic, opts: RenderOptions) -> Vec<u8>
+    fails { sch.ResolveError, std.Overflow, svg.InvalidSize } {
+    let scene = to_svg_scene(sheet, opts)?
+    let height = opts.height
+    if height == 0 {
+        let bounds = scene.view_box(opts.style)
+        let ratio = bounds.height.to_f64() / std.num.max(bounds.width, 1).to_f64()
+        let pixels = (opts.width.to_f64() * ratio).ceil()
+        if pixels > 67108864.0 { fail svg.InvalidSize {} }
+        height = std.num.max(1u64, pixels.to_u64())
+    }
+    svg.render_png(scene, opts.style, opts.width, height)?
+}

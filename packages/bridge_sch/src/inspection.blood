@@ -1,0 +1,106 @@
+namespace bridge_sch
+
+fn xy(p: svg.Point) -> geom.Pt { geom.Pt { x: p.x, y: p.y } }
+
+fn on_arc(a: svg.Arc, fraction: f64) -> geom.Pt {
+    let theta = (a.start + fraction * a.sweep) * std.f64.TAU / 360.0
+    geom.Pt {
+        x: a.center.x + (a.radius.to_f64() * theta.cos()).round().to_i64(),
+        y: a.center.y + (a.radius.to_f64() * theta.sin()).round().to_i64(),
+    }
+}
+
+fn gui_line(mut scene: gui.Scene, a: geom.Pt, b: geom.Pt, width: i64, group: u64) {
+    scene.items.push(gui.Item { kind: .Wire, layer: gui.SCHEMATIC, a, b, width, group })
+}
+
+// The GUI has no glyph primitive. Keep labels searchable as schematic
+// contacts and attach the reference and value to the group's primary item.
+fn inspect(mut scene: gui.Scene, drawing: svg.Scene, group: u64) {
+    for entry in drawing.items {
+        match entry.shape {
+            .Line { a, b, width } => gui_line(mut scene, xy(a), xy(b), width, group),
+            .Arc(a) => scene.items.push(gui.Item {
+                kind: .Arc, layer: gui.SCHEMATIC, a: on_arc(a, 0.0), mid: on_arc(a, 0.5),
+                b: on_arc(a, 1.0), width: a.width, group,
+            }),
+            .Circle { center, radius, stroke } => scene.items.push(gui.Item {
+                kind: .Via, layer: gui.SCHEMATIC, a: xy(center), width: 2 * radius + stroke,
+                drill: if stroke == 0 { 0i64 } else { std.num.max(0, 2 * radius - stroke) }, group,
+            }),
+            .Box(box) => {
+                if box.stroke == 0 {
+                    scene.items.push(gui.Item {
+                        kind: .Symbol, layer: gui.SCHEMATIC, a: xy(box.center),
+                        width: box.width, height: box.height, group,
+                    })
+                } else {
+                    let x = box.center.x - box.width / 2
+                    let y = box.center.y - box.height / 2
+                    let corners = [geom.Pt { x, y }, geom.Pt { x: x + box.width, y },
+                        geom.Pt { x: x + box.width, y: y + box.height }, geom.Pt { x, y: y + box.height }]
+                    for i in 0u64..4 {
+                        gui_line(mut scene, corners[i], corners[(i+1)%4], box.stroke, group)
+                    }
+                }
+            },
+            .Polygon { rings } => {
+                for ring in rings {
+                    if ring.len() < 3 { continue }
+                    let polygon = [xy(p) for p in ring]
+                    if polygon[0] == polygon[polygon.len() - 1] { polygon.truncate(polygon.len() - 1) }
+                    scene.items.push(gui.Item {
+                        kind: .Zone, layer: gui.SCHEMATIC, a: polygon[0], polygon: move polygon, group,
+                    })
+                }
+            },
+            .Text { .. } => {},
+        }
+    }
+}
+
+fn identify(mut scene: gui.Scene, first: u64, center: geom.Pt, move reference: str, move value: str) {
+    let id = for i in first..scene.items.len() {
+        if scene.items[i].kind == .Symbol { break i }
+    } else {
+        scene.add(gui.Item {
+            kind: .Symbol, layer: gui.SCHEMATIC, a: center, group: first + 1, width: 300000, height: 300000,
+        })
+    }
+    scene.items[id].reference = move reference
+    scene.items[id].value = move value
+}
+
+pub fn to_gui_scene(sheet: sch.Schematic) -> gui.Scene fails { sch.ResolveError, std.Overflow } {
+    let scene = gui.Scene {}
+    let connections = svg.Scene {}
+    draw_connections(mut connections, sheet)?
+    inspect(mut scene, connections, 0)
+    for label in sheet.labels {
+        scene.items.push(gui.Item {
+            kind: .Via, layer: gui.SCHEMATIC, a: label.at.point, width: 300000, net: label.name.clone(),
+        })
+    }
+    for block in sheet.sheets {
+        let first = scene.items.len()
+        let drawing = svg.Scene {}
+        draw_block(mut drawing, block)
+        inspect(mut scene, drawing, first + 1)
+        identify(mut scene, first, block.at, block.name(), block.file())
+        for pin in block.pins {
+            scene.items.push(gui.Item {
+                kind: .Via, layer: gui.SCHEMATIC, a: pin.at.point, width: 300000,
+                group: first + 1, net: pin.name.clone(),
+            })
+        }
+    }
+    for sym in sheet.symbols {
+        let first = scene.items.len()
+        let drawing = svg.Scene {}
+        let def = definition(sheet, sym)?
+        draw_symbol(mut drawing, sym, def, "")?
+        inspect(mut scene, drawing, first + 1)
+        identify(mut scene, first, sym.at.point, sym.reference(""), field(sym, def, "Value"))
+    }
+    scene
+}

@@ -1,0 +1,36 @@
+namespace bridge_sch
+
+fn definition(sheet: sch.Schematic, sym: sch.Symbol) -> sch.SymbolDef fails { sch.ResolveError } {
+    if !sym.lib_name.is_empty() { return sch.resolve_definition(sheet.lib_symbols, sym.lib_name)? }
+    sch.resolve_definition(sheet.lib_symbols, sym.lib_id)?
+}
+
+fn field(sym: sch.Symbol, def: sch.SymbolDef, key: str) -> str {
+    for f in sym.properties { if f.name == key { return f.value.clone() } }
+    sch.property(def.properties, key)
+}
+
+fn active(u: sch.SymbolUnit, unit: i64, convert: i64) -> bool {
+    (u.unit == 0 || u.unit == unit) && (u.convert == 0 || u.convert == convert)
+}
+
+struct PinInfo { uuid: str, name: str, kind: str }
+
+fn pin_info(sym: sch.Symbol, pin: sch.SymbolPin) -> PinInfo {
+    let result = PinInfo {
+        uuid: sym.uuid.clone(), name: pin.name.clone(), kind: pin.electrical_type.clone(),
+    }
+    for id in sym.pins {
+        if id.number != pin.number { continue }
+        if !id.uuid.is_empty() { result.uuid = id.uuid.clone() }
+        for alt in pin.alternates {
+            if alt.name == id.alternate {
+                result.name = alt.name.clone()
+                result.kind = alt.electrical_type.clone()
+                break
+            }
+        }
+        break
+    }
+    result
+}

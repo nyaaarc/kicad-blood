@@ -1,0 +1,166 @@
+namespace kicad
+
+const BOARD: str = r#"(kicad_pcb (version 20241229) (general (thickness 1.6))
+    (net 7 "DATA") (net 17 "GND")
+    (gr_rect (start 0 0) (end 10 8) (layer "Edge.Cuts") (uuid outline))
+    (footprint "Demo:R" (layer "F.Cu") (uuid a) (at 2 4)
+        (property "Reference" "R1") (property "Value" "10k")
+        (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask" "F.Paste") (net 7 "DATA") (uuid pad1)))
+    (footprint "Demo:R" (layer "F.Cu") (uuid b) (at 8 4)
+        (property "Reference" "R2") (property "Value" "10k")
+        (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask" "F.Paste") (net 7 "DATA") (uuid pad2))))"#
+
+const SHEET: str = r#"(kicad_sch (uuid root) (lib_symbols (symbol R
+    (symbol R_1_1 (pin passive line (at 0 0) (length 1) (name A) (number 1)))))
+    (symbol (lib_id R) (at 10 20) (uuid resistor) (property "Reference" "R1")
+    (property "Value" "10k") (pin "1" (uuid terminal))))"#
+
+fn files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("demo.kicad_pcb",BOARD)?
+    std.sys.write_text("demo.kicad_sch",SHEET)?
+    std.sys.write_text("demo.kicad_pro","{}")?
+}
+
+test "CLI command grammar, defaults and option validation" {
+    let a = parse_args(["pcb","export","gerbers","--layers","F.Cu, B.Cu","a.b/p.kicad_pcb"])?
+    assert a.layers == ["F.Cu","B.Cu"] && a.output == "a.b/p-gerbers"
+    let pos = parse_args(["pcb","export","pos","b","--format","jlcpcb","-o","x.csv"])?
+    assert pos.output == "x.csv" && pos.format == "jlcpcb"
+    assert parse_args(["--version"])?.action == parse_args(["version"])?.action
+    assert parse_args(["ipc","serve","--json"])?.json
+    assert parse_args(["pcb","import","ses","b","s"])?.session == "s"
+    assert parse_args(["pcb","export","step","b","--board-only"])?.board_only
+    let bad: Vec<Vec<str>> = [[],["pcb"],["pcb","export","png","b","--width","0"],["import","eagle","in"],
+        ["sch","info","b","-o","out"],["sch","export","bom","b","--format","xml"],
+        ["pcb","drc","b","--dru"],["pcb","export","svg","b","--theme","bogus"],["pcb","info","a","b"]]
+    for args in bad { assert (try parse_args(args)).is_err() }
+}
+
+test "dispatch loads and exports board and schematic, and writes a routed copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        files()?
+        assert execute(parse_args(["pcb","info","demo.kicad_pcb"])?)?.contains("\"footprints\":2")
+        assert execute(parse_args(["sch","info","demo.kicad_sch"])?)?.contains("\"symbols\":1")
+        assert execute(parse_args(["sexpr","stats","demo.kicad_pcb"])?)?.contains("depth=")
+        assert execute(parse_args(["pcb","drc","demo.kicad_pcb","--format","json"])?)?.contains("drc.v1.json")
+        assert execute(parse_args(["sch","erc","demo.kicad_sch"])?)?.contains("ERC report")
+        let _ = execute(parse_args(["pcb","route","demo.kicad_pcb"])?)?
+        assert !pcb.parse_pcb(std.sys.Fs.read_text("demo-routed.kicad_pcb")?)?.segments.is_empty()
+        assert std.sys.Fs.read_text("demo.kicad_pcb")? == BOARD
+        let _ = execute(parse_args(["sch","export","bom","demo.kicad_sch","--format","md"])?)?
+        assert std.sys.Fs.read_text("demo-bom.md")?.contains("R1")
+        let _ = execute(parse_args(["pcb","export","fab-zip","demo.kicad_pcb","--sch","demo.kicad_sch"])?)?
+        assert std.sys.Fs.read("demo-fab.zip")?[0] == 80
+    }
+}
+
+fn tool(mut m: ipc_mcp.Mcp, mut s: Live, name: str, args: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.json.Bad, std.NotFound } {
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kicad_$name\",\"arguments\":$args}}"
+    let text = m.handle(input) { cmd => dispatch(mut s,cmd) }
+    let result = std.json.Value.parse(text)?.get("result")?
+    if result.get("isError")? != .Bool(false) { std.sys.Stdio.eprintln("$name $text") }
+    assert result.get("isError")? == .Bool(false)
+    std.json.Value.parse(field(result.get("content")?.at(0)?,"text"))?
+}
+
+test "all 24 MCP tools run through JSON-RPC on live models" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            files()?
+            let s = Live {}
+            let m = ipc_mcp.Mcp.new("test")
+            let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1"},"capabilities":{}}}"#
+            let reply = m.handle(init) { cmd => dispatch(mut s,cmd) }
+            assert reply.contains("serverInfo")
+            let ack = m.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) { cmd => dispatch(mut s,cmd) }
+            assert ack.is_empty()
+            assert ipc_mcp.tools_list().get("tools")?.len() == 24
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pro"}"#)?
+            assert tool(mut m,mut s,"board_summary","{}")?.get("footprints")?.as_u64() == .Some(2)
+            assert tool(mut m,mut s,"schematic_summary","{}")?.get("symbols")?.as_u64() == .Some(1)
+            assert tool(mut m,mut s,"list_nets","{}")?.get("nets")?.len() == 2
+            assert tool(mut m,mut s,"ratsnest","{}")?.get("wires")?.len() == 1
+            let tx = tool(mut m,mut s,"commit_transaction",r#"{"action":"begin"}"#)?
+            let placed = tool(mut m,mut s,"place_footprint",r#"{"footprint":"Demo:R","ref":"R3","x":1,"y":1,"layer":"B.Cu"}"#)?
+            let id = field(placed.get("items")?.at(0)?,"id")
+            assert !id.is_empty()
+            assert field(placed.get("items")?.at(0)?,"layer") == "B.Cu"
+            let _ = tool(mut m,mut s,"move_item","{\"id\":\"$id\",\"x\":2,\"y\":3,\"rotation\":90}")?
+            let q = tool(mut m,mut s,"query_items",r#"{"ref":"R3","bbox":[1,2,3,4]}"#)?
+            assert q.get("items")?.at(0)?.get("rotation")?.as_f64() == .Some(90.0)
+            let _ = tool(mut m,mut s,"add_track",r#"{"net":"DATA","layer":"F.Cu","x":2,"y":4,"end_x":8,"end_y":4,"width":0.15}"#)?
+            let _ = tool(mut m,mut s,"add_via",r#"{"net":"GND","x":5,"y":2,"diameter":0.6,"drill":0.3}"#)?
+            assert tool(mut m,mut s,"ratsnest","{}")?.get("wires")?.len() == 0
+            let _ = tool(mut m,mut s,"delete_items","{\"ids\":[\"$id\"]}")?
+            let _ = tool(mut m,mut s,"commit_transaction","{\"action\":\"rollback\",\"id\":${tx.get("id")?}}")?
+            assert tool(mut m,mut s,"board_summary","{}")?.get("vias")?.as_u64() == .Some(0)
+            assert tool(mut m,mut s,"autoroute","{}")?.get("added")?.as_u64() != .Some(0)
+            assert tool(mut m,mut s,"fill_zones","{}")?.get("zones")?.as_u64() == .Some(0)
+            assert tool(mut m,mut s,"run_drc","{}")?.get("violations")?.is_array()
+            assert tool(mut m,mut s,"run_erc","{}")?.get("sheets")?.len() == 1
+            for name in ["export_gerbers","export_drill","export_ipc356","export_step","export_bom","export_pos","render_png","render_svg"] {
+                let result = tool(mut m,mut s,name,"{\"output\":\"$name\"}")?
+                assert field(result,"output") == name && std.sys.Fs.exists(name)?
+            }
+        }
+    }
+}
+
+test "IPC commit, reject partial deletion and reload saved board" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            files()?
+            let s = open_project("demo.kicad_pcb")?
+            let bad = dispatch(mut s,ipc_mcp.Command { name: "DeleteItems", args: pair("ids",names(["a","bogus"])) })
+            assert bad.status != 1
+            let tx = dispatch(mut s,ipc_mcp.Command { name: "BeginCommit" })
+            let data = std.json.Value.parse(r#"{"items":[{"id":"a","x":3,"y":4}]}"#)?
+            assert dispatch(mut s,ipc_mcp.Command { name: "UpdateItems", args: data }).status == 1
+            assert dispatch(mut s,ipc_mcp.Command { name: "SaveDocument" }).status != 1
+            let end = std.json.Value.parse("{\"action\":\"commit\",\"id\":${tx.body.get("id")?}}")?
+            assert dispatch(mut s,ipc_mcp.Command { name: "EndCommit", args: end }).status == 1
+            assert dispatch(mut s,ipc_mcp.Command { name: "SaveDocument" }).status == 1
+            let b = pcb.parse_pcb(std.sys.Fs.read_text("demo.kicad_pcb")?)?
+            assert b.footprints[0].at.x == 3000000
+        }
+    }
+}
+
+test "import, SES exchange, layer selection and schematic outputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        files()?
+        std.sys.write_text("route.ses","(session d (routes (resolution um 1) (network_out (net DATA (wire (path F.Cu 200 2000 -4000 8000 -4000))))))")?
+        let _ = execute(parse_args(["pcb","import","ses","demo.kicad_pcb","route.ses","-o","out.kicad_pcb"])?)?
+        assert pcb.parse_pcb(std.sys.Fs.read_text("out.kicad_pcb")?)?.segments.len() == 1
+        let _ = execute(parse_args(["pcb","export","gerbers","demo.kicad_pcb","--layers","F.Cu,Edge.Cuts","-o","plots"])?)?
+        assert std.sys.Fs.list("plots")?.len() == 2
+        let _ = execute(parse_args(["pcb","export","dsn","demo.kicad_pcb"])?)?
+        assert std.sys.Fs.read_text("demo.dsn")?.contains("(network")
+        let _ = execute(parse_args(["pcb","fill-zones","demo.kicad_pcb"])?)?
+        assert pcb.parse_pcb(std.sys.Fs.read_text("demo-filled.kicad_pcb")?)?.footprints.len() == 2
+        std.sys.write_text("easy.json",r#"{"shape":["TRACK~0.5~1~GND~1 2 10 2~g2"]}"#)?
+        let _ = execute(parse_args(["import","easyeda","easy.json","-o","easy.kicad_pcb"])?)?
+        assert pcb.parse_pcb(std.sys.Fs.read_text("easy.kicad_pcb")?)?.segments.len() == 1
+        std.sys.write_text("in.brd",r#"<board><plain><rectangle x1="0" y1="0" x2="20" y2="10" layer="20"/></plain></board>"#)?
+        let _ = execute(parse_args(["import","eagle","in.brd","-o","eagle.kicad_pcb"])?)?
+        assert !pcb.parse_pcb(std.sys.Fs.read_text("eagle.kicad_pcb")?)?.graphics.is_empty()
+        let _ = execute(parse_args(["sch","export","netlist","demo.kicad_sch","--format","xml"])?)?
+        assert std.sys.Fs.read_text("demo.xml")?.contains("<comp ref=")
+        let _ = execute(parse_args(["sch","export","png","demo.kicad_sch","--width","160","--height","120"])?)?
+        assert std.sys.Fs.read("demo-sch.png")?[0] == 137
+        let _ = execute(parse_args(["sch","annotate","demo.kicad_sch","-o","out/root.kicad_sch"])?)?
+        assert sch.load_project("out/root.kicad_sch")?.pages.len() == 1
+    }
+}
+
+test "optional custom-kvm CLI smoke" {
+    provide { std.sys.Host } {
+        assert parse_args(["pcb","info","demo.kicad_pcb"])?.action == "pcb info"
+        let .Some(dir) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
+        let path = "$dir/custom-kvm.kicad_pcb"
+        if !std.sys.Fs.exists(path)? { return }
+        let result = execute(parse_args(["pcb","info",path])?)?
+        assert std.json.Value.parse(result)?.get("footprints")?.as_u64() == .Some(262)
+    }
+}

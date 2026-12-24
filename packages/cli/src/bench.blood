@@ -1,0 +1,48 @@
+namespace kicad
+
+fn timing(mut out: str, name: str, start: std.time.Timer, count: u64, unit: str) needs { std.sys.Clock } {
+    let us = start.elapsed_ns()/1000
+    let label = name.clone()
+    while label.len() < 18 { label.push(" ") }
+    let elapsed = "$us"
+    while elapsed.len() < 10 { elapsed = " $elapsed" }
+    out.push("$label$elapsed    $count $unit\n")
+}
+
+fn bench(a: Args) -> str needs { std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, gerber.Invalid, svg.InvalidSize,
+        std.json.Bad, kicad_pro.RuleError, Problem } {
+    let out = "Engine                  us    Result\n-----------------------------------------------\n"
+    let text = std.sys.Fs.read_text(a.input)?
+    let t = std.time.Timer.start()
+    let b = pcb.parse_pcb(text)?
+    timing(mut out,"PCB parse",t,text.len(),"bytes")
+    t = std.time.Timer.start()
+    timing(mut out,"Gerber",t,bridge_pcb.export_gerbers(b,[])?.len(),"layers")
+    t = std.time.Timer.start()
+    timing(mut out,"Excellon",t,bridge_pcb.export_drill(b)?.len(),"files")
+    t = std.time.Timer.start()
+    timing(mut out,"IPC-D-356",t,bridge_pcb.export_ipc356(b)?.len(),"bytes")
+    t = std.time.Timer.start()
+    let model = bridge_pcb.export_step(b,step_options(b,false)) ?? fail Problem { message: "STEP failed" }
+    timing(mut out,"STEP",t,model.len(),"bytes")
+    let opts = bridge_pcb.RenderOptions {}
+    t = std.time.Timer.start()
+    timing(mut out,"SVG",t,bridge_pcb.render_svg(b,opts)?.len(),"bytes")
+    t = std.time.Timer.start()
+    timing(mut out,"PNG 1600x1200",t,bridge_pcb.render_png(b,opts)?.len(),"bytes")
+    t = std.time.Timer.start()
+    timing(mut out,"CPL",t,bridge_pcb.export_jlcpcb_cpl(b,bom.PlacementOptions {}).len(),"bytes")
+    t = std.time.Timer.start()
+    let editor = gui.Editor.new(bridge_pcb.to_gui_scene(b)?,2)
+    editor.camera.fit(pcb.outline_bounds(b)? ?? geom.BBox.new(pcb.ORIGIN,pcb.ORIGIN),120.0)
+    let frame = gui.GuiFrame {}
+    editor.render(mut frame)
+    timing(mut out,"GUI tessellation",t,frame.triangles.len(),"triangles")
+    let pro = settings(a)?
+    let dru = rules(a)?
+    t = std.time.Timer.start()
+    let r = bridge_pcb.run_drc(b,pro,dru)?
+    timing(mut out,"DRC",t,r.violations.len()+r.unconnected_items.len(),"findings")
+    move out
+}

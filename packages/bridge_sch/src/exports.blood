@@ -1,0 +1,130 @@
+namespace bridge_sch
+
+fn custom_fields(fields: Vec<sch.Property>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for f in fields {
+        if f.name != "Reference" && f.name != "Value" && f.name != "Footprint" && f.name != "Datasheet" {
+            out.insert(f.name.clone(), f.value.clone())
+        }
+    }
+    out
+}
+
+fn bom_item(c: sch.Component) -> bom.BomItem {
+    bom.BomItem {
+        reference: c.reference.clone(), value: c.value.clone(), footprint: c.footprint.clone(),
+        datasheet: sch.property(c.fields, "Datasheet"), fields: custom_fields(c.fields),
+        dnp: c.dnp, exclude_from_bom: !c.in_bom,
+    }
+}
+
+/// All physical components, including DNP and BOM exclusions, once per package.
+pub fn to_bom_items(project: sch.Project) -> Vec<bom.BomItem> fails { sch.ResolveError, std.Overflow } {
+    let flat = sch.extract_netlist(project)?
+    let items = Vec.with_capacity<bom.BomItem>(flat.components.len())
+    for c in flat.components { items.push(bom_item(c)) }
+    items
+}
+
+pub fn grouped_bom(project: sch.Project) -> Vec<bom.BomRow> fails { sch.ResolveError, std.Overflow } {
+    bom.group(to_bom_items(project)?, bom.BomOptions {})
+}
+
+pub fn export_bom_csv(project: sch.Project) -> str fails { sch.ResolveError, std.Overflow } {
+    bom.kicad_csv(grouped_bom(project)?)
+}
+
+pub fn export_jlcpcb_bom(project: sch.Project) -> str fails { sch.ResolveError, std.Overflow } {
+    bom.jlcpcb_bom(grouped_bom(project)?)
+}
+
+pub fn export_bom_json(project: sch.Project) -> str fails { sch.ResolveError, std.Overflow } {
+    bom.json(grouped_bom(project)?)
+}
+
+pub fn export_bom_markdown(project: sch.Project) -> str fails { sch.ResolveError, std.Overflow } {
+    bom.markdown(grouped_bom(project)?)
+}
+
+pub fn export_bom_html(project: sch.Project) -> str fails { sch.ResolveError, std.Overflow } {
+    bom.html(grouped_bom(project)?)
+}
+
+fn lib_part(def: sch.SymbolDef, library: str, part: str) -> bom.LibPart {
+    let result = bom.LibPart {
+        library: library.clone(), part: part.clone(), fields: custom_fields(def.properties),
+        description: sch.property(def.properties, "Description"), docs: sch.property(def.properties, "Datasheet"),
+    }
+    let numbers = Set.new<str>()
+    for unit in def.units {
+        for pin in unit.pins {
+            if !numbers.insert(pin.number.clone()) { continue }
+            result.pins.push(bom.Pin {
+                number: pin.number.clone(), name: pin.name.clone(), kind: pin.electrical_type.clone(),
+            })
+        }
+    }
+    result
+}
+
+pub fn to_bom_netlist(project: sch.Project) -> bom.Netlist fails { sch.ResolveError, std.Overflow } {
+    let flat = sch.extract_netlist(project)?
+    let result = bom.Netlist { source: "" }
+    if project.pages.is_empty() { return result }
+    let root = project.pages[0]
+    result.source = root.file.clone()
+    if root.schematic.title_block is .Some(title) { result.date = title.date.clone() }
+    let pages = Map.new<str, u64>()
+    for i in 0..project.pages.len() { pages.insert(project.pages[i].path.clone(), i) }
+    let libs = Set.new<str>()
+    let parts = Set.new<str>()
+    for c in flat.components {
+        let page = project.pages[pages.get(c.path) ?? 0]
+        let library = ""
+        let part = c.lib_id.clone()
+        let i = c.lib_id.find(":") ?? c.lib_id.len()
+        if i < c.lib_id.len() {
+            library = c.lib_id[0..i].clone()
+            part = c.lib_id[i + 1..c.lib_id.len()].clone()
+        }
+        if libs.insert(library.clone()) {
+            result.libraries.push(bom.Library { logical: library.clone(), uri: "" })
+        }
+        if parts.insert(c.lib_id.clone()) {
+            for sym in page.schematic.symbols {
+                if sym.lib_id == c.lib_id && sym.uuid == c.uuid {
+                    result.libparts.push(lib_part(definition(page.schematic, sym)?, library, part))
+                    break
+                }
+            }
+        }
+        // KiCad .net paths omit the root UUID and end with a slash.
+        let path = if c.path.starts_with(root.path) { c.path[root.path.len()..c.path.len()].clone() }
+            else { c.path.clone() }
+        result.components.push(bom.Component {
+            item: bom_item(c), library: move library, part: move part,
+            sheet_names: "${page.name_path}/", sheet_tstamps: "$path/", tstamps: c.uuid.clone(),
+        })
+    }
+    for net in flat.nets {
+        let out = bom.Net { code: result.nets.len() + 1, name: net.qualified_name.clone() }
+        for node in net.nodes {
+            let kind = node.electrical_type.clone()
+            if node.no_connect && kind != "no_connect" { kind.push("+no_connect") }
+            out.nodes.push(bom.NetNode {
+                reference: node.reference.clone(), pin: node.pin_number.clone(),
+                pin_function: node.pin_name.clone(), pin_type: move kind,
+            })
+        }
+        result.nets.push(move out)
+    }
+    result
+}
+
+pub fn export_kicad_netlist(project: sch.Project) -> str fails { sch.ResolveError, std.Overflow } {
+    bom.netlist_sexpr(to_bom_netlist(project)?)
+}
+
+pub fn export_xml_netlist(project: sch.Project) -> str fails { sch.ResolveError, std.Overflow } {
+    bom.netlist_xml(to_bom_netlist(project)?)
+}

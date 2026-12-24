@@ -1,0 +1,8 @@
+Package {
+    name: "bridge_sch"
+    deps: [
+        Dep { name: "sch" }, Dep { name: "geom" }, Dep { name: "kicad_pro" },
+        Dep { name: "erc" }, Dep { name: "bom" }, Dep { name: "spice" },
+        Dep { name: "svg" }, Dep { name: "gui" }
+    ]
+}

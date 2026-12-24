@@ -1,0 +1,131 @@
+namespace bridge_sch
+
+fn single(move sheet: sch.Schematic) -> sch.Project {
+    sch.Project { pages: [sch.Page { file: "test.kicad_sch", path: "/r", name_path: "", schematic: move sheet }] }
+}
+
+test "bridge imports the project pin conflict matrix" {
+    let rows = Vec.new<Vec<i64>>()
+    for _ in 0..12 { rows.push(Vec.filled(12, 0i64)) }
+    rows[1][0] = 1
+    rows[0][1] = 1
+    rows[4][4] = 2
+    let project = kicad_pro.parse("{\"erc\":{\"pin_map\":${std.json.encode(rows)}}}")?
+    let opts = erc_options(.Some(move project))
+    assert opts.conflict(.Output, .Output) == .Ignore
+    assert opts.conflict(.Input, .Output) == .Warning
+    assert opts.conflict(.Passive, .Passive) == .Error
+}
+
+test "bridge resolves inherited unit, alternate pin and project rule overrides" {
+    let sheet = sch.parse(r#"(kicad_sch (uuid r) (lib_symbols
+      (symbol Base (property "Footprint" "QFN")
+        (symbol Base_1_1 (pin input line (at 0 0) (length 1) (name IN) (number 1)))
+        (symbol Base_2_1 (pin passive line (at 2 3) (length 1) (name IO) (number 2)
+          (alternate SDO output line))))
+      (symbol Derived (extends Base)))
+      (symbol (lib_id Derived) (at 10 20 90) (mirror y) (uuid abc)
+        (pin "2" (uuid terminal) (alternate SDO)) (property "Reference" "U?")
+        (instances (project p (path "/r" (reference U7) (unit 2))))))"#)?
+    let project = single(move sheet)
+    let input = to_erc(project, .None)?
+    let s = input.sheets[0]
+    assert s.symbols[0].reference == "U7" && s.symbols[0].unit == 2
+    assert s.symbols[0].unit_count == 2 && s.symbols[0].footprint == "QFN"
+    assert s.pins.len() == 1 && s.pins[0].kind == .Output
+    assert s.pins[0].item.pos == geom.Pt { x: 13000000, y: 18000000 }
+    assert s.pins[0].item.uuid == "terminal" && s.pins[0].item.description.contains("SDO")
+    assert run_erc(project, .None)?.errors == 1
+    let pro = kicad_pro.parse(r#"{"schematic":{"connection_grid_size":0},
+      "erc":{"rule_severities":{"pin_not_connected":"warning","missing_unit":"ignore"}}}"#)?
+    let report = run_erc(project, .Some(pro.clone()))?
+    pro.erc.erc_exclusions.push(kicad_pro.Exclusion { marker: "pin_not_connected|130000|180000|terminal||/other||" })
+    assert run_erc(project, .Some(pro.clone()))?.excluded == 0
+    pro.erc.erc_exclusions.push(kicad_pro.Exclusion { marker: "pin_not_connected|130000|180000|terminal||/r||" })
+    let excluded = run_erc(project, .Some(move pro))?
+    assert excluded.excluded == 1 && excluded.warnings == 0
+    assert report.errors == 0 && report.warnings == 1
+}
+
+test "bridge connects child UUID path and project variable to the matching port" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("root.kicad_sch", r#"(kicad_sch (uuid R)
+          (sheet (uuid A) (at 0 0) (size 5 5) (property "Sheetname" "first")
+            (property "Sheetfile" "child.kicad_sch") (pin "CLK" input (at 5 1) (uuid port)))
+          (wire (pts (xy 5 1) (xy 6 1) (xy 7 1))) (junction (at 6 1))
+          (global_label SYS (at 7 1)))"#)?
+        std.sys.write_text("child.kicad_sch", r#"(kicad_sch (uuid C)
+          (hierarchical_label "${SIGNAL}" (shape input) (at 4 4))
+          (label local (at 4 4)))"#)?
+        let project = sch.load_project("root.kicad_sch")?
+        let settings = kicad_pro.parse(r#"{"text_variables":{"SIGNAL":"CLK"}}"#)?
+        let input = to_erc(project, .Some(move settings))?
+        assert input.sheets[0].wires.len() == 2 && input.sheets[0].junctions.len() == 1
+        assert input.sheets[0].labels[0].kind == .Global
+        assert input.sheets[0].sheet_pins[0].child_uuid_path == "/R/A"
+        assert input.sheets[1].labels[0].kind == .Hierarchical && input.sheets[1].labels[0].name == "CLK"
+        assert input.sheets[1].labels[1].kind == .Local
+        assert erc.check(input, erc.ErcOptions { grid_nm: 0 }).errors == 0
+    }
+}
+
+test "bridge simulation supports all device families and uses role and sequence order" {
+    let sheet = sch.parse(r#"(kicad_sch (uuid r) (lib_symbols
+      (symbol Two (symbol Two_1_1
+        (pin passive line (at 1 0) (length 1) (name K) (number 1))
+        (pin passive line (at 2 0) (length 1) (name A) (number 2))))
+      (symbol Three (symbol Three_1_1
+        (pin passive line (at 1 0) (length 1) (name B) (number 1))
+        (pin passive line (at 2 0) (length 1) (name E) (number 2))
+        (pin passive line (at 3 0) (length 1) (name C) (number 3)))))
+      (global_label IN (at 1 0)) (global_label GND (at 2 0)) (global_label OUT (at 3 0))
+      (symbol (lib_id Two) (at 0 0) (property Reference V1) (property Value "DC 5V"))
+      (symbol (lib_id Two) (at 0 0) (property Reference I1) (property Value "2mA"))
+      (symbol (lib_id Two) (at 0 0) (property Reference R1) (property Value "1M"))
+      (symbol (lib_id Two) (at 0 0) (property Reference L1) (property Value "2mH"))
+      (symbol (lib_id Two) (at 0 0) (property Reference C1) (property Value "1uF 25V"))
+      (symbol (lib_id Two) (at 0 0) (property Reference D1) (property Value "clamp"))
+      (symbol (lib_id Three) (at 0 0) (property Reference Q1) (property Value "NPN"))
+      (symbol (lib_id Three) (at 0 0) (property Reference M1) (property Value "NMOS")
+        (property Spice_Node_Sequence "3 1 2"))
+      (symbol (lib_id Three) (at 0 0) (property Reference X1) (property Value "stage")
+        (property Sim.Library "stages.lib"))
+      (symbol (lib_id Two) (at 0 0) (property Reference R2) (property Value "1k") (dnp yes))
+      (symbol (lib_id Two) (at 0 0) (property Reference R3) (property Value "1k") (exclude_from_sim yes)))"#)?
+    let project = single(move sheet)
+    let cir = to_spice_deck(project, .Tran { step: 1e-6, stop: 0.01 })?.emit()
+    assert cir.contains("V1 IN 0 DC 5.0\n") && cir.contains("I1 IN 0 DC 0.002\n")
+    assert cir.contains("R1 IN 0 1000000.0\n") && cir.contains("C1 IN 0 1e-6\n")
+    assert cir.contains("L1 IN 0 0.002\n") && cir.contains("D1 0 IN D_clamp\n")
+    assert cir.contains("Q1 OUT IN 0 NPN_NPN\n") && cir.contains("M1 OUT IN 0 0 NMOS_NMOS\n")
+    assert cir.contains(".include \"stages.lib\"\nX1 IN 0 OUT stage\n")
+    assert cir.ends_with(".tran 1e-6 0.01\n.end\n") && !cir.contains("R2 ") && !cir.contains("R3 ")
+    assert to_bom_items(project)?.len() == 11 && to_bom_netlist(project)?.components.len() == 11
+    assert !export_bom_csv(project)?.contains("R2") && export_bom_csv(project)?.contains("R3")
+}
+
+test "bridge graphics include rotated pins, curves, buses, markers and escaped labels" {
+    let sheet = sch.parse(r#"(kicad_sch (lib_symbols (symbol Part (symbol Part_1_1
+        (rectangle (start -1 -1) (end 1 1) (fill (type background)))
+        (circle (center 0 0) (radius 0.25))
+        (arc (start -1 0) (mid 0 1) (end 1 0))
+        (pin input line (at -2 0 0) (length 1) (name P) (number 1)))))
+        (symbol (lib_id Part) (at 10 10 90) (property Reference U1 (at 10 8)))
+        (bus (pts (xy 1 1) (xy 1 5))) (bus_entry (at 1 5) (size 1 1))
+        (wire (pts (xy 2 6) (xy 4 6))) (junction (at 3 6)) (no_connect (at 10 12))
+        (global_label "A&B" (at 4 6 180)))"#)?
+    let opts = RenderOptions { width: 320, height: 240 }
+    let xml = render_sheet_svg(sheet, opts)?
+    for layer in ["Wire", "Bus", "Junction", "NoConnect", "Symbol", "Global", "Pin", "Body"] {
+        assert xml.contains("id=\"$layer\"")
+    }
+    assert xml.contains("A&amp;B") && xml.contains("<path ")
+    check_png(render_sheet_png(sheet, opts)?, opts)
+    let scene = to_gui_scene(sheet)?
+    assert scene.search("U1").len() == 1 && !scene.search("A&B").is_empty()
+    let pin = for entry in scene.items {
+        if entry.kind == .Wire && entry.a == (geom.Pt { x: 10000000, y: 12000000 }) &&
+           entry.b == (geom.Pt { x: 10000000, y: 11000000 }) { break true }
+    } else { false }
+    assert pin
+}

@@ -1,4 +1,6 @@
+# Blood caches and output directories at any package depth
 .blood/
+target/
 *.exe
 *.dll
 *.pdb
@@ -6,4 +8,9 @@
 *.exp
 *.o
 *.obj
-/target/
+*.a
+*.so
+*.dylib
+*.bc
+*.profraw
+*.profdata

@@ -9,28 +9,122 @@ fn inspect(path: str, stats: bool) -> str needs { std.sys.Fs }
     "bytes=${doc.lossless().len()} nodes=${doc.len()} lists=${counts.lists} atoms=${counts.atoms} strings=${counts.strings} depth=${doc.max_depth}\n"
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    let version = args.len() == 1 && (args[0] == "--version" || args[0] == "version")
-    if !version && (args.len() != 3 || args[0] != "sexpr" || (args[1] != "check" && args[1] != "stats")) {
-        std.sys.Stdio.eprintln("usage: kicad-blood --version | version | sexpr (check|stats) <file>")
-        return 2
+fn save_board(b: pcb.Board, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError } {
+    std.sys.Fs.write_atomic(path,pcb.write_pcb(b)?)?
+}
+
+// Keep the annotated hierarchy together without overwriting source children
+// when the user chooses a different root. Reused sheets share a single file.
+fn annotate(mut p: sch.Project, output: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let _ = sch.annotate_project(mut p)
+    let root = std.path.normalize(output.replace("\\","/"))
+    let dir = std.path.parent(root) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let inplace = p.pages[0].file == root
+    let paths = Map.new<str,str>()
+    paths.insert(p.pages[0].file.clone(),root.clone())
+    for i in 1..p.pages.len() {
+        let page = p.pages[i]
+        if paths.contains(page.file) { continue }
+        let target = if inplace { page.file.clone() } else { "${stem(root)}-sheet-$i.kicad_sch" }
+        paths.insert(page.file.clone(),target)
     }
-    try {
-        let output = if version { "kicad-blood 0.1.0\n" } else { inspect(args[2], args[1] == "stats")? }
-        std.sys.Stdio.write_out(output)?
-        0
+    let written = Set.new<str>()
+    for page in mut p.pages {
+        if !written.insert(page.file.clone()) { continue }
+        let path = paths.lookup(page.file) ?? fail Problem { message: "Missing sheet output" }
+        if !inplace {
+            let parent = std.path.parent(page.file) ?? "."
+            for child in mut page.schematic.sheets {
+                let file = std.path.normalize(std.path.join(parent,child.file().replace("\\","/")))
+                let dest = paths.lookup(file) ?? fail Problem { message: "Unresolved sheet $file" }
+                for prop in mut child.properties {
+                    if prop.name == "Sheetfile" || prop.name == "Sheet file" { prop.value = std.path.file_name(dest) ?? dest.clone() }
+                }
+            }
+        }
+        std.sys.Fs.write_atomic(path,sch.write(page.schematic))?
+    }
+}
+
+fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, std.json.Bad,
+        kicad_pro.RuleError, gerber.Invalid, svg.InvalidSize, Problem } {
+    match a.action {
+        "help" => return HELP.clone(),
+        "version" => return "kicad-blood 0.1.0\n",
+        "sexpr check" | "sexpr stats" => return inspect(a.input,a.action == "sexpr stats")?,
+        "bench" => return bench(a)?,
+        "import eagle" | "import easyeda" => {
+            let text = std.sys.Fs.read_text(a.input)?
+            let b = if a.action == "import eagle" { importers.import_eagle(text)? } else { importers.import_easyeda(text)? }
+            std.sys.write_text(a.output,importers.write_kicad_pcb(b)?)?
+        },
+        "sch export svg" | "sch export png" => {
+            let s = sch.load(a.input)?
+            let opts = bridge_sch.RenderOptions { height: a.height }
+            if a.width > 0 { opts.width = a.width }
+            if a.action == "sch export svg" { std.sys.write_text(a.output,bridge_sch.render_sheet_svg(s,opts)?)? }
+            else { std.sys.Fs.write(a.output,bridge_sch.render_sheet_png(s,opts)?)? }
+        },
+        _ => {
+            if a.action.starts_with("sch ") {
+                let p = sch.load_project(a.input)?
+                match a.action {
+                    "sch info" => return "${schematic_summary(p)?}\n",
+                    "sch erc" => return sheet_report(p,a,"all")?,
+                    "sch annotate" => annotate(mut p,a.output)?,
+                    _ => export_sheet(p,a)?,
+                }
+            } else {
+                let b = pcb.parse_pcb(std.sys.Fs.read_text(a.input)?)?
+                match a.action {
+                    "pcb info" => return "${board_summary(b,a.input)}\n",
+                    "pcb drc" => return board_report(b,a,"all")?,
+                    "pcb import ses" => { let _ = bridge_pcb.apply_ses(mut b,std.sys.Fs.read_text(a.session)?)? },
+                    "pcb fill-zones" => { let _ = bridge_pcb.refill_zones(mut b)? },
+                    "pcb route" => { let _ = route(mut b,router.Rules {})? },
+                    _ => { export_board(b,a)?; return "" },
+                }
+                save_board(b,a.output)?
+            }
+        },
+    }
+    ""
+}
+
+fn route(mut b: pcb.Board, opts: router.Rules) -> u64 fails { Problem, std.Overflow } {
+    let .Some(solution) = bridge_pcb.autoroute_board(mut b,opts)? else { fail Problem { message: "Invalid routing grid or outline" } }
+    if !solution.audit.clean() { fail Problem { message: "Incomplete or invalid route, board unchanged" } }
+    solution.routes.len()
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+    let a = try { parse_args(args)? } catch {
+        Usage { message } => { std.sys.Stdio.eprintln("$message\nTry kicad-blood --help"); return 2 },
+    }
+    let error = try {
+        if a.action.ends_with(" serve") { serve(a)? }
+        else {
+            let text = execute(a)?
+            if !text.is_empty() {
+                if a.output.is_empty() { std.sys.Stdio.write_out(text)? }
+                else { std.sys.write_text(a.output,text)? }
+            }
+        }
+        return 0
     } catch {
-        sexpr.SyntaxError { line, column, message, .. } => {
-            std.sys.Stdio.eprintln("${args[2]}:$line:$column: $message")
-            1
-        },
-        std.Malformed { at } => {
-            std.sys.Stdio.eprintln("${args[2]}: invalid UTF-8 at byte $at")
-            1
-        },
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("$path: $kind")
-            1
-        },
+        Problem { message } => message.clone(),
+        sexpr.SyntaxError { line, column, message, .. } => "${a.input}:$line:$column: $message",
+        std.Malformed { at } => "Malformed input at byte $at",
+        std.sys.IoError { path, kind } => "$path: $kind",
+        sch.ResolveError { path, message } => "$path: $message",
+        std.json.Bad { at, expected, .. } => "Expected $expected at JSON byte $at",
+        kicad_pro.RuleError { offset, message } => "Rule error at $offset: $message",
+        gerber.Invalid { reason } => reason.clone(),
+        std.Overflow { .. } => "Numeric overflow",
+        svg.InvalidSize {} => "Invalid raster size (maximum 64 megapixels)",
     }
+    std.sys.Stdio.eprintln("${a.action}: $error")
+    1
 }

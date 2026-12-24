@@ -1,0 +1,164 @@
+namespace kicad
+
+fn field(v: std.json.Value, key: str) -> str { (v.get(key) ?? .Null).as_str() ?? "" }
+
+fn pair(key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(key,value)
+    o.finish()
+}
+
+fn strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(xs) {
+        for i in 0..xs.len() { out.push((xs.at(i) ?? .Null).as_str() ?? "") }
+    }
+    move out
+}
+
+fn names(xs: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in xs { items.push(.Str(x.clone())) }
+    .List { items }
+}
+
+fn net_name(b: pcb.Board, net: i64) -> str { (b.net_name(net) ?? "").to_owned() }
+
+fn point(mut o: std.json.ObjectBuilder, p: geom.Pt, prefix: str) {
+    o.push("${prefix}x",std.json.Value.from_f64(geom.nm_to_mm(p.x)))
+    o.push("${prefix}y",std.json.Value.from_f64(geom.nm_to_mm(p.y)))
+}
+
+fn item(kind: str, id: str, p: geom.Pt, layer: str, net: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("id",.Str(id.clone()))
+    o.push("type",.Str(kind.clone()))
+    point(mut o,p,"")
+    if !layer.is_empty() { o.push("layer",.Str(layer.clone())) }
+    if !net.is_empty() { o.push("net",.Str(net.clone())) }
+    o
+}
+
+fn copper_layers(b: pcb.Board) -> Vec<str> {
+    let layers: Vec<str> = ["F.Cu"]
+    for layer in b.layers {
+        if layer.name.starts_with("In") && layer.name.ends_with(".Cu") { layers.push(layer.name.clone()) }
+    }
+    layers.push("B.Cu")
+    move layers
+}
+
+fn matches(v: std.json.Value, args: std.json.Value, ids: Vec<str>, selected: bool) -> bool {
+    if selected && !ids.contains(field(v,"id")) { return false }
+    for k in ["type","net","ref"] {
+        if args.get_view(k).is_some() && field(v,k) != field(args,k) { return false }
+    }
+    let layer = field(args,"layer")
+    if !layer.is_empty() && field(v,"layer") != layer {
+        let layers = strings(v,"layers")
+        if !layers.contains(layer) && !(layer.ends_with(".Cu") && layers.contains("*.Cu")) { return false }
+    }
+    let types = strings(args,"types")
+    if !types.is_empty() && !types.contains(field(v,"type")) { return false }
+    if args.get_view("bbox") is .Some(box) {
+        if box.len() != 4 { return false }
+        let x = (v.get("x") ?? .Null).as_f64() ?? 0.0
+        let y = (v.get("y") ?? .Null).as_f64() ?? 0.0
+        let ex = (v.get("end_x") ?? .Null).as_f64() ?? x
+        let ey = (v.get("end_y") ?? .Null).as_f64() ?? y
+        return std.num.max(x,ex) >= ((box.at(0) ?? .Null).as_f64() ?? x) &&
+               std.num.max(y,ey) >= ((box.at(1) ?? .Null).as_f64() ?? y) &&
+               std.num.min(x,ex) <= ((box.at(2) ?? .Null).as_f64() ?? x) &&
+               std.num.min(y,ey) <= ((box.at(3) ?? .Null).as_f64() ?? y)
+    }
+    true
+}
+
+fn query(b: pcb.Board, args: std.json.Value, ids: Vec<str>, selected: bool) -> std.json.Value fails { std.Overflow } {
+    let items = std.buf.new<std.json.Value>()
+    let stack = copper_layers(b)
+    let pads = field(args,"type") == "pad" || strings(args,"types").contains("pad") || selected
+    for f in b.footprints {
+        let reference = (f.property("Reference") ?? "").to_owned()
+        let o = item("footprint",f.uuid,f.at,f.layer,"")
+        o.push("ref",.Str(reference.clone()))
+        o.push("footprint",.Str(f.library_link.clone()))
+        o.push("rotation",std.json.Value.from_f64(f.rotation))
+        let v = o.finish()
+        if matches(v,args,ids,selected) { items.push(move v) }
+        if pads {
+            for p in f.pads {
+                let pad = item("pad",p.uuid,pcb.pad_world(f,p)?.at,"",net_name(b,p.net))
+                pad.push("ref",.Str(reference.clone()))
+                pad.push("number",.Str(p.number.clone()))
+                pad.push("layers",names(p.layers))
+                let val = pad.finish()
+                if matches(val,args,ids,selected) { items.push(move val) }
+            }
+        }
+    }
+    for t in b.segments {
+        let o = item("track",t.uuid,t.start,t.layer,net_name(b,t.net))
+        point(mut o,t.end,"end_")
+        o.push("width",std.json.Value.from_f64(geom.nm_to_mm(t.width)))
+        let v = o.finish()
+        if matches(v,args,ids,selected) { items.push(move v) }
+    }
+    for t in b.arcs {
+        let o = item("arc",t.uuid,t.start,t.layer,net_name(b,t.net))
+        point(mut o,t.mid,"mid_")
+        point(mut o,t.end,"end_")
+        o.push("width",std.json.Value.from_f64(geom.nm_to_mm(t.width)))
+        let v = o.finish()
+        if matches(v,args,ids,selected) { items.push(move v) }
+    }
+    for via in b.vias {
+        let o = item("via",via.uuid,via.at,"",net_name(b,via.net))
+        o.push("diameter",std.json.Value.from_f64(geom.nm_to_mm(via.size)))
+        o.push("drill",std.json.Value.from_f64(geom.nm_to_mm(via.drill)))
+        if via.layers.len() >= 2 {
+            let first = via.layers[0]
+            let last = via.layers[via.layers.len()-1]
+            o.push("start_layer",.Str(first.clone()))
+            o.push("end_layer",.Str(last.clone()))
+            let span: Vec<str> = []
+            for layer in stack {
+                if layer == first || !span.is_empty() { span.push(layer.clone()) }
+                if layer == last { break }
+            }
+            o.push("layers",names(span))
+        }
+        let v = o.finish()
+        if matches(v,args,ids,selected) { items.push(move v) }
+    }
+    for z in b.zones {
+        let pos = if !z.polygons.is_empty() && !z.polygons[0].points.vertices.is_empty() { z.polygons[0].points.vertices[0] } else { pcb.ORIGIN }
+        let o = item("zone",z.uuid,pos,"",net_name(b,z.net))
+        o.push("layers",names(z.layers))
+        let v = o.finish()
+        if matches(v,args,ids,selected) { items.push(move v) }
+    }
+    for g in b.graphics {
+        let text = g.kind == .Text
+        let o = item(if text { "text" } else { "shape" },g.uuid,if text { g.at } else { g.start },g.layer,"")
+        if text { o.push("text",.Str(g.text.clone())) } else { point(mut o,g.end,"end_") }
+        let v = o.finish()
+        if matches(v,args,ids,selected) { items.push(move v) }
+    }
+    pair("items",.List { items })
+}
+
+fn ratsnest(b: pcb.Board, filter: str) -> std.json.Value fails { std.Overflow } {
+    let tree = bridge_pcb.compute_ratsnest(b)?
+    let items = std.buf.new<std.json.Value>()
+    for wire in tree.wires {
+        let name = net_name(b,wire.net.to_i64())
+        if !filter.is_empty() && name != filter { continue }
+        let o = std.json.object()
+        o.push("net",.Str(name))
+        point(mut o,geom.Pt { x: wire.a.x, y: wire.a.y },"")
+        point(mut o,geom.Pt { x: wire.b.x, y: wire.b.y },"end_")
+        items.push(o.finish())
+    }
+    pair("wires",.List { items })
+}

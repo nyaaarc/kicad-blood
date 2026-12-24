@@ -1,0 +1,84 @@
+namespace kicad
+
+// Embedded footprint coordinates in the board file are already mirrored.
+// Reflect in the local X axis, then apply the requested absolute orientation.
+fn other_face(layer: str) -> str {
+    if layer.starts_with("F.") { return "B${layer[1..layer.len()]}" }
+    if layer.starts_with("B.") { return "F${layer[1..layer.len()]}" }
+    layer.clone()
+}
+
+fn orient(mut f: pcb.Footprint, layer: str, angle: Option<f64>) fails { Problem, std.Overflow } {
+    if !layer.is_empty() && layer != f.layer {
+        if layer != "F.Cu" && layer != "B.Cu" { fail Problem { message: "Footprints require an outer copper layer" } }
+        if !f.zones.is_empty() { fail Problem { message: "Cannot flip a footprint with embedded rule areas" } }
+        let flip = geom.Transform { mirror_x: true }
+        f.layer = layer.clone()
+        f.rotation = -f.rotation
+        for p in mut f.properties {
+            p.at = flip.apply(p.at)?
+            p.rotation = -p.rotation
+            p.layer = other_face(p.layer)
+        }
+        for pad in mut f.pads {
+            if pad.shape == .Custom || pad.shape == .Trapezoid { fail Problem { message: "Cannot flip custom or trapezoid pads" } }
+            pad.at = flip.apply(pad.at)?
+            pad.rotation = -pad.rotation
+            for side in mut pad.layers { side = other_face(side) }
+            if move std.mem.take(mut pad.drill) is .Some(hole) {
+                let d = hole
+                d.offset = flip.apply(d.offset)?
+                pad.drill = .Some(move d)
+            }
+        }
+        for g in mut f.graphics {
+            g.layer = other_face(g.layer)
+            g.at = flip.apply(g.at)?
+            g.start = flip.apply(g.start)?
+            g.mid = flip.apply(g.mid)?
+            g.end = flip.apply(g.end)?
+            g.center = flip.apply(g.center)?
+            g.rotation = -g.rotation
+            for p in mut g.points.vertices { p = flip.apply(p)? }
+            for insert in mut g.points.inserts {
+                if insert.arc is .Some(arc) { insert.arc = .Some(arc.transform(flip)?) }
+            }
+        }
+    }
+    if angle is .Some(a) {
+        let delta = a-f.rotation
+        for p in mut f.properties { p.rotation += delta }
+        for g in mut f.graphics { if g.kind == .Text { g.rotation += delta } }
+        f.rotation = a
+    }
+}
+
+fn ensure_ids(mut b: pcb.Board) needs { std.sys.Random } fails { Problem } {
+    for f in mut b.footprints {
+        if f.uuid.is_empty() { f.uuid = uid()? }
+        for pad in mut f.pads { if pad.uuid.is_empty() { pad.uuid = uid()? } }
+    }
+    for t in mut b.segments { if t.uuid.is_empty() { t.uuid = uid()? } }
+    for a in mut b.arcs { if a.uuid.is_empty() { a.uuid = uid()? } }
+    for via in mut b.vias { if via.uuid.is_empty() { via.uuid = uid()? } }
+    for z in mut b.zones { if z.uuid.is_empty() { z.uuid = uid()? } }
+    for g in mut b.graphics { if g.uuid.is_empty() { g.uuid = uid()? } }
+}
+
+fn has_id(b: pcb.Board, id: str) -> bool {
+    for f in b.footprints {
+        if f.uuid == id { return true }
+        for p in f.pads { if p.uuid == id { return true } }
+        for p in f.properties { if p.uuid == id { return true } }
+        for g in f.graphics { if g.uuid == id { return true } }
+        for z in f.zones { if z.uuid == id { return true } }
+        for g in f.groups { if g.uuid == id { return true } }
+    }
+    for t in b.segments { if t.uuid == id { return true } }
+    for a in b.arcs { if a.uuid == id { return true } }
+    for v in b.vias { if v.uuid == id { return true } }
+    for z in b.zones { if z.uuid == id { return true } }
+    for g in b.graphics { if g.uuid == id { return true } }
+    for g in b.groups { if g.uuid == id { return true } }
+    false
+}

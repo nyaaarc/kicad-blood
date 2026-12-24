@@ -1,0 +1,66 @@
+namespace bridge_sch
+
+fn be32(bytes: [u8], at: u64) -> u32 {
+    let n = 0u32
+    for i in 0u64..4 { n = (n << 8) | bytes[at + i].to_u32() }
+    n
+}
+
+fn check_png(png: Vec<u8>, opts: RenderOptions) {
+    let signature: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    assert png.len() > 1000 && png.slice(0, 8) == signature
+    let pos = 8u64
+    for tag in ["IHDR", "IDAT", "IEND"] {
+        assert pos + 12 <= png.len()
+        let size = be32(png, pos).to_u64()
+        let start = pos + 8
+        let end = start + size
+        assert end + 4 <= png.len()
+        assert png.slice(pos + 4, start) == std.bytes.of_str(tag)
+        assert std.hash.crc32(png.view_of()[pos + 4..end]) == be32(png, end)
+        if tag == "IHDR" {
+            assert size == 13 && be32(png, start).to_u64() == opts.width
+            let h = be32(png, start + 4).to_u64()
+            assert h > 0 && (opts.height == 0 || h == opts.height)
+            assert png[start + 8] == 8 && png[start + 9] == 6
+        } else if tag == "IDAT" { assert size > 0 }
+        else { assert size == 0 }
+        pos = end + 4
+    }
+    assert pos == png.len()
+}
+
+fn verify_sheet(page: sch.Page, name: str, query: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, sch.ResolveError, std.Overflow, svg.InvalidSize } {
+    let opts = RenderOptions { path: page.path.clone() }
+    let start = std.time.Timer.start()
+    let xml = render_sheet_svg(page.schematic, opts)?
+    let svg_us = start.elapsed_ns() / 1000
+    assert xml.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"") && xml.ends_with("</svg>\n")
+    assert xml.contains("id=\"Wire\"") && xml.contains("id=\"Symbol\"") && xml.contains(query)
+    assert xml.count("<g ") == xml.count("</g>") && xml.count("<text ") == xml.count("</text>")
+    assert xml.count("<line ") >= page.schematic.wires.len()
+    if name == "01_power" { assert xml.contains("id=\"Pin\"") && xml.contains("id=\"Power\"") }
+    let raster = std.time.Timer.start()
+    let png = render_sheet_png(page.schematic, opts)?
+    let png_ms = raster.elapsed_ms()
+    check_png(png, opts)
+    let scene = to_gui_scene(page.schematic)?
+    assert !scene.search(query).is_empty()
+    let editor = gui.Editor.new(move scene, 0)
+    editor.camera.center = geom.Pt { x: 210000000, y: 148500000 }
+    editor.camera.px_per_mm = 2.0
+    let frame = gui.GuiFrame {}
+    editor.render(mut frame)
+    assert !frame.triangles.is_empty() && frame.rejected_zones == 0
+    for tri in frame.triangles {
+        assert tri.a.to_u64() < frame.vertices.len() && tri.b.to_u64() < frame.vertices.len()
+        assert tri.c.to_u64() < frame.vertices.len()
+    }
+    std.sys.Stdio.eprintln("$name SVG ${xml.len()} bytes $svg_us us, PNG ${png.len()} bytes $png_ms ms, GUI ${frame.triangles.len()} triangles")
+    save_text("$name.svg", xml)?
+    if std.sys.Env.var_non_empty("BRIDGE_SCH_OUTPUT") is .Some(dir) {
+        std.sys.Fs.write("$dir/$name.png", png)?
+    }
+}

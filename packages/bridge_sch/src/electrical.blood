@@ -1,0 +1,196 @@
+namespace bridge_sch
+
+fn electrical(kind: str) -> erc.PinType {
+    match kind {
+        "input" => .Input, "output" => .Output, "bidirectional" => .Bidirectional,
+        "tri_state" => .TriState, "passive" => .Passive, "free" => .Free,
+        "power_in" => .PowerIn, "power_out" => .PowerOut,
+        "open_collector" => .OpenCollector, "open_emitter" => .OpenEmitter,
+        "no_connect" | "unconnected" => .Unconnected, _ => .Unspecified,
+    }
+}
+
+fn direction(shape: str) -> erc.Direction {
+    match shape {
+        "input" => .Input, "output" => .Output, "bidirectional" => .Bidirectional,
+        "tri_state" | "tri-state" => .TriState, _ => .Passive,
+    }
+}
+
+fn item(uuid: str, pos: geom.Pt, move description: str) -> erc.Item {
+    erc.Item { uuid: uuid.clone(), pos, description: move description }
+}
+
+fn expand(value: str, settings: Option<kicad_pro.Project>) -> str {
+    let result = value.clone()
+    if settings is .Some(pro) && value.contains("$${") {
+        for key in pro.text_variables.keys_view() {
+            result = result.replace("$${$key}", pro.text_variables.get(key) ?? "")
+        }
+    }
+    result
+}
+
+fn place(mut out: erc.Sheet, page: sch.Page, sym: sch.Symbol, settings: Option<kicad_pro.Project>)
+    fails { sch.ResolveError, std.Overflow } {
+    let def = definition(page.schematic, sym)?
+    let reference = sym.reference(page.path)
+    let unit = sym.effective_unit(page.path)
+    let count = 1i64
+    let value = expand(field(sym, def, "Value"), settings)
+    let flag = def.power && (value == "PWR_FLAG" || sym.lib_id.ends_with(":PWR_FLAG"))
+    for u in def.units {
+        count = std.num.max(count, u.unit)
+        if !active(u, unit, sym.convert) { continue }
+        for pin in u.pins {
+            let info = pin_info(sym, pin)
+            let pos = sch.pin_at(sym, pin)?.point
+            let description = "Symbol $reference Pin ${pin.number} [${info.name}, ${info.kind}, ${pin.style}]"
+            let contact = item(info.uuid, pos, move description)
+            // Implicit power labels participate in the same graph as drawn labels.
+            // Keep ordinary singleton pins unresolved so ERC can diagnose opens.
+            if !flag && info.kind == "power_in" && (pin.hidden || def.power) {
+                let name = if def.power && !value.is_empty() { value.clone() } else { info.name.clone() }
+                if !name.is_empty() {
+                    out.labels.push(erc.Label {
+                        item: contact.clone(), name: move name,
+                        kind: if def.power && def.power_scope == "local" { .Local } else { .Global },
+                    })
+                }
+            }
+            out.pins.push(erc.Pin { item: move contact, kind: electrical(info.kind), pwr_flag: flag })
+        }
+    }
+    out.symbols.push(erc.Symbol {
+        item: item(sym.uuid, sym.at.point, "Symbol $reference [${sym.lib_id}]"),
+        reference: move reference, lib_id: sym.lib_id.clone(), unit: std.num.max(0, unit).to_u64(),
+        unit_count: count.to_u64(), footprint: expand(field(sym, def, "Footprint"), settings),
+        on_board: sym.on_board, dnp: sym.dnp, power: def.power,
+    })
+}
+
+fn sheet_pin_item(child: sch.Sheet, p: sch.SheetPin, name: str) -> erc.Item {
+    if p.uuid.is_empty() { return item(child.uuid, p.at.point, "Sheet pin '$name'") }
+    item(p.uuid, p.at.point, "Sheet pin '$name'")
+}
+
+pub fn to_erc(project: sch.Project, settings: Option<kicad_pro.Project>) -> erc.ErcSchematic
+    fails { sch.ResolveError, std.Overflow } {
+    let design = erc.ErcSchematic { sheets: [] }
+    for page in project.pages {
+        let s = page.schematic
+        let out = erc.Sheet {
+            path: if page.name_path.is_empty() { "/" } else { page.name_path.clone() },
+            uuid_path: page.path.clone(),
+        }
+        for wire in s.wires {
+            for i in 1u64..wire.points.len() {
+                out.wires.push(erc.Wire {
+                    item: item(wire.uuid, wire.points[i - 1], "Wire"), end: wire.points[i],
+                })
+            }
+        }
+        for j in s.junctions { out.junctions.push(item(j.uuid, j.at, "Junction")) }
+        for nc in s.no_connects { out.no_connects.push(item(nc.uuid, nc.at, "No Connect")) }
+        for l in s.labels {
+            let name = expand(l.name, settings)
+            let kind: erc.LabelKind = match l.kind {
+                "global_label" => .Global, "hierarchical_label" => .Hierarchical, _ => .Local,
+            }
+            out.labels.push(erc.Label {
+                item: item(l.uuid, l.at.point, "Label '$name'"), name: move name,
+                kind, direction: direction(l.shape),
+            })
+        }
+        for child in s.sheets {
+            for p in child.pins {
+                let name = expand(p.name, settings)
+                out.sheet_pins.push(erc.SheetPin {
+                    item: sheet_pin_item(child, p, name),
+                    child_uuid_path: "${page.path}/${child.uuid}", name: move name, direction: direction(p.direction),
+                })
+            }
+        }
+        for sym in s.symbols { place(mut out, page, sym, settings)? }
+        design.sheets.push(move out)
+    }
+    design
+}
+
+// Only retain differences from the engine's symmetric default matrix.
+fn project_matrix(pro: kicad_pro.Project) -> Vec<erc.PinConflict> {
+    let .Some(data) = pro.erc.extra.values.get_view("pin_map") else { return [] }
+    let rows = std.json.decode<Vec<Vec<i64>>>(data.encode()) ?? []
+    let kinds: Vec<erc.PinType> = [
+        .Input, .Output, .Bidirectional, .TriState, .Passive, .Free,
+        .Unspecified, .PowerIn, .PowerOut, .OpenCollector, .OpenEmitter, .Unconnected,
+    ]
+    if rows.len() != kinds.len() { return [] }
+    let result = Vec.new<erc.PinConflict>()
+    for i in 0..kinds.len() {
+        if rows[i].len() != kinds.len() { return [] }
+        for j in 0..(i + 1) {
+            let level: erc.Severity = match rows[i][j] {
+                0 => .Ignore, 1 => .Warning, 2 | 3 => .Error, _ => continue,
+            }
+            if level != erc.pin_to_pin(kinds[i], kinds[j]) {
+                result.push(erc.PinConflict { a: kinds[i], b: kinds[j], severity: level })
+            }
+        }
+    }
+    result
+}
+
+pub fn erc_options(settings: Option<kicad_pro.Project>) -> erc.ErcOptions {
+    let opts = erc.ErcOptions {}
+    let .Some(pro) = settings else { return opts }
+    opts.grid_nm = pro.schematic.connection_grid_size ?? opts.grid_nm
+    opts.matrix = project_matrix(pro)
+    for key in pro.erc.rule_severities.keys_view() {
+        let .Some(level) = pro.erc.rule_severities.lookup(key) else { continue }
+        let severity: erc.Severity = match level {
+            .Error => .Error, .Warning | .Info => .Warning, .Ignore | .Exclusion => .Ignore,
+        }
+        if key == "footprint_link_issues" { opts.check_footprints = severity != .Ignore }
+        opts.severities.push(erc.RuleSetting { rule: key.clone(), severity })
+    }
+    opts
+}
+
+// KiCad 9 SCH_MARKER signatures use 100 nm coordinates and up to
+// three instance paths. Legacy five-field records have no path constraint.
+fn add_exclusions(mut opts: erc.ErcOptions, project: sch.Project, settings: Option<kicad_pro.Project>) {
+    let .Some(pro) = settings else { return }
+    for exclusion in pro.erc.erc_exclusions {
+        let fields = std.text.split(exclusion.marker, "|")
+        if fields.len() != 5 && fields.len() != 8 { continue }
+        if fields[0].is_empty() || fields[3].is_empty() { continue }
+        let x: Option<i64> = try std.num.parse_i64(fields[1])
+        let y: Option<i64> = try std.num.parse_i64(fields[2])
+        let .Some(a) = x else { continue }
+        let .Some(b) = y else { continue }
+        let px: Option<i64> = try a.checked_mul(100)
+        let py: Option<i64> = try b.checked_mul(100)
+        let .Some(nx) = px else { continue }
+        let .Some(ny) = py else { continue }
+        let other = if fields[4] == "00000000-0000-0000-0000-000000000000" { "" } else { fields[4].clone() }
+        let path = ""
+        if fields.len() == 8 {
+            path = if fields[6].is_empty() { fields[5].clone() } else { fields[6].clone() }
+        }
+        for page in project.pages {
+            if !path.is_empty() && path != page.path && path != "${page.path}/" { continue }
+            opts.exclusions.push(erc.Exclusion {
+                rule: fields[0].clone(), uuid_path: page.path.clone(), uuid: fields[3].clone(),
+                other_uuid: other.clone(), pos: .Some(geom.Pt { x: nx, y: ny }),
+            })
+        }
+    }
+}
+
+pub fn run_erc(project: sch.Project, settings: Option<kicad_pro.Project>) -> erc.ErcReport
+    fails { sch.ResolveError, std.Overflow } {
+    let opts = erc_options(settings)
+    add_exclusions(mut opts, project, settings)
+    erc.check(to_erc(project, settings)?, opts)
+}

@@ -1,0 +1,229 @@
+namespace kicad
+
+struct Snapshot { board: pcb.Board, selection: Vec<str> = [] }
+struct Live {
+    board_path: str = ""
+    sheet_path: str = ""
+    project_path: str = ""
+    current: Option<Snapshot> = .None
+    sheets: Option<sch.Project> = .None
+    before: Option<Snapshot> = .None
+    owner: str = ""
+    transaction: str = ""
+    undo: Vec<Snapshot> = []
+    redo: Vec<Snapshot> = []
+}
+
+fn open_project(path: str) -> Live needs { std.sys.Fs, std.sys.Random }
+    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, std.json.Bad } {
+    if !path.ends_with(".kicad_pro") && !path.ends_with(".kicad_pcb") && !path.ends_with(".kicad_sch") {
+        fail Problem { message: "Expected .kicad_pro, .kicad_pcb or .kicad_sch path" }
+    }
+    let base = stem(path)
+    let s = Live {}
+    if path.ends_with(".kicad_pro") || std.sys.Fs.exists("$base.kicad_pro")? {
+        s.project_path = "$base.kicad_pro"
+        let _ = kicad_pro.parse(std.sys.Fs.read_text(s.project_path)?)?
+    }
+    if path.ends_with(".kicad_pcb") || std.sys.Fs.exists("$base.kicad_pcb")? {
+        s.board_path = "$base.kicad_pcb"
+        let board = pcb.parse_pcb(std.sys.Fs.read_text(s.board_path)?)?
+        ensure_ids(mut board)?
+        s.current = .Some(Snapshot { board: move board })
+    }
+    if path.ends_with(".kicad_sch") || std.sys.Fs.exists("$base.kicad_sch")? {
+        s.sheet_path = "$base.kicad_sch"
+        s.sheets = .Some(sch.load_project(s.sheet_path)?)
+    }
+    if s.current.is_none() && s.sheets.is_none() { fail Problem { message: "No board or schematic for $path" } }
+    move s
+}
+
+fn refill(mut b: pcb.Board, ids: Vec<str>) -> std.json.Value fails { Problem, std.Overflow } {
+    let old = b.zones.clone()
+    for id in ids {
+        let found = for z in old { if z.uuid == id && z.keepout.is_none() { break true } } else { false }
+        if !found { fail Problem { message: "Unknown copper zone $id" } }
+    }
+    let _ = bridge_pcb.refill_zones(mut b)?
+    let count = 0u64
+    for i in 0..old.len() {
+        if !ids.is_empty() && !ids.contains(old[i].uuid) { b.zones[i] = old[i].clone() }
+        else if old[i].keepout.is_none() { count += 1 }
+    }
+    pair("zones",std.json.Value.from_u64(count))
+}
+
+fn autoroute(mut b: pcb.Board, args: std.json.Value) -> std.json.Value needs { std.sys.Random }
+    fails { Problem, std.Overflow } {
+    let rules = router.Rules {}
+    if args.get_view("width").is_some() { rules.width = dimension(args,"width")? }
+    if args.get_view("clearance").is_some() { rules.clearance = dimension(args,"clearance")? }
+    let filter = field(args,"net")
+    let layers = strings(args,"layers")
+    let stack = copper_layers(b)
+    for layer in layers { if !stack.contains(layer) { fail Problem { message: "Unknown layer $layer" } } }
+    let net = b.net_id(filter)
+    if !filter.is_empty() && net.is_none() { fail Problem { message: "Unknown net $filter" } }
+    let nt = b.segments.len()
+    let nv = b.vias.len()
+    let _ = route(mut b,rules)?
+    let i = 0u64
+    b.segments.retain { t => i += 1; i <= nt || filter.is_empty() || net == .Some(t.net) }
+    i = 0
+    b.vias.retain { v => i += 1; i <= nv || filter.is_empty() || net == .Some(v.net) }
+    for j in nt..b.segments.len() {
+        if !layers.is_empty() && !layers.contains(b.segments[j].layer) {
+            fail Problem { message: "Route requires a layer outside the requested set" }
+        }
+        b.segments[j].uuid = uid()?
+    }
+    for j in nv..b.vias.len() { b.vias[j].uuid = uid()? }
+    pair("added",std.json.Value.from_u64(b.segments.len()-nt+b.vias.len()-nv))
+}
+
+fn publish(mut s: Live, move update: Snapshot) {
+    if move std.mem.take(mut s.current) is .Some(prev) {
+        if s.transaction.is_empty() { s.undo.push(move prev); s.redo.clear() }
+    }
+    s.current = .Some(move update)
+}
+
+fn history(mut s: Live, undo: bool) -> std.json.Value fails { Problem } {
+    let prev = if undo { s.undo.pop() ?? fail Problem { message: "Nothing to undo" } }
+        else { s.redo.pop() ?? fail Problem { message: "Nothing to redo" } }
+    if move std.mem.take(mut s.current) is .Some(curr) {
+        if undo { s.redo.push(move curr) } else { s.undo.push(move curr) }
+    }
+    s.current = .Some(move prev)
+    std.json.object().finish()
+}
+
+fn modify(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    let .Some(doc) = s.current else { fail Problem { message: "No active board" } }
+    let draft = doc.clone()
+    let result = match cmd.name {
+        "SetSelection" => {
+            draft.selection = strings(cmd.args,"ids")
+            let result = query(draft.board,.Null,draft.selection,true)?
+            if (result.get("items") ?? .Null).len() != draft.selection.len() { fail Problem { message: "Unknown or duplicate selection" } }
+            move result
+        },
+        "RefillZones" => refill(mut draft.board,strings(cmd.args,"ids"))?,
+        "Autoroute" => autoroute(mut draft.board,cmd.args)?,
+        _ => edit_items(mut draft.board,s.board_path,cmd)?,
+    }
+    if cmd.name == "DeleteItems" { draft.selection.retain { id => has_id(draft.board,id) } }
+    publish(mut s,move draft)
+    move result
+}
+
+fn export_tool(b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value needs { std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, gerber.Invalid, svg.InvalidSize } {
+    let action = match cmd.name {
+        "ExportGerbers" => "pcb export gerbers", "ExportDrill" => "pcb export drill",
+        "ExportIpc356" => "pcb export ipc356", "ExportStep" => "pcb export step",
+        "ExportPos" => "pcb export pos", "RenderPng" => "pcb export png", "RenderSvg" => "pcb export svg",
+        _ => fail Problem { message: "Unknown command ${cmd.name}" },
+    }
+    let a = Args { action, format: "csv", output: field(cmd.args,"output"), layers: strings(cmd.args,"layers") }
+    if (cmd.args.get("dpi") ?? .Null).as_u64() is .Some(dpi) {
+        let opts = render_options(a)?
+        let bounds = bridge_pcb.to_svg_scene(b,opts)?.view_box(opts.style)
+        let scale = dpi.to_f64()/25400000.0
+        let w = (bounds.width.to_f64()*scale).ceil()
+        let h = (bounds.height.to_f64()*scale).ceil()
+        if w*h > 67108864.0 || w < 1.0 || h < 1.0 { fail svg.InvalidSize {} }
+        a.width = w.to_u64()
+        a.height = h.to_u64()
+    }
+    export_board(b,a)?
+    pair("output",.Str(a.output))
+}
+
+fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, std.json.Bad,
+        kicad_pro.RuleError, gerber.Invalid, svg.InvalidSize } {
+    let active = !s.transaction.is_empty()
+    let name = cmd.name
+    let args = cmd.args
+    if active && (cmd.client != s.owner || name == "BeginCommit" || name == "OpenProject" ||
+        name == "SaveDocument" || name == "RevertDocument" || name == "Undo" || name == "Redo") {
+        fail Problem { message: "Transaction active" }
+    }
+    match name {
+        "Ping" => return std.json.object().finish(),
+        "GetVersion" => return pair("version",.Str("10.0.0")),
+        "GetOpenDocuments" => {
+            let docs: Vec<str> = []
+            for path in [s.project_path.clone(),s.board_path.clone(),s.sheet_path.clone()] {
+                if !path.is_empty() { docs.push(path.clone()) }
+            }
+            return pair("documents",names(docs))
+        },
+        "OpenProject" => {
+            let path = field(args,"path")
+            s = open_project(path)?
+            return pair("path",.Str(path))
+        },
+        "SchematicSummary" | "RunErc" | "ExportBom" => {
+            let .Some(p) = s.sheets else { fail Problem { message: "No active schematic" } }
+            if name == "SchematicSummary" { return schematic_summary(p)? }
+            let a = Args { action: "sch erc", input: s.sheet_path.clone(), format: "json" }
+            if name == "RunErc" { return std.json.Value.parse(sheet_report(p,a,field(args,"severity"))?)? }
+            let path = field(args,"output")
+            std.sys.write_text(path,bridge_sch.export_bom_csv(p)?)?
+            return pair("output",.Str(path))
+        },
+        "BeginCommit" => {
+            if s.current.is_none() { fail Problem { message: "No active board" } }
+            s.transaction = uid()?
+            s.owner = cmd.client.clone()
+            s.before = s.current.clone()
+            return pair("id",.Str(s.transaction.clone()))
+        },
+        "EndCommit" => {
+            let action = field(args,"action")
+            if !active || field(args,"id") != s.transaction || (action != "commit" && action != "rollback") {
+                fail Problem { message: "Invalid transaction id or action" }
+            }
+            if action == "rollback" { s.current = std.mem.take(mut s.before) }
+            else if move std.mem.take(mut s.before) is .Some(old) { s.undo.push(move old); s.redo.clear() }
+            s.transaction = ""
+            s.owner = ""
+            return pair("action",.Str(action))
+        },
+        "Undo" | "Redo" => return history(mut s,name == "Undo")?,
+        "CreateItems" | "UpdateItems" | "DeleteItems" | "SetSelection" | "Autoroute" | "RefillZones" => return modify(mut s,cmd)?,
+        "RevertDocument" => {
+            if s.board_path.is_empty() { fail Problem { message: "No active board" } }
+            let board = pcb.parse_pcb(std.sys.Fs.read_text(s.board_path)?)?
+            ensure_ids(mut board)?
+            publish(mut s,Snapshot { board: move board })
+            return std.json.object().finish()
+        },
+        _ => (),
+    }
+    let .Some(doc) = s.current else { fail Problem { message: "No active board" } }
+    let b: view pcb.Board = doc.board
+    match name {
+        "SaveDocument" => {
+            let path = (args.get("path") ?? .Null).as_str() ?? s.board_path.clone()
+            save_board(b,path)?
+            pair("saved",.Str(path))
+        },
+        "BoardSummary" => board_summary(b,s.board_path),
+        "GetNets" => pair("nets",names([n.name.clone() for n in b.nets if !n.name.is_empty()])),
+        "GetBoardStackup" => pair("layers",names(copper_layers(b))),
+        "GetItems" | "GetSelection" => query(b,args,doc.selection,name == "GetSelection")?,
+        "Ratsnest" => ratsnest(b,field(args,"net"))?,
+        "RunDrc" => {
+            let a = Args { action: "pcb drc", input: s.board_path.clone(), format: "json" }
+            std.json.Value.parse(board_report(b,a,field(args,"severity"))?)?
+        },
+        _ => export_tool(b,cmd)?,
+    }
+}
