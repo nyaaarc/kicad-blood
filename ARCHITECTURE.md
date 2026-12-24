@@ -1,30 +1,119 @@
-# Foundation architecture
+# Architecture
 
-## Workspace boundaries
+[workspace.blood](workspace.blood) pins Blood 0.0.22 and includes the root
+executable and every package under `packages/*`. The layers describe roles.
+An arrow points from a package to a **direct local dependency** in its
+`package.blood`. A package with no outgoing arrows uses no other workspace
+package. The graph omits the Blood standard library.
 
-The root package supplies `std.sys.Host` once and passes the argument vector
-to `kicad.run`. Blood treats a program's `main` as a capability root, so
-the CLI implementation is a regular function with explicit filesystem
-and standard I/O requirements.
+```mermaid
+flowchart TB
+    subgraph L4["4 · Integration and entrypoints"]
+        app["root · app.main"]
+        cli["cli · kicad-cli"]
+        bridge_pcb
+        bridge_sch
+    end
+    subgraph L3["3 · Fabrication, rendering and protocols"]
+        gerber
+        step
+        svg
+        bom
+        ipc_mcp
+        gui
+    end
+    subgraph L2["2 · Analysis and synthesis engines"]
+        drc
+        erc
+        zone
+        router
+        spice
+    end
+    subgraph L1["1 · Domain formats"]
+        kicad_pro
+        pcb
+        sch
+        importers
+    end
+    subgraph L0["0 · Foundations"]
+        sexpr
+        geom
+    end
 
-| Directory | Namespace | Responsibility |
+    app --> cli
+    cli --> sexpr
+    bridge_pcb --> pcb & kicad_pro & importers & sexpr & geom
+    bridge_pcb --> drc & zone & router
+    bridge_pcb --> gerber & step & svg & bom & gui
+    bridge_sch --> sch & kicad_pro & geom
+    bridge_sch --> erc & spice
+    bridge_sch --> svg & bom & gui
+    gui --> geom
+    drc --> geom
+    erc --> geom
+    kicad_pro --> sexpr & geom
+    pcb --> sexpr & geom
+    sch --> sexpr & geom
+    importers --> sexpr & geom
+    sexpr --> geom
+```
+
+## Layer responsibilities
+
+| Layer | Package | Responsibility |
 | --- | --- | --- |
-| `src` | `app` | Default executable entry point |
-| `packages/cli` | `kicad` | Arguments, file I/O, diagnostics and exit status |
-| `packages/sexpr` | `sexpr` | Syntax, immutable tree, traversal and serialization |
-| `packages/geom` | `geom` | Units, primitives, lattice transforms and exact predicates |
+| 0 | [geom](packages/geom) | Exact length conversion, primitives, lattice transforms and distance predicates. |
+| 0 | [sexpr](packages/sexpr) | Parse one S-expression, traverse its source spans and serialize it. Uses `geom` for decimal lengths. |
+| 1 | [kicad_pro](packages/kicad_pro) | Read and write project JSON, resolve net classes and evaluate custom rule conditions. |
+| 1 | [pcb](packages/pcb) | Model boards and footprints, query nets and outlines, and serialize edits. |
+| 1 | [sch](packages/sch) | Model schematics and symbol libraries, resolve sheet hierarchies and extract connectivity and netlists. |
+| 1 | [importers](packages/importers) | Import EAGLE and EasyEDA data, export Specctra DSN, read SES sessions and handle KiCad library tables and worksheets. |
+| 2 | [drc](packages/drc) | Check board clearances, drills, keepouts and connectivity. Emit text and JSON reports. |
+| 2 | [erc](packages/erc) | Check pin conflicts, drivers and schematic structure. Emit text and JSON reports. |
+| 2 | [zone](packages/zone) | Clip polygons and fill copper with clearances, thermal reliefs, hatching and island filtering. |
+| 2 | [router](packages/router) | Compute ratsnests, search multilayer routing grids and tune trace lengths. |
+| 2 | [spice](packages/spice) | Write SPICE decks and solve supported DC, AC and transient analyses. |
+| 3 | [gerber](packages/gerber) | Generate Gerber X2 layers, Excellon drill files and IPC-D-356 test netlists. |
+| 3 | [step](packages/step) | Build STEP AP214 solids and assemblies from board profiles, holes and component bodies. |
+| 3 | [svg](packages/svg) | Lay out board and schematic scenes and render SVG or rasterized PNG. |
+| 3 | [bom](packages/bom) | Group parts, export placements and netlists, and package files in ZIP archives. |
+| 3 | [ipc_mcp](packages/ipc_mcp) | Serve MCP over standard I/O and a subset of KiCad IPC against an in-memory session. Has its own `ipc_mcp.main`. |
+| 3 | [gui](packages/gui) | Manage the viewport, hit testing, tools, edit history and indexed triangle buffers. |
+| 4 | [bridge_pcb](packages/bridge_pcb) | Adapt board and project data for checks, routing, zone fills, fabrication and display. |
+| 4 | [bridge_sch](packages/bridge_sch) | Adapt schematic and project data for ERC, parts lists, simulation and display. |
+| 4 | [cli](packages/cli) | Implement command dispatch, file I/O, diagnostics and exit status in namespace `kicad`. |
 
-Dependencies flow from the host through the CLI to syntax and then geometry.
-The only geometry operation syntax needs is decimal millimetre conversion.
-Both libraries are pure Blood and require no host capabilities or unsafe code.
+The [root entrypoint](src/app.blood) supplies `std.sys.Host` and passes
+`std.os.args()` to `kicad.run`. That function explicitly requires filesystem
+and standard I/O capabilities. A workspace member can be tested without
+being reachable from the root executable.
 
-For a new subsystem, create a named `packages/<name>/package.blood` and
-`src` together. The workspace glob discovers every package immediately.
-Declare direct local dependencies by name. Keep implementation and tests
-in that package, with tests in `*_tests.blood`. Each contributor can work
-in a separate package without editing the workspace list. Keep file-format
-semantics in the consuming package so unfamiliar tags survive parsing.
-Confirm inter-package changes with a workspace check, test, lint and build.
+The bridges own conversions between packages. For example, `pcb` owns the
+file's board model, while `gerber` consumes a `FabLayer` and `step` consumes
+a `StepBoard`. Neither exporter needs to parse a board. Keep file-specific
+defaults, coordinate conversions and mappings from source IDs to engine
+IDs explicit at these boundaries. A declared dependency alone does not
+guarantee that every conversion or CLI command is implemented.
+
+## KiCad file compatibility
+
+The readers target modern KiCad files. The version numbers below identify
+examples covered by tests or emitted by an importer. They do not define a
+minimum or maximum accepted version.
+
+| File | Handling and evidence |
+| --- | --- |
+| `.kicad_pcb`, `.kicad_mod` | `pcb` reads and writes board and standalone footprint S-expressions. Tests use KiCad 9 format `20241229`. The separate importer emits KiCad 8 board format `20240108`. |
+| `.kicad_sch`, `.kicad_sym` | `sch` reads and writes sheet and symbol library S-expressions. Tests use sheet version `20250114` and library version `20241209`. Resolving a hierarchy also requires its referenced files. |
+| `.kicad_pro`, `.kicad_dru` | `kicad_pro` retains unknown JSON fields alongside typed project settings. Its separate custom rule reader requires a `(version 1)` header followed by S-expression rules. |
+| `fp-lib-table`, `sym-lib-table`, `.kicad_wks` | `importers` reads and writes library tables and worksheet templates. |
+
+Use `sexpr check` for single-expression syntax. A successful parse alone says nothing about
+valid connectivity or design rules. Typed writers regenerate text and
+retain extensions where the model captures them. Use `Document.lossless()`
+for the original bytes. Test typed edits by parsing the output again and
+checking both the intended change and preserved fields. Cross-check outputs
+with KiCad before relying on them for fabrication.
 
 ## Syntax tree and ownership
 
@@ -54,8 +143,8 @@ until a caller requests `integer`, `number` or `nm`.
 
 ## Geometry contracts
 
-Coordinates and vectors store signed i64 nanometres. One millimetre is
-1,000,000 nm. File readers use `parse_mm` and `format_mm` for exact decimal
+Store design coordinates and vectors in signed `i64` nanometres.
+`1 mm = 1_000_000 nm`. File readers use `parse_mm` and `format_mm` for exact decimal
 round trips. The parser accepts signed decimal and exponent forms and
 rejects overflow and non-integral nm. For display and approximate inputs,
 `nm_to_mm` and `mm_to_nm` use f64, rounding half-nm ties away from zero.
@@ -76,9 +165,50 @@ distance zero. For disjoint segments, take the least of the four endpoint
 projections. Use `compare_to` for ordering, `equals_ratio` for exact equality
 with a supplied fraction and `meets_clearance` for inclusive minimum spacing.
 
-The largest coordinate difference has 64 magnitude bits, a determinant
+A coordinate difference can have 64 magnitude bits. A product of two such
+differences can require 128 bits, so a single signed 128-bit intermediate
+is insufficient over the full coordinate range. A determinant
 needs at most 129 bits, and its square needs at most 258 bits. Comparing
 two fractions can therefore require 387 bits. The internal unsigned
 arithmetic uses 13 little-endian 32-bit limbs with u64 products and carries.
 This bound is specific to the distance operations. Re-evaluate it before
 adding new formulas.
+
+Zone orientation uses a separate ten-limb signed magnitude type in
+[zone](packages/zone/src/wide.blood). [DRC arc predicates](packages/drc/src/algebra.blood)
+use arbitrary-precision integers and check signs before squaring. Keep
+clearance decisions exact even when the display approximates an arc with
+line segments.
+
+## GUI host boundary
+
+[HOST.md](packages/gui/HOST.md) defines the frame loop and input contract.
+The host owns the window, events and GPU. Populate a `gui.Scene`, give it to
+`gui.Editor` and keep the editor and `GuiFrame` across redraws. Send logical
+pixels relative to the viewport's upper left, with positive Y down. The
+editor converts between these pixels and integer world coordinates.
+
+Draw indexed triangles in order with straight alpha. Vertices contain two
+`f32` coordinates and packed `0xRRGGBBAA` color. Multiply batch offsets and
+counts by three to get index ranges. Centerlines are supplementary data.
+A native binding must copy the buffers or limit borrows to the next redraw.
+Blood's `Vec` and `Editor` have no stable C ABI. Interactive route placement
+does not run the router or enforce DRC.
+
+## Extending the workspace
+
+Keep workspace Blood code free of `unsafe`. Put platform integration behind
+a host boundary and declare the capabilities a function needs. Create a
+named `packages/<name>/package.blood` with its `src` directory, declare each
+direct dependency and update the graph. Keep self-contained tests alongside
+the implementation in `*_tests.blood`. Guard external fixtures so a fresh
+checkout can run the [CI workflow](.github/workflows/ci.yml).
+
+Run the same checks from the workspace root in PowerShell.
+
+```powershell
+blood check
+blood test
+blood lint
+blood build --release
+```
