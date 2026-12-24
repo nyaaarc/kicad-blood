@@ -1,0 +1,142 @@
+namespace sch
+
+pub struct Component {
+    reference: str
+    value: str
+    footprint: str
+    lib_id: str
+    uuid: str
+    path: str
+    unit: i64
+    dnp: bool
+    in_bom: bool
+    on_board: bool
+    exclude_from_sim: bool
+    fields: Vec<Property>
+}
+
+pub struct NetNode {
+    reference: str
+    pin_number: str
+    pin_name: str
+    electrical_type: str
+    at: At
+    path: str
+    no_connect: bool = false
+}
+
+pub struct Net {
+    name: str
+    qualified_name: str
+    nodes: Vec<NetNode> = []
+}
+
+pub struct SchNetlist {
+    components: Vec<Component> = []
+    nets: Vec<Net> = []
+}
+
+pub fn SchNetlist.find_net(n: SchNetlist, name: str) -> Option<view Net> {
+    for net in n.nets {
+        if net.qualified_name == name { return .Some(net) }
+    }
+    .None
+}
+
+// KiCad library +Y points up. The file's (at) is the electrical terminal,
+// not the body end of the pin, so length never shifts connectivity.
+// Rotate counterclockwise, then reflect along the requested schematic axis.
+pub fn pin_at(sym: Symbol, pin: SymbolPin) -> At fails { std.Overflow, ResolveError } {
+    let angle = (sym.at.angle % 360 + 360) % 360
+    if angle % 90 != 0 || (sym.mirror != "" && sym.mirror != "x" && sym.mirror != "y") {
+        fail ResolveError { path: sym.uuid.clone(), message: "invalid symbol orientation" }
+    }
+    let turns = (360 - angle) / 90
+    let direction = (pin.at.angle % 360 + angle + 360) % 360
+    if sym.mirror == "x" {
+        turns = angle / 90
+        direction = (360 - direction) % 360
+    } else if sym.mirror == "y" {
+        turns = angle / 90 + 2
+        direction = (540 - direction) % 360
+    }
+    let t = geom.Transform {
+        mirror_x: sym.mirror.is_empty(), turns: turns.to_u8(),
+        offset: geom.Vec2 { x: sym.at.point.x, y: sym.at.point.y },
+    }
+    At { point: t.apply(pin.at.point)?, angle: direction }
+}
+
+priv fn def_index(defs: Vec<SymbolDef>, key: str) -> u64 fails { ResolveError } {
+    for i in 0..defs.len() {
+        if defs[i].name == key { return i }
+    }
+    fail ResolveError { path: key.clone(), message: "unknown symbol definition" }
+}
+
+priv fn overlay(mut fields: Vec<Property>, overrides: Vec<Property>) {
+    for p in overrides {
+        let replaced = for f in mut fields {
+            if f.name == p.name {
+                f = p.clone()
+                break true
+            }
+        } else { false }
+        if !replaced { fields.push(p.clone()) }
+    }
+}
+
+/// Resolve base symbols from the same library; derived fields override
+/// inherited fields by name, never by index.
+pub fn resolve_definition(defs: Vec<SymbolDef>, name: str) -> SymbolDef fails { ResolveError } {
+    let index = def_index(defs, name)?
+    let chain = Vec.new<u64>()
+    loop {
+        if chain.contains(index) {
+            fail ResolveError { path: name.clone(), message: "cyclic symbol inheritance" }
+        }
+        chain.push(index)
+        let base = defs[index].extends
+        if base.is_empty() { break }
+        let colon = defs[index].name.find(":") ?? defs[index].name.len()
+        if !base.contains(":") && colon < defs[index].name.len() {
+            let key = defs[index].name[0..(colon + 1)].clone()
+            key.push(base)
+            index = try { def_index(defs, key)? } catch { ResolveError { .. } => def_index(defs, base)? }
+        } else { index = def_index(defs, base)? }
+    }
+    let result = defs[index].clone()
+    let i = chain.len() - 1
+    while i > 0 {
+        i -= 1
+        let derived = defs[chain[i]]
+        overlay(mut result.properties, derived.properties)
+        result.name = derived.name.clone()
+        if !derived.units.is_empty() { result.units = derived.units.clone() }
+        if derived.power { result.power = true; result.power_scope = derived.power_scope.clone() }
+        if derived.pin_names_offset.is_some() { result.pin_names_offset = derived.pin_names_offset }
+        result.pin_names_hidden = result.pin_names_hidden || derived.pin_names_hidden
+        result.pin_numbers_hidden = result.pin_numbers_hidden || derived.pin_numbers_hidden
+        if !derived.in_bom || derived.explicit_flags.contains("in_bom") { result.in_bom = derived.in_bom }
+        if !derived.on_board || derived.explicit_flags.contains("on_board") { result.on_board = derived.on_board }
+        if derived.exclude_from_sim || derived.explicit_flags.contains("exclude_from_sim") {
+            result.exclude_from_sim = derived.exclude_from_sim
+        }
+    }
+    move result
+}
+
+priv fn component(sym: Symbol, def: SymbolDef, path: str) -> Component {
+    let fields = def.properties.clone()
+    overlay(mut fields, sym.properties)
+    let reference = sym.reference(path)
+    for f in mut fields {
+        if f.name == "Reference" { f.value = reference.clone() }
+    }
+    Component {
+        reference: move reference, value: property(fields, "Value"), footprint: property(fields, "Footprint"),
+        path: path.clone(), lib_id: sym.lib_id.clone(), uuid: sym.uuid.clone(),
+        unit: sym.effective_unit(path), dnp: sym.dnp, in_bom: sym.in_bom, on_board: sym.on_board,
+        exclude_from_sim: sym.exclude_from_sim, fields: move fields,
+    }
+}

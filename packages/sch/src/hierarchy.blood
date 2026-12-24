@@ -1,0 +1,202 @@
+namespace sch
+
+/// Each placement gets its own path, even when several placements share a file.
+pub struct Page {
+    file: str
+    path: str
+    name_path: str
+    parent: Option<u64> = .None
+    schematic: Schematic
+}
+
+pub struct Project { pages: Vec<Page> }
+
+pub struct ResolveError {
+    path: str
+    message: str
+}
+
+pub fn load(path: str) -> Schematic needs { std.sys.Fs } fails { std.sys.IoError, sexpr.SyntaxError, std.Malformed } {
+    parse(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn load_library(path: str) -> SymbolLibrary needs { std.sys.Fs } fails { std.sys.IoError, sexpr.SyntaxError, std.Malformed } {
+    parse_library(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn child_path(parent: str, uuid: str) -> str { "$parent/$uuid" }
+
+priv fn check_cycle(pages: Vec<Page>, parent: u64, file: str, uuid: str) fails { ResolveError } {
+    let i = parent
+    loop {
+        if pages[i].file == file || (!uuid.is_empty() && pages[i].schematic.uuid == uuid) {
+            fail ResolveError { path: file.clone(), message: "cyclic sheet hierarchy" }
+        }
+        let .Some(next) = pages[i].parent else { break }
+        i = next
+    }
+}
+
+pub fn load_project(file: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError, sexpr.SyntaxError, std.Malformed, ResolveError } {
+    let root_file = std.path.normalize(file.replace("\\", "/"))
+    let root = load(root_file)?
+    let pages = Vec.new<Page>()
+    pages.push(Page {
+        file: move root_file, path: child_path("", root.uuid), name_path: "", schematic: move root,
+    })
+    let parent = 0u64
+    let seen = Set.new<str>()
+    while parent < pages.len() {
+        let dir = std.path.parent(pages[parent].file) ?? "."
+        let count = pages[parent].schematic.sheets.len()
+        for i in 0..count {
+            let sheet = pages[parent].schematic.sheets[i]
+            let rel = sheet.file().replace("\\", "/")
+            let path = child_path(pages[parent].path, sheet.uuid)
+            if rel.is_empty() || sheet.uuid.is_empty() || !seen.insert(path.clone()) {
+                fail ResolveError { path: move path, message: "missing sheet file or missing/duplicate sheet UUID" }
+            }
+            let name_path = child_path(pages[parent].name_path, sheet.name())
+            let filename = std.path.normalize(std.path.join(dir, rel))
+            let schematic = load(filename)?
+            check_cycle(pages, parent, filename, schematic.uuid)?
+            pages.push(Page {
+                file: move filename, path: move path, name_path: move name_path,
+                parent: .Some(parent), schematic: move schematic,
+            })
+        }
+        parent += 1
+    }
+    Project { pages: move pages }
+}
+
+pub fn Symbol.reference(s: Symbol, path: str) -> str {
+    for p in s.instances {
+        if p.path == path && !p.reference.is_empty() { return p.reference.clone() }
+    }
+    property(s.properties, "Reference")
+}
+
+pub fn Symbol.effective_unit(s: Symbol, path: str) -> i64 {
+    for p in s.instances {
+        if p.path == path && p.unit != 0 { return p.unit }
+    }
+    s.unit
+}
+
+priv fn unnumbered(reference: str) -> bool {
+    if reference.is_empty() { return false }
+    let b = reference.byte(reference.len() - 1)
+    b < '0' || b > '9'
+}
+
+priv fn reserve(s: Schematic, mut used: Set<str>) {
+    for sym in s.symbols {
+        let _ = used.insert(property(sym.properties, "Reference"))
+        for p in sym.instances { let _ = used.insert(p.reference.clone()) }
+    }
+}
+
+priv fn next_reference(reference: str, mut used: Set<str>, mut next: Map<str, u64>) -> str {
+    let end = reference.len()
+    while end > 0 && reference.byte(end - 1) == '?' { end -= 1 }
+    let prefix = if end == 0 { "U" } else { reference[0..end].clone() }
+    let n = next.get(prefix) ?? 1
+    loop {
+        let candidate = "$prefix$n"
+        n += 1
+        if used.insert(candidate.clone()) {
+            next.insert(move prefix, n)
+            return move candidate
+        }
+    }
+}
+
+priv fn set_reference(mut sym: Symbol, reference: str) {
+    for p in mut sym.properties {
+        if p.name == "Reference" { p.value = reference.clone(); return }
+    }
+    sym.properties.push(Property { name: "Reference", value: reference.clone() })
+}
+
+// A shared sheet is one physical file. Collect path-specific assignments
+// before modifying the fallback property, then apply them to every copy.
+priv struct Assignment {
+    file: str
+    symbol: u64
+    path: str
+    reference: str
+    repeated: bool
+}
+
+priv fn apply_reference(mut sym: Symbol, a: Assignment) {
+    let base = property(sym.properties, "Reference")
+    if base.is_empty() || unnumbered(base) { set_reference(mut sym, a.reference) }
+    for p in mut sym.instances {
+        if p.path == a.path { p.reference = a.reference.clone(); return }
+    }
+    if a.repeated {
+        let project = if sym.instances.is_empty() { "" } else { sym.instances[0].project.clone() }
+        sym.instances.push(Instance {
+            project: move project, path: a.path.clone(), reference: a.reference.clone(), unit: sym.unit,
+        })
+    }
+}
+
+pub fn annotate_unnumbered(mut s: Schematic) -> u64 {
+    let used = Set.new<str>()
+    let next = Map.new<str, u64>()
+    reserve(s, mut used)
+    let changed = 0u64
+    for sym in mut s.symbols {
+        let base = property(sym.properties, "Reference")
+        if sym.instances.is_empty() {
+            if unnumbered(base) {
+                set_reference(mut sym, next_reference(base, mut used, mut next))
+                changed += 1
+            }
+            continue
+        }
+        let first = ""
+        for p in mut sym.instances {
+            if unnumbered(p.reference) {
+                p.reference = next_reference(p.reference, mut used, mut next)
+                changed += 1
+            } else if p.reference.is_empty() && unnumbered(base) {
+                p.reference = next_reference(base, mut used, mut next)
+                changed += 1
+            }
+            if first.is_empty() { first = p.reference.clone() }
+        }
+        if (unnumbered(base) || base.is_empty()) && !first.is_empty() { set_reference(mut sym, first) }
+    }
+    changed
+}
+
+pub fn annotate_project(mut project: Project) -> u64 {
+    let used = Set.new<str>()
+    let next = Map.new<str, u64>()
+    let files = Set.new<str>()
+    let repeated = Set.new<str>()
+    for p in project.pages {
+        reserve(p.schematic, mut used)
+        if !files.insert(p.file.clone()) { let _ = repeated.insert(p.file.clone()) }
+    }
+    let changes = Vec.new<Assignment>()
+    for page in project.pages {
+        for i in 0..page.schematic.symbols.len() {
+            let old = page.schematic.symbols[i].reference(page.path)
+            if !unnumbered(old) { continue }
+            changes.push(Assignment {
+                file: page.file.clone(), symbol: i, path: page.path.clone(),
+                reference: next_reference(old, mut used, mut next), repeated: repeated.contains(page.file),
+            })
+        }
+    }
+    for page in mut project.pages {
+        for a in changes {
+            if a.file == page.file { apply_reference(mut page.schematic.symbols[a.symbol], a) }
+        }
+    }
+    changes.len()
+}

@@ -1,0 +1,107 @@
+namespace sch
+
+test "symbol library inheritance, graphics, visibility and editable writer" {
+    let lib = parse_library(r#"(kicad_symbol_lib (version 20241209) (generator "test")
+      (symbol "Lib:base_part" (pin_names (offset 0.000001) (hide yes)) (pin_numbers hide)
+        (property "Reference" "U") (property "Value" "default")
+        (symbol "base_part_0_1"
+          (rectangle (start -1 2) (end 1 -2) (fill (type none)))
+          (circle (center 2 1) (radius 0.123456))
+          (arc (start -1 0) (mid 0 1) (end 1 0))
+          (text "abc" (at 0 1 0) (effects (font (size 1 1))))
+          (polyline (pts (xy 1 2) (xy 3 4))))
+        (symbol "base_part_1_1"
+          (pin input inverted (at -2 1 180) (length 0.762) (hide yes)
+            (name "in" (effects (font (size 1 1)))) (number "A1"))))
+      (symbol "Lib:derived" (extends "base_part") (property "Value" "override")))"#)?
+    let def = resolve_definition(lib.symbols, "Lib:derived")?
+    assert def.units.len() == 2
+    assert def.pin_names_hidden && def.pin_numbers_hidden
+    assert def.pin_names_offset == .Some(1)
+    assert property(def.properties, "Reference") == "U"
+    assert property(def.properties, "Value") == "override"
+    assert def.units[0].graphics.len() == 5
+    assert def.units[0].graphics[1].radius == 123456
+    assert def.units[0].graphics[2].mid.y == 1000000
+    let pin = def.units[1].pins[0]
+    assert pin.style == "inverted" && pin.hidden && pin.length == 762000
+    assert pin.number == "A1" && pin.electrical_type == "input"
+    lib.symbols[0].units[1].pins[0].name = "input \"1\"\nµ"
+    let saved = write_library(lib)
+    assert saved.contains("(fill (type none))")
+    let round = parse_library(saved.clone())?
+    assert round.symbols[0].units[1].pins[0].name == "input \"1\"\nµ"
+    assert write_library(round) == saved
+}
+
+test "schematic headers, markers, buses, graphics, fields and extension retention" {
+    let s = parse(r#"(kicad_sch (version 20250114) (generator "eeschema") (generator_version "9.0")
+      (uuid "root") (paper "User" 400 300) (title_block (title "Demo") (comment 1 "hello"))
+      (junction (at 0 1) (diameter 0.4)) (no_connect (at 0 2))
+      (bus (pts (xy 0 0) (xy 1 2))) (bus_entry (at 1 2) (size -1 1))
+      (wire (pts (xy 0 0) (xy 1 2)) (stroke (width 0)))
+      (text_box "box" (at 1 2 0) (size 2 3) (uuid "box"))
+      (global_label "V" (shape input) (at 0 0 90))
+      (symbol (lib_id "L:x") (at 1 -0.000001 270) (unit 2) (convert 2) (mirror y)
+        (uuid "x") (on_board no) (in_bom no) (dnp yes) (exclude_from_sim yes)
+        (property "Reference" "U1") (property "Mfr" "ABC")
+        (pin "A" (uuid "p") (alternate "data"))
+        (instances (project "P" (path "/root" (reference "U22") (unit 3)))))
+      (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#)?
+    assert s.paper == "User" && s.paper_extra == " 400 300"
+    assert s.junctions.len() == 1 && s.no_connects[0].at.y == 2000000
+    assert s.bus_entries[0].size.x == -1000000 && s.buses[0].points.len() == 2
+    assert s.labels[0].shape == "input" && s.graphics[0].kind == "text_box"
+    assert s.sheet_instances[0].page == "1"
+    assert s.symbols[0].at.point.y == -1 && s.symbols[0].convert == 2
+    assert s.symbols[0].reference("/root") == "U22" && s.symbols[0].effective_unit("/root") == 3
+    assert s.symbols[0].dnp && !s.symbols[0].in_bom && !s.symbols[0].on_board
+    assert s.symbols[0].exclude_from_sim && s.symbols[0].pins[0].uuid == "p"
+    s.symbols[0].at.point.x = 7
+    s.symbols[0].properties[1].value = "B\\C"
+    let saved = write(s)
+    let r = parse(saved.clone())?
+    assert r.symbols[0].at.point.x == 7 && property(r.symbols[0].properties, "Mfr") == "B\\C"
+    assert saved.contains("(embedded_fonts no)") && saved.contains("(alternate \"data\")")
+    assert write(r) == saved
+}
+
+test "annotation reserves later references and instance overrides, then stabilizes" {
+    let s = parse(r#"(kicad_sch (uuid "r")
+      (symbol (at 0 0) (property "Reference" "R?")
+        (instances (project "p" (path "/r" (reference "R?") (unit 1)))))
+      (symbol (at 1 0) (property "Reference" "R1"))
+      (symbol (at 2 0) (property "Reference" "R?")
+        (instances (project "p" (path "/r" (reference "R2") (unit 1)))))
+      (symbol (at 3 0) (property "Reference" "C?"))
+      (symbol (at 4 0) (property "Reference" "U"))
+      (symbol (at 5 0) (property "Reference" "R?")))"#)?
+    assert annotate_unnumbered(mut s) == 4
+    let r = parse(write(s))?
+    assert r.symbols[0].reference("/r") == "R3"
+    assert r.symbols[2].reference("/r") == "R2"
+    assert r.symbols[3].reference("/r") == "C1"
+    assert r.symbols[4].reference("/r") == "U1"
+    assert r.symbols[5].reference("/r") == "R4"
+    assert annotate_unnumbered(mut s) == 0
+}
+
+priv fn invalid_sch(move source: str) -> bool {
+    let result: Option<Schematic> = try parse(move source)
+    result.is_none()
+}
+
+priv fn invalid_lib(move source: str) -> bool {
+    let result: Option<SymbolLibrary> = try parse_library(move source)
+    result.is_none()
+}
+
+test "reject wrong roots, fractional nanometers, malformed pins and cycles" {
+    assert invalid_sch("(kicad_symbol_lib)")
+    assert invalid_lib("(kicad_sch)")
+    assert invalid_sch("(kicad_sch (junction (at 0.0000001 0)))")
+    assert invalid_sch("(kicad_sch (wire (pts (xy 0 1))))")
+    assert invalid_lib("(kicad_symbol_lib (symbol A (symbol A_1_1 (pin input line))))")
+    let lib = parse_library("(kicad_symbol_lib (symbol A (extends B)) (symbol B (extends A)))")?
+    assert (try resolve_definition(lib.symbols, "A")).is_err()
+}

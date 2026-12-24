@@ -1,0 +1,159 @@
+namespace sch
+
+priv fn read_path(d: sexpr.Document, id: u64, project: str) -> Instance fails { std.Malformed } {
+    let path = Instance {
+        project: project.clone(), path: value(d, id, 1)?,
+        reference: field(d, id, "reference")?, unit: integer(d, id, "unit", 0)?,
+        page: field(d, id, "page")?,
+    }
+    for i in items(d, id, 2) {
+        let k = head(d, i)
+        if k != "reference" && k != "unit" && k != "page" { retain(mut path.extra, d, i) }
+    }
+    move path
+}
+
+priv fn instances(d: sexpr.Document, id: u64) -> Vec<Instance> fails { std.Malformed } {
+    let paths = Vec.new<Instance>()
+    for i in items(d, id, 1) {
+        if d.has_head(i, "path") { paths.push(read_path(d, i, "")?) }
+        if d.has_head(i, "project") {
+            let project = value(d, i, 1)?
+            for p in items(d, i, 2) {
+                if d.has_head(p, "path") { paths.push(read_path(d, p, project)?) }
+            }
+        }
+    }
+    move paths
+}
+
+priv fn read_symbol(d: sexpr.Document, id: u64) -> Symbol fails { std.Malformed } {
+    let s = Symbol {
+        lib_id: field(d, id, "lib_id")?, lib_name: field(d, id, "lib_name")?,
+        at: placement(d, sub(d, id, "at"))?, uuid: field(d, id, "uuid")?,
+        mirror: field(d, id, "mirror")?, unit: integer(d, id, "unit", 1)?,
+        convert: integer(d, id, "convert", 1)?, in_bom: flag(d, id, "in_bom", true)?,
+        on_board: flag(d, id, "on_board", true)?, dnp: flag(d, id, "dnp", false)?,
+        exclude_from_sim: flag(d, id, "exclude_from_sim", false)?,
+    }
+    for i in items(d, id, 1) {
+        let k = head(d, i)
+        if k == "property" { s.properties.push(read_property(d, i)?) }
+        else if k == "pin" {
+            let p = PinId { number: value(d, i, 1)?, uuid: field(d, i, "uuid")?, alternate: field(d, i, "alternate")? }
+            for j in items(d, i, 2) {
+                if !d.has_head(j, "uuid") && !d.has_head(j, "alternate") { retain(mut p.extra, d, j) }
+            }
+            s.pins.push(move p)
+        } else if k == "instances" { s.instances = instances(d, i)? }
+        else if k != "lib_id" && k != "lib_name" && k != "at" && k != "uuid" &&
+            k != "mirror" && k != "unit" && k != "convert" && k != "in_bom" &&
+            k != "on_board" && k != "dnp" && k != "exclude_from_sim" {
+            retain(mut s.extra, d, i)
+        }
+    }
+    move s
+}
+
+priv fn read_sheet(d: sexpr.Document, id: u64) -> Sheet fails { std.Malformed } {
+    let s = Sheet {
+        at: point(d, sub(d, id, "at"))?, size: point(d, sub(d, id, "size"))?,
+        uuid: field(d, id, "uuid")?,
+    }
+    for i in items(d, id, 1) {
+        let k = head(d, i)
+        if k == "property" { s.properties.push(read_property(d, i)?) }
+        else if k == "pin" {
+            let p = SheetPin {
+                name: value(d, i, 1)?, direction: value(d, i, 2)?,
+                at: placement(d, sub(d, i, "at"))?, uuid: field(d, i, "uuid")?,
+            }
+            for j in items(d, i, 3) {
+                if !d.has_head(j, "uuid") && !d.has_head(j, "at") { retain(mut p.extra, d, j) }
+            }
+            s.pins.push(move p)
+        } else if k == "instances" { s.instances = instances(d, i)? }
+        else if k != "at" && k != "size" && k != "uuid" { retain(mut s.extra, d, i) }
+    }
+    move s
+}
+
+priv fn read_wire(d: sexpr.Document, id: u64) -> Wire fails { std.Malformed } {
+    let w = Wire { points: points(d, id)?, uuid: field(d, id, "uuid")? }
+    if w.points.len() < 2 { fail std.Malformed { at: d.node(id).start } }
+    for i in items(d, id, 1) {
+        if !d.has_head(i, "pts") && !d.has_head(i, "uuid") { retain(mut w.extra, d, i) }
+    }
+    move w
+}
+
+priv fn read_label(d: sexpr.Document, id: u64) -> Label fails { std.Malformed } {
+    let label = Label {
+        kind: head(d, id).to_owned(), name: value(d, id, 1)?, shape: field(d, id, "shape")?,
+        at: placement(d, sub(d, id, "at"))?, uuid: field(d, id, "uuid")?,
+    }
+    for i in items(d, id, 2) {
+        let k = head(d, i)
+        if k != "at" && k != "shape" && k != "uuid" { retain(mut label.extra, d, i) }
+    }
+    move label
+}
+
+priv fn read_title(d: sexpr.Document, id: u64) -> TitleBlock fails { std.Malformed } {
+    let title = TitleBlock {
+        title: field(d, id, "title")?, date: field(d, id, "date")?,
+        rev: field(d, id, "rev")?, company: field(d, id, "company")?,
+    }
+    for i in items(d, id, 1) {
+        let k = head(d, i)
+        if k != "title" && k != "date" && k != "rev" && k != "company" { retain(mut title.extra, d, i) }
+    }
+    move title
+}
+
+pub fn parse(move source: str) -> Schematic fails { sexpr.SyntaxError, std.Malformed } {
+    let d = sexpr.parse(move source)?
+    if !d.has_head(0, "kicad_sch") { fail std.Malformed { at: 0 } }
+    let s = Schematic {
+        version: integer(d, 0, "version", 0)?, generator: field(d, 0, "generator")?,
+        generator_version: field(d, 0, "generator_version")?, uuid: field(d, 0, "uuid")?,
+        paper: field(d, 0, "paper")?,
+    }
+    for i in items(d, 0, 1) {
+        let k = head(d, i)
+        if k == "lib_symbols" {
+            for child in items(d, i, 1) {
+                if d.has_head(child, "symbol") { s.lib_symbols.push(definition(d, child)?) }
+            }
+        } else if k == "paper" { s.paper_extra = tail(d, i, 2) }
+        else if k == "title_block" { s.title_block = .Some(read_title(d, i)?) }
+        else if k == "symbol" { s.symbols.push(read_symbol(d, i)?) }
+        else if k == "sheet" { s.sheets.push(read_sheet(d, i)?) }
+        else if k == "sheet_instances" { s.sheet_instances = instances(d, i)? }
+        else if k == "wire" { s.wires.push(read_wire(d, i)?) }
+        else if k == "bus" { s.buses.push(read_wire(d, i)?) }
+        else if k == "bus_entry" {
+            let e = BusEntry {
+                at: point(d, sub(d, i, "at"))?, size: point(d, sub(d, i, "size"))?,
+                uuid: field(d, i, "uuid")?,
+            }
+            for j in items(d, i, 1) {
+                let key = head(d, j)
+                if key != "at" && key != "size" && key != "uuid" { retain(mut e.extra, d, j) }
+            }
+            s.bus_entries.push(move e)
+        } else if k == "junction" || k == "no_connect" {
+            let m = Marker { at: point(d, sub(d, i, "at"))?, uuid: field(d, i, "uuid")? }
+            for j in items(d, i, 1) {
+                if !d.has_head(j, "at") && !d.has_head(j, "uuid") { retain(mut m.extra, d, j) }
+            }
+            if k == "junction" { s.junctions.push(move m) } else { s.no_connects.push(move m) }
+        } else if k == "label" || k == "global_label" || k == "hierarchical_label" {
+            s.labels.push(read_label(d, i)?)
+        } else if is_graphic(k) { s.graphics.push(read_graphic(d, i)?) }
+        else if k != "version" && k != "generator" && k != "generator_version" && k != "uuid" {
+            retain(mut s.extra, d, i)
+        }
+    }
+    move s
+}

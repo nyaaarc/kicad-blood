@@ -1,0 +1,4 @@
+Package {
+    name: "sch"
+    deps: [Dep { name: "sexpr" }, Dep { name: "geom" }]
+}

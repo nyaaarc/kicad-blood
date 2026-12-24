@@ -1,0 +1,338 @@
+namespace sch
+
+priv fn quoted(mut out: str, text: str) {
+    out.push(" \"")
+    let begin = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' || b == '\\' || b == 10 || b == 13 || b == 9 {
+            out.push(text[begin..i])
+            if b == '"' { out.push("\\\"") }
+            else if b == '\\' { out.push("\\\\") }
+            else if b == 10 { out.push("\\n") }
+            else if b == 13 { out.push("\\r") }
+            else { out.push("\\t") }
+            begin = i + 1
+        }
+    }
+    out.push(text[begin..text.len()])
+    out.push("\"")
+}
+
+priv fn string_field(mut out: str, key: str, text: str) {
+    if text.is_empty() { return }
+    out.push(" ($key")
+    quoted(mut out, text)
+    out.push(")")
+}
+
+priv fn yes(b: bool) -> str { if b { "yes" } else { "no" } }
+
+priv fn flags(mut out: str, exclude: bool, bom: bool, board: bool) {
+    out.push(" (exclude_from_sim ")
+    out.push(yes(exclude))
+    out.push(") (in_bom ")
+    out.push(yes(bom))
+    out.push(") (on_board ")
+    out.push(yes(board))
+    out.push(")")
+}
+
+priv fn coords(mut out: str, p: geom.Pt) {
+    out.push(" ")
+    out.push(geom.format_mm(p.x))
+    out.push(" ")
+    out.push(geom.format_mm(p.y))
+}
+
+priv fn pair(mut out: str, key: str, p: geom.Pt) {
+    out.push(" ($key")
+    coords(mut out, p)
+    out.push(")")
+}
+
+priv fn write_at(mut out: str, at: At) {
+    out.push(" (at")
+    coords(mut out, at.point)
+    out.push(" ")
+    std.text.push_i64(mut out, at.angle)
+    out.push(")")
+}
+
+priv fn write_points(mut out: str, pts: Vec<geom.Pt>) {
+    out.push(" (pts")
+    for p in pts { pair(mut out, "xy", p) }
+    out.push(")")
+}
+
+priv fn finish(mut out: str, extra: str, uuid: str) {
+    out.push(extra)
+    string_field(mut out, "uuid", uuid)
+    out.push(")")
+}
+
+priv fn properties(mut out: str, fields: Vec<Property>) {
+    for p in fields {
+        out.push(" (property")
+        quoted(mut out, p.name)
+        quoted(mut out, p.value)
+        if p.at is .Some(a) { write_at(mut out, a) }
+        finish(mut out, p.extra, "")
+    }
+}
+
+priv fn write_graphic(mut out: str, g: Graphic) {
+    out.push(" (")
+    out.push(g.kind)
+    if g.kind == "text" || g.kind == "text_box" { quoted(mut out, g.text) }
+    if g.at is .Some(a) { write_at(mut out, a) }
+    if g.size is .Some(p) { pair(mut out, "size", p) }
+    if g.kind == "rectangle" || g.kind == "arc" || (g.kind == "text_box" && g.at.is_none()) {
+        pair(mut out, "start", g.start)
+        if g.kind == "arc" { pair(mut out, "mid", g.mid) }
+        pair(mut out, "end", g.end)
+    } else if g.kind == "circle" {
+        pair(mut out, "center", g.center)
+        out.push(" (radius ")
+        out.push(geom.format_mm(g.radius))
+        out.push(")")
+    } else if !g.points.is_empty() { write_points(mut out, g.points) }
+    finish(mut out, g.extra, g.uuid)
+}
+
+priv fn write_pin(mut out: str, pin: SymbolPin) {
+    out.push(" (pin ")
+    out.push(pin.electrical_type)
+    out.push(" ")
+    out.push(pin.style)
+    write_at(mut out, pin.at)
+    out.push(" (length ")
+    out.push(geom.format_mm(pin.length))
+    out.push(")")
+    if pin.hidden { out.push(" hide") }
+    out.push(" (name")
+    quoted(mut out, pin.name)
+    finish(mut out, pin.name_extra, "")
+    out.push(" (number")
+    quoted(mut out, pin.number)
+    finish(mut out, pin.number_extra, "")
+    for alt in pin.alternates {
+        out.push(" (alternate")
+        quoted(mut out, alt.name)
+        out.push(" ")
+        out.push(alt.electrical_type)
+        out.push(" ")
+        out.push(alt.style)
+        out.push(")")
+    }
+    finish(mut out, pin.extra, "")
+}
+
+priv fn definitions(mut out: str, symbols: Vec<SymbolDef>) {
+    for def in symbols {
+        out.push("\n  (symbol")
+        quoted(mut out, def.name)
+        string_field(mut out, "extends", def.extends)
+        if def.power {
+            out.push(" (power")
+            if !def.power_scope.is_empty() { out.push(" "); out.push(def.power_scope) }
+            out.push(")")
+        }
+        if def.pin_numbers_hidden { out.push(" (pin_numbers hide)") }
+        if def.pin_names_hidden || def.pin_names_offset.is_some() {
+            out.push(" (pin_names")
+            if def.pin_names_offset is .Some(offset) {
+                out.push(" (offset ")
+                out.push(geom.format_mm(offset))
+                out.push(")")
+            }
+            if def.pin_names_hidden { out.push(" hide") }
+            out.push(")")
+        }
+        if def.extends.is_empty() {
+            flags(mut out, def.exclude_from_sim, def.in_bom, def.on_board)
+        } else {
+            if def.exclude_from_sim || def.explicit_flags.contains("exclude_from_sim") {
+                out.push(" (exclude_from_sim "); out.push(yes(def.exclude_from_sim)); out.push(")")
+            }
+            if !def.in_bom || def.explicit_flags.contains("in_bom") {
+                out.push(" (in_bom "); out.push(yes(def.in_bom)); out.push(")")
+            }
+            if !def.on_board || def.explicit_flags.contains("on_board") {
+                out.push(" (on_board "); out.push(yes(def.on_board)); out.push(")")
+            }
+        }
+        out.push(def.extra)
+        properties(mut out, def.properties)
+        for u in def.units {
+            out.push("\n    (symbol")
+            quoted(mut out, u.name)
+            out.push(u.extra)
+            for g in u.graphics { write_graphic(mut out, g) }
+            for pin in u.pins { write_pin(mut out, pin) }
+            out.push(")")
+        }
+        out.push(")")
+    }
+}
+
+priv fn header(mut out: str, version: i64, generator: str, generator_version: str) {
+    out.push(" (version $version)")
+    string_field(mut out, "generator", generator)
+    string_field(mut out, "generator_version", generator_version)
+}
+
+pub fn write_library(lib: SymbolLibrary) -> str {
+    let out = "(kicad_symbol_lib"
+    header(mut out, lib.version, lib.generator, lib.generator_version)
+    definitions(mut out, lib.symbols)
+    out.push(lib.extra)
+    out.push("\n)\n")
+    move out
+}
+
+priv fn write_path(mut out: str, p: Instance) {
+    out.push(" (path")
+    quoted(mut out, p.path)
+    string_field(mut out, "reference", p.reference)
+    if p.unit != 0 {
+        out.push(" (unit ")
+        std.text.push_i64(mut out, p.unit)
+        out.push(")")
+    }
+    string_field(mut out, "page", p.page)
+    finish(mut out, p.extra, "")
+}
+
+priv fn write_instances(mut out: str, paths: Vec<Instance>) {
+    if paths.is_empty() { return }
+    out.push(" (instances")
+    let projects = Set.new<str>()
+    for p in paths {
+        if !projects.insert(p.project.clone()) { continue }
+        out.push(" (project")
+        quoted(mut out, p.project)
+        for other in paths {
+            if other.project == p.project { write_path(mut out, other) }
+        }
+        out.push(")")
+    }
+    out.push(")")
+}
+
+priv fn write_symbol(mut out: str, s: Symbol) {
+    out.push("\n  (symbol")
+    string_field(mut out, "lib_name", s.lib_name)
+    string_field(mut out, "lib_id", s.lib_id)
+    write_at(mut out, s.at)
+    if !s.mirror.is_empty() { out.push(" (mirror "); out.push(s.mirror); out.push(")") }
+    out.push(" (unit ")
+    std.text.push_i64(mut out, s.unit)
+    out.push(")")
+    if s.convert != 1 {
+        out.push(" (convert ")
+        std.text.push_i64(mut out, s.convert)
+        out.push(")")
+    }
+    flags(mut out, s.exclude_from_sim, s.in_bom, s.on_board)
+    out.push(" (dnp ")
+    out.push(yes(s.dnp))
+    out.push(")")
+    out.push(s.extra)
+    string_field(mut out, "uuid", s.uuid)
+    properties(mut out, s.properties)
+    for p in s.pins {
+        out.push(" (pin")
+        quoted(mut out, p.number)
+        string_field(mut out, "alternate", p.alternate)
+        finish(mut out, p.extra, p.uuid)
+    }
+    write_instances(mut out, s.instances)
+    out.push(")")
+}
+
+priv fn write_sheet(mut out: str, s: Sheet) {
+    out.push("\n  (sheet")
+    pair(mut out, "at", s.at)
+    pair(mut out, "size", s.size)
+    out.push(s.extra)
+    string_field(mut out, "uuid", s.uuid)
+    properties(mut out, s.properties)
+    for p in s.pins {
+        out.push(" (pin")
+        quoted(mut out, p.name)
+        out.push(" ")
+        out.push(p.direction)
+        write_at(mut out, p.at)
+        finish(mut out, p.extra, p.uuid)
+    }
+    write_instances(mut out, s.instances)
+    out.push(")")
+}
+
+priv fn write_wires(mut out: str, key: str, wires: Vec<Wire>) {
+    for wire in wires {
+        out.push("\n  ($key")
+        write_points(mut out, wire.points)
+        finish(mut out, wire.extra, wire.uuid)
+    }
+}
+
+priv fn markers(mut out: str, key: str, points: Vec<Marker>) {
+    for m in points {
+        out.push("\n  ($key")
+        pair(mut out, "at", m.at)
+        finish(mut out, m.extra, m.uuid)
+    }
+}
+
+pub fn write(s: Schematic) -> str {
+    let out = "(kicad_sch"
+    header(mut out, s.version, s.generator, s.generator_version)
+    string_field(mut out, "uuid", s.uuid)
+    if !s.paper.is_empty() {
+        out.push(" (paper")
+        quoted(mut out, s.paper)
+        finish(mut out, s.paper_extra, "")
+    }
+    if s.title_block is .Some(t) {
+        out.push("\n  (title_block")
+        string_field(mut out, "title", t.title)
+        string_field(mut out, "date", t.date)
+        string_field(mut out, "rev", t.rev)
+        string_field(mut out, "company", t.company)
+        finish(mut out, t.extra, "")
+    }
+    out.push("\n  (lib_symbols")
+    definitions(mut out, s.lib_symbols)
+    out.push(")")
+    markers(mut out, "junction", s.junctions)
+    markers(mut out, "no_connect", s.no_connects)
+    write_wires(mut out, "wire", s.wires)
+    write_wires(mut out, "bus", s.buses)
+    for e in s.bus_entries {
+        out.push("\n  (bus_entry")
+        pair(mut out, "at", e.at)
+        pair(mut out, "size", e.size)
+        finish(mut out, e.extra, e.uuid)
+    }
+    for g in s.graphics { write_graphic(mut out, g) }
+    for label in s.labels {
+        out.push("\n  (")
+        out.push(label.kind)
+        quoted(mut out, label.name)
+        if !label.shape.is_empty() { out.push(" (shape "); out.push(label.shape); out.push(")") }
+        write_at(mut out, label.at)
+        finish(mut out, label.extra, label.uuid)
+    }
+    for symbol in s.symbols { write_symbol(mut out, symbol) }
+    for sheet in s.sheets { write_sheet(mut out, sheet) }
+    if !s.sheet_instances.is_empty() {
+        out.push("\n  (sheet_instances")
+        for path in s.sheet_instances { write_path(mut out, path) }
+        out.push(")")
+    }
+    out.push(s.extra)
+    out.push("\n)\n")
+    move out
+}

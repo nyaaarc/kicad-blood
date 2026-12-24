@@ -1,0 +1,101 @@
+namespace sch
+
+// The external fixture is read-only. Other checkouts run the self-contained
+// hierarchy tests even when the hardware repository isn't installed.
+priv fn fixture_root() -> str {
+    ""
+}
+
+test "custom-kvm library and all eight pages round trip" {
+    provide { std.sys.Host } {
+        let root = fixture_root()
+        let file = "$root/custom-kvm.kicad_sch"
+        if std.sys.Fs.exists(file)? {
+            let lib = load_library("$root/libs/custom_kvm.kicad_sym")?
+            assert lib.symbols.len() == 38
+            let encoded = write_library(lib)
+            let decoded = parse_library(encoded.clone())?
+            assert write_library(decoded) == encoded
+            let project = load_project(file)?
+            assert project.pages.len() == 8
+            assert project.pages[0].schematic.sheets.len() == 7
+            let count = 0u64
+            let wires = 0u64
+            let before = extract_netlist(project)?
+            assert before.components.len() == 262 && before.nets.len() == 252
+            for p in mut project.pages {
+                count += p.schematic.symbols.len()
+                wires += p.schematic.wires.len()
+                let saved = write(p.schematic)
+                let restored = parse(saved.clone())?
+                assert restored.symbols.len() == p.schematic.symbols.len()
+                assert write(restored) == saved
+                p.schematic = move restored
+            }
+            assert count == 559
+            assert wires == 998
+            let flat = extract_netlist(project)?
+            assert flat.components.len() == 262
+            let nodes = 0u64
+            let nc = 0u64
+            let across = 0u64
+            let signals = 0u64
+            for net in flat.nets {
+                nodes += net.nodes.len()
+                let paths = Set.new<str>()
+                for node in net.nodes {
+                    if node.no_connect { nc += 1 }
+                    let _ = paths.insert(node.path.clone())
+                }
+                if paths.len() > 1 {
+                    across += 1
+                    if net.qualified_name.starts_with("/") { signals += 1; assert paths.len() == 2 }
+                }
+            }
+            assert flat.nets.len() == 252
+            assert nodes == 853
+            assert nc == 110
+            assert across == 48 && signals == 43
+            let .Some(gnd) = flat.find_net("GND") else { assert false; return }
+            assert gnd.nodes.len() == 199
+            let .Some(dig) = flat.find_net("+3V3_DIG") else { assert false; return }
+            assert dig.nodes.len() == 102
+            let .Some(clk) = flat.find_net("/H1_I2S_BCLK") else { assert false; return }
+            assert clk.nodes.len() == 2 && clk.nodes[0].path != clk.nodes[1].path
+            let board = "$root/custom-kvm.kicad_pcb"
+            if std.sys.Fs.exists(board)? { compare_board(flat, std.sys.Fs.read_text(board)?)? }
+        }
+    }
+}
+
+// Independent cross-check against the physical design. Multiple copper pads
+// may share one logical pin, so compare distinct (reference, number) keys.
+priv fn compare_board(flat: SchNetlist, move source: str) fails { sexpr.SyntaxError, std.Malformed } {
+    let board = sexpr.parse(move source)?
+    let expected = Map.new<str, str>()
+    for fp in board.find_all(0, "footprint") {
+        let reference = ""
+        for i in items(board, fp, 1) {
+            if board.has_head(i, "property") && value(board, i, 1)? == "Reference" {
+                reference = value(board, i, 2)?
+            }
+        }
+        for pad in board.find_all(fp, "pad") {
+            let net = sub(board, pad, "net")
+            if net == 0 { continue }
+            let pin = value(board, pad, 1)?
+            expected.insert("$reference:$pin", value(board, net, 2)?)
+        }
+    }
+    assert expected.len() == 853
+    for net in flat.nets {
+        for node in net.nodes {
+            let reference = node.reference
+            let number = node.pin_number
+            let key = "$reference:$number"
+            let .Some(name) = expected.remove(key) else { assert false; return }
+            assert name == net.qualified_name
+        }
+    }
+    assert expected.len() == 0
+}

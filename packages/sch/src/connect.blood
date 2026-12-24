@@ -1,0 +1,260 @@
+namespace sch
+
+priv struct Forest {
+    parent: Vec<u64> = []
+    size: Vec<u64> = []
+}
+
+priv fn Forest.add(mut f: Forest) -> u64 {
+    let id = f.parent.len()
+    f.parent.push(id)
+    f.size.push(1)
+    id
+}
+
+priv fn Forest.root(mut f: Forest, id: u64) -> u64 {
+    let i = id
+    while f.parent[i] != i {
+        let grandparent = f.parent[f.parent[i]]
+        f.parent[i] = grandparent
+        i = grandparent
+    }
+    i
+}
+
+priv fn Forest.merge(mut f: Forest, a: u64, b: u64) {
+    let x = f.root(a)
+    let y = f.root(b)
+    if x == y { return }
+    if f.size[x] < f.size[y] {
+        f.parent[x] = y
+        f.size[y] += f.size[x]
+    } else {
+        f.parent[y] = x
+        f.size[x] += f.size[y]
+    }
+}
+
+priv fn bind_name(mut forest: Forest, mut table: Map<str, u64>, name: str, id: u64) {
+    if table.lookup(name) is .Some(other) { forest.merge(id, other) }
+    else { table.insert(name.clone(), id) }
+}
+
+priv struct Driver {
+    id: u64
+    priority: u64
+    name: str
+    qualified: str
+}
+
+priv struct Terminal { id: u64, node: NetNode }
+
+priv struct Graph {
+    forest: Forest = Forest {}
+    globals: Map<str, u64> = Map.new<str, u64>()
+    ports: Map<str, u64> = Map.new<str, u64>()
+    drivers: Vec<Driver> = []
+    terminals: Vec<Terminal> = []
+    components: Vec<Component> = []
+    references: Map<str, u64> = Map.new<str, u64>()
+}
+
+@derive(Copy)
+priv struct Contact { at: geom.Pt, id: u64 }
+@derive(Copy)
+priv struct Segment { line: geom.Seg, id: u64 }
+
+priv struct Local {
+    coords: Map<str, u64> = Map.new<str, u64>()
+    names: Map<str, u64> = Map.new<str, u64>()
+    contacts: Vec<Contact> = []
+    segments: Vec<Segment> = []
+}
+
+priv fn contact(mut graph: Graph, mut local: Local, p: geom.Pt) -> u64 {
+    let x = p.x
+    let y = p.y
+    let key = "$x,$y"
+    if local.coords.lookup(key) is .Some(id) { return id }
+    let id = graph.forest.add()
+    local.contacts.push(Contact { at: p, id })
+    local.coords.insert(move key, id)
+    id
+}
+
+priv fn label_net(mut graph: Graph, mut local: Local, page: Page, label: str, id: u64, kind: str) {
+    if label.is_empty() { return }
+    bind_name(mut graph.forest, mut local.names, label, id)
+    let global = kind == "global_label"
+    if global { bind_name(mut graph.forest, mut graph.globals, label, id) }
+    if kind == "hierarchical_label" {
+        bind_name(mut graph.forest, mut graph.ports, child_path(page.path, label), id)
+    }
+    let priority = if global { 4u64 } else if page.parent.is_none() { 3u64 }
+        else if kind == "hierarchical_label" { 2u64 } else { 1u64 }
+    let qualified = if global { label.clone() } else { child_path(page.name_path, label) }
+    graph.drivers.push(Driver { id, priority, name: label.clone(), qualified: move qualified })
+}
+
+priv fn draw_wires(mut graph: Graph, mut local: Local, page: Page) {
+    let s = page.schematic
+    for wire in s.wires {
+        for i in 1u64..wire.points.len() {
+            let line = geom.Seg { a: wire.points[i - 1], b: wire.points[i] }
+            let id = contact(mut graph, mut local, line.a)
+            let end = contact(mut graph, mut local, line.b)
+            graph.forest.merge(id, end)
+            local.segments.push(Segment { line, id })
+        }
+    }
+    for j in s.junctions { let _ = contact(mut graph, mut local, j.at) }
+    for label in s.labels {
+        let id = contact(mut graph, mut local, label.at.point)
+        label_net(mut graph, mut local, page, label.name, id, label.kind)
+    }
+    for sheet in s.sheets {
+        let child = child_path(page.path, sheet.uuid)
+        for pin in sheet.pins {
+            let id = contact(mut graph, mut local, pin.at.point)
+            bind_name(mut graph.forest, mut graph.ports, child_path(child, pin.name), id)
+        }
+    }
+}
+
+// Only actual terminals, vertices and explicit junctions are contacts.
+// Crossing interiors alone never generate a contact. A T or pin can land
+// anywhere on a segment, including diagonals with full-range i64 coordinates.
+priv fn connect_interiors(mut forest: Forest, local: Local) {
+    for segment in local.segments {
+        let line = segment.line
+        let bounds = line.bounds()
+        for c in local.contacts {
+            if c.at == line.a || c.at == line.b || !bounds.contains(c.at) { continue }
+            if line.a.x == line.b.x || line.a.y == line.b.y ||
+                geom.point_segment_distance2(c.at, line).equals_ratio(0, 1) {
+                forest.merge(c.id, segment.id)
+            }
+        }
+    }
+}
+
+priv fn marked(s: Schematic, p: geom.Pt) -> bool {
+    for m in s.no_connects { if m.at == p { return true } }
+    false
+}
+
+priv fn selected_pin(sym: Symbol, pin: SymbolPin) -> Option<view AlternatePin> {
+    if pin.alternates.is_empty() { return .None }
+    for p in sym.pins {
+        if p.number == pin.number && !p.alternate.is_empty() {
+            for alt in pin.alternates {
+                if alt.name == p.alternate { return .Some(alt) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn place_symbol(mut graph: Graph, mut local: Local, page: Page, sym: Symbol, def: SymbolDef) fails { ResolveError, std.Overflow } {
+    let c = component(sym, def, page.path)
+    for u in def.units {
+        if (u.unit != 0 && u.unit != c.unit) || (u.convert != 0 && u.convert != sym.convert) { continue }
+        for pin in u.pins {
+            let at = pin_at(sym, pin)?
+            let id = contact(mut graph, mut local, at.point)
+            // PWR_FLAG is power_out: it asserts a driver, never names a rail.
+            if def.power && pin.electrical_type == "power_in" {
+                let kind = if def.power_scope == "local" { "label" } else { "global_label" }
+                if c.value.is_empty() { label_net(mut graph, mut local, page, pin.name, id, kind) }
+                else { label_net(mut graph, mut local, page, c.value, id, kind) }
+            } else if pin.hidden && pin.electrical_type == "power_in" {
+                label_net(mut graph, mut local, page, pin.name, id, "global_label")
+            }
+            if def.power || c.reference.starts_with("#") { continue }
+            let node = NetNode {
+                reference: c.reference.clone(), pin_number: pin.number.clone(), pin_name: pin.name.clone(),
+                electrical_type: pin.electrical_type.clone(), at, path: page.path.clone(),
+                no_connect: marked(page.schematic, at.point),
+            }
+            if selected_pin(sym, pin) is .Some(alt) {
+                node.pin_name = alt.name.clone()
+                node.electrical_type = alt.electrical_type.clone()
+            }
+            graph.terminals.push(Terminal { id, node: move node })
+        }
+    }
+    if def.power || c.reference.starts_with("#") { return }
+    // Several units of one annotated IC are one physical component.
+    if !unnumbered(c.reference) && !c.reference.is_empty() {
+        if graph.references.lookup(c.reference) is .Some(index) {
+            if graph.components[index].lib_id == c.lib_id && graph.components[index].unit != c.unit { return }
+        }
+        graph.references.insert(c.reference.clone(), graph.components.len())
+    }
+    graph.components.push(move c)
+}
+
+priv fn connect_page(mut graph: Graph, page: Page) fails { ResolveError, std.Overflow } {
+    let local = Local {}
+    draw_wires(mut graph, mut local, page)
+    let defs = page.schematic.lib_symbols
+    for sym in page.schematic.symbols {
+        let key = if sym.lib_name.is_empty() { sym.lib_id.clone() } else { sym.lib_name.clone() }
+        let index = def_index(defs, key)?
+        if defs[index].extends.is_empty() { place_symbol(mut graph, mut local, page, sym, defs[index])? }
+        else {
+            let def = resolve_definition(defs, key)?
+            place_symbol(mut graph, mut local, page, sym, def)?
+        }
+    }
+    connect_interiors(mut graph.forest, local)
+}
+
+priv fn finish_netlist(move graph: Graph) -> SchNetlist {
+    let best = Map.new<u64, u64>()
+    for i in 0..graph.drivers.len() {
+        let root = graph.forest.root(graph.drivers[i].id)
+        if best.lookup(root) is .Some(old) {
+            if graph.drivers[old].priority >= graph.drivers[i].priority { continue }
+        }
+        best.insert(root, i)
+    }
+    let index = Map.new<u64, u64>()
+    let nets = Vec.new<Net>()
+    for terminal in move graph.terminals {
+        let root = graph.forest.root(terminal.id)
+        let i = index.get(root) ?? nets.len()
+        if i == nets.len() {
+            index.insert(root, i)
+            if best.lookup(root) is .Some(d) {
+                nets.push(Net { name: graph.drivers[d].name.clone(), qualified_name: graph.drivers[d].qualified.clone() })
+            } else {
+                let reference = terminal.node.reference
+                let number = terminal.node.pin_number
+                let pin = terminal.node.pin_name.replace("/", "{slash}")
+                let name = if terminal.node.no_connect && pin != "~" && !pin.is_empty() {
+                    "unconnected-($reference-$pin-Pad$number)"
+                } else if terminal.node.no_connect { "unconnected-($reference-Pad$number)" }
+                    else { "Net-($reference-Pad$number)" }
+                nets.push(Net { name: name.clone(), qualified_name: move name })
+            }
+        }
+        nets[i].nodes.push(move terminal.node)
+    }
+    SchNetlist { components: move graph.components, nets: move nets }
+}
+
+/// Includes singletons and explicitly unconnected terminals. Pure graphical
+/// runs and virtual power symbols do not add components or physical nodes.
+pub fn extract_netlist(project: Project) -> SchNetlist fails { ResolveError, std.Overflow } {
+    let graph = Graph {}
+    for page in project.pages { connect_page(mut graph, page)? }
+    finish_netlist(move graph)
+}
+
+pub fn netlist(s: Schematic) -> SchNetlist fails { ResolveError, std.Overflow } {
+    let page = Page { file: "", path: child_path("", s.uuid), name_path: "", schematic: s.clone() }
+    let graph = Graph {}
+    connect_page(mut graph, page)?
+    finish_netlist(move graph)
+}

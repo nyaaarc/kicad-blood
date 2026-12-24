@@ -1,0 +1,224 @@
+namespace sch
+
+// Child id zero is reserved for the document root and never a true child.
+priv fn sub(d: sexpr.Document, id: u64, key: str) -> u64 {
+    d.find_child(id, key) ?? 0
+}
+
+priv fn head(d: sexpr.Document, id: u64) -> view str {
+    if d.node(id).kind == sexpr.Kind.List && id + 1 < d.node(id).after {
+        return d.raw(id + 1)
+    }
+    d.raw(id)
+}
+
+priv fn required(d: sexpr.Document, id: u64, pos: u64) -> u64 fails { std.Malformed } {
+    let .Some(child) = d.child(id, pos) else { fail std.Malformed { at: d.node(id).start } }
+    child
+}
+
+priv fn value(d: sexpr.Document, id: u64, pos: u64) -> str fails { std.Malformed } {
+    d.value(required(d, id, pos)?)?
+}
+
+priv fn field(d: sexpr.Document, id: u64, key: str) -> str fails { std.Malformed } {
+    let child = sub(d, id, key)
+    if child == 0 { return "" }
+    value(d, child, 1)?
+}
+
+priv fn integer(d: sexpr.Document, id: u64, key: str, fallback: i64) -> i64 fails { std.Malformed } {
+    let child = sub(d, id, key)
+    if child == 0 { return fallback }
+    let arg = required(d, child, 1)?
+    d.integer(arg) ?? fail std.Malformed { at: d.node(arg).start }
+}
+
+priv fn flag(d: sexpr.Document, id: u64, key: str, fallback: bool) -> bool fails { std.Malformed } {
+    let child = sub(d, id, key)
+    if child == 0 { return fallback }
+    if d.child(child, 1).is_none() { return true }
+    let v = value(d, child, 1)?
+    if v == "yes" { return true }
+    if v == "no" { return false }
+    fail std.Malformed { at: d.node(child).start }
+}
+
+priv fn nm(d: sexpr.Document, id: u64, pos: u64) -> i64 fails { std.Malformed } {
+    let arg = required(d, id, pos)?
+    d.nm(arg) ?? fail std.Malformed { at: d.node(arg).start }
+}
+
+priv fn point(d: sexpr.Document, id: u64) -> geom.Pt fails { std.Malformed } {
+    if id == 0 { fail std.Malformed { at: 0 } }
+    geom.Pt { x: nm(d, id, 1)?, y: nm(d, id, 2)? }
+}
+
+priv fn placement(d: sexpr.Document, id: u64) -> At fails { std.Malformed } {
+    let p = point(d, id)?
+    let angle = 0i64
+    if d.child(id, 3).is_some() {
+        let scaled = nm(d, id, 3)?
+        if scaled % geom.NM_PER_MM != 0 { fail std.Malformed { at: d.node(id).start } }
+        angle = scaled / geom.NM_PER_MM
+    }
+    At { point: p, angle }
+}
+
+priv fn items(d: sexpr.Document, id: u64, skip: u64) -> Vec<u64> {
+    let result = Vec.new<u64>()
+    let i = d.child(id, skip) ?? d.node(id).after
+    while i < d.node(id).after {
+        result.push(i)
+        i = d.node(i).after
+    }
+    move result
+}
+
+priv fn retain(mut out: str, d: sexpr.Document, id: u64) {
+    out.push(" ")
+    out.push(d.raw(id))
+}
+
+priv fn tail(d: sexpr.Document, id: u64, skip: u64) -> str {
+    let s = ""
+    for i in items(d, id, skip) { retain(mut s, d, i) }
+    move s
+}
+
+priv fn points(d: sexpr.Document, id: u64) -> Vec<geom.Pt> fails { std.Malformed } {
+    let pts = Vec.new<geom.Pt>()
+    let list = sub(d, id, "pts")
+    if list == 0 { fail std.Malformed { at: d.node(id).start } }
+    for i in items(d, list, 1) {
+        if d.has_head(i, "xy") { pts.push(point(d, i)?) }
+    }
+    move pts
+}
+
+priv fn read_property(d: sexpr.Document, id: u64) -> Property fails { std.Malformed } {
+    let p = Property { name: value(d, id, 1)?, value: value(d, id, 2)? }
+    for i in items(d, id, 3) {
+        if d.has_head(i, "at") { p.at = .Some(placement(d, i)?) }
+        else { retain(mut p.extra, d, i) }
+    }
+    move p
+}
+
+priv fn is_graphic(k: str) -> bool {
+    k == "rectangle" || k == "circle" || k == "arc" || k == "polyline" ||
+        k == "text" || k == "text_box" || k == "bezier"
+}
+
+priv fn read_graphic(d: sexpr.Document, id: u64) -> Graphic fails { std.Malformed } {
+    let g = Graphic { kind: head(d, id).to_owned() }
+    let skip = 1u64
+    if g.kind == "text" || g.kind == "text_box" {
+        g.text = value(d, id, 1)?
+        skip = 2
+    }
+    for i in items(d, id, skip) {
+        let k = head(d, i)
+        if k == "uuid" { g.uuid = value(d, i, 1)? }
+        else if k == "at" { g.at = .Some(placement(d, i)?) }
+        else if k == "start" { g.start = point(d, i)? }
+        else if k == "mid" { g.mid = point(d, i)? }
+        else if k == "end" { g.end = point(d, i)? }
+        else if k == "center" { g.center = point(d, i)? }
+        else if k == "radius" { g.radius = nm(d, i, 1)? }
+        else if k == "size" { g.size = .Some(point(d, i)?) }
+        else if k == "pts" { g.points = points(d, id)? }
+        else { retain(mut g.extra, d, i) }
+    }
+    move g
+}
+
+priv fn hidden(d: sexpr.Document, id: u64) -> bool fails { std.Malformed } {
+    if id == 0 { return false }
+    for i in items(d, id, 1) {
+        if d.raw(i) == "hide" { return true }
+    }
+    flag(d, id, "hide", false)?
+}
+
+priv fn read_pin(d: sexpr.Document, id: u64) -> SymbolPin fails { std.Malformed } {
+    let name = sub(d, id, "name")
+    let number = sub(d, id, "number")
+    let pin = SymbolPin {
+        electrical_type: value(d, id, 1)?, style: value(d, id, 2)?,
+        at: placement(d, sub(d, id, "at"))?, length: nm(d, sub(d, id, "length"), 1)?,
+        name: value(d, name, 1)?, number: value(d, number, 1)?, hidden: hidden(d, id)?,
+        name_extra: tail(d, name, 2), number_extra: tail(d, number, 2),
+    }
+    for i in items(d, id, 3) {
+        let k = head(d, i)
+        if k == "alternate" {
+            pin.alternates.push(AlternatePin {
+                name: value(d, i, 1)?, electrical_type: value(d, i, 2)?, style: value(d, i, 3)?,
+            })
+        } else if k != "at" && k != "length" && k != "hide" && k != "name" && k != "number" {
+            retain(mut pin.extra, d, i)
+        }
+    }
+    move pin
+}
+
+priv fn read_unit(d: sexpr.Document, id: u64) -> SymbolUnit fails { std.Malformed } {
+    let name = value(d, id, 1)?
+    let parts = name.split("_")
+    let n = parts.len()
+    if n < 3 { fail std.Malformed { at: d.node(id).start } }
+    let unit = std.num.parse_i64(parts[n - 2]) ?? fail std.Malformed { at: d.node(id).start }
+    let convert = std.num.parse_i64(parts[n - 1]) ?? fail std.Malformed { at: d.node(id).start }
+    let u = SymbolUnit { name: move name, unit, convert }
+    for i in items(d, id, 2) {
+        if d.has_head(i, "pin") { u.pins.push(read_pin(d, i)?) }
+        else if is_graphic(head(d, i)) { u.graphics.push(read_graphic(d, i)?) }
+        else { retain(mut u.extra, d, i) }
+    }
+    move u
+}
+
+priv fn definition(d: sexpr.Document, id: u64) -> SymbolDef fails { std.Malformed } {
+    let def = SymbolDef {
+        name: value(d, id, 1)?, extends: field(d, id, "extends")?,
+        power: sub(d, id, "power") != 0,
+        pin_names_hidden: hidden(d, sub(d, id, "pin_names"))?,
+        pin_numbers_hidden: hidden(d, sub(d, id, "pin_numbers"))?,
+        exclude_from_sim: flag(d, id, "exclude_from_sim", false)?,
+        in_bom: flag(d, id, "in_bom", true)?, on_board: flag(d, id, "on_board", true)?,
+    }
+    for i in items(d, id, 2) {
+        let k = head(d, i)
+        if k == "symbol" { def.units.push(read_unit(d, i)?) }
+        else if k == "property" { def.properties.push(read_property(d, i)?) }
+        else if k == "pin_names" {
+            let offset = sub(d, i, "offset")
+            if offset != 0 { def.pin_names_offset = .Some(nm(d, offset, 1)?) }
+        } else if k == "power" {
+            if d.child(i, 1).is_some() { def.power_scope = value(d, i, 1)? }
+        } else if k == "exclude_from_sim" || k == "in_bom" || k == "on_board" {
+            def.explicit_flags.push(k.to_owned())
+        } else if k != "extends" && k != "pin_numbers" {
+            retain(mut def.extra, d, i)
+        }
+    }
+    move def
+}
+
+pub fn parse_library(move source: str) -> SymbolLibrary fails { sexpr.SyntaxError, std.Malformed } {
+    let d = sexpr.parse(move source)?
+    if !d.has_head(0, "kicad_symbol_lib") { fail std.Malformed { at: 0 } }
+    let lib = SymbolLibrary {
+        version: integer(d, 0, "version", 0)?, generator: field(d, 0, "generator")?,
+        generator_version: field(d, 0, "generator_version")?,
+    }
+    for i in items(d, 0, 1) {
+        let k = head(d, i)
+        if k == "symbol" { lib.symbols.push(definition(d, i)?) }
+        else if k != "version" && k != "generator" && k != "generator_version" {
+            retain(mut lib.extra, d, i)
+        }
+    }
+    move lib
+}

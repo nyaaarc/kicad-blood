@@ -1,0 +1,130 @@
+namespace sch
+
+test "world terminal rotations and mirrors use the library Y axis" {
+    let sym = Symbol { lib_id: "A", uuid: "s", at: At { point: geom.Pt { x: 10, y: 20 } } }
+    let pin = SymbolPin {
+        electrical_type: "input", style: "line", number: "1", name: "IN", length: 50,
+        at: At { point: geom.Pt { x: 2, y: 3 }, angle: 90 },
+    }
+    assert pin_at(sym, pin)?.point == geom.Pt { x: 12, y: 17 }
+    sym.at.angle = 90
+    assert pin_at(sym, pin)?.point == geom.Pt { x: 7, y: 18 }
+    assert pin_at(sym, pin)?.angle == 180
+    sym.mirror = "x"
+    assert pin_at(sym, pin)?.point == geom.Pt { x: 7, y: 22 }
+    sym.mirror = "y"
+    assert pin_at(sym, pin)?.point == geom.Pt { x: 13, y: 18 }
+    assert pin_at(sym, pin)?.angle == 0
+    sym.mirror = ""
+    sym.at.angle = -90
+    assert pin_at(sym, pin)?.point == geom.Pt { x: 13, y: 22 }
+    sym.at.angle = 180
+    assert pin_at(sym, pin)?.point == geom.Pt { x: 8, y: 23 }
+    sym.at.angle = 45
+    let invalid: Option<At> = try pin_at(sym, pin)
+    assert invalid.is_none()
+}
+
+test "interior T junctions, coincident pins, isolated crossings and diagonals" {
+    let s = parse(r#"(kicad_sch (lib_symbols (symbol "P" (symbol "P_1_1"
+      (pin passive line (at 0 0 0) (length 1) (name "n") (number "1")))))
+      (wire (pts (xy 0 0) (xy 10 0))) (wire (pts (xy 5 -1) (xy 5 1)))
+      (wire (pts (xy 2 0) (xy 3 1) (xy 5 3)))
+      (symbol (lib_id P) (at 0 0) (property "Reference" "P1"))
+      (symbol (lib_id P) (at 4 2) (property "Reference" "P2"))
+      (symbol (lib_id P) (at 5 1) (property "Reference" "P3"))
+      (symbol (lib_id P) (at 5 1) (property "Reference" "P4"))
+      (symbol (lib_id P) (at 4 2.000001) (property "Reference" "P5"))
+      (no_connect (at 4 2.000001)) (label "A" (at 6 0))
+      (bus (pts (xy 0 0) (xy 5 1))))"#)?
+    let n = netlist(s)?
+    assert n.components.len() == 5 && n.nets.len() == 3
+    assert n.nets[0].name == "A" && n.nets[0].nodes.len() == 2
+    assert n.nets[1].nodes.len() == 2 && n.nets[2].nodes[0].no_connect
+    s.junctions.push(Marker { at: geom.Pt { x: 5000000, y: 0 } })
+    let joined = netlist(s)?
+    assert joined.nets.len() == 2 && joined.nets[0].nodes.len() == 4
+}
+
+test "common and alternate bodies select pins from inherited units" {
+    let s = parse(r#"(kicad_sch (uuid r) (lib_symbols
+      (symbol A (property "Value" "parent") (property "Footprint" "PKG")
+       (symbol A_0_0 (pin power_in line (at 0 0) (length 0) hide (name VCC) (number 1)))
+       (symbol A_1_1 (pin input line (at 0 1) (length 1) (name A) (number 2)))
+       (symbol A_2_1 (pin input line (at 0 2) (length 1) (name B) (number 3)))
+       (symbol A_2_2 (pin output inverted (at 0 2) (length 1) (name C) (number 4))))
+      (symbol B (extends A) (property "Value" "child")))
+      (symbol (lib_id B) (at 0 0) (unit 1) (convert 2) (dnp yes) (property "Reference" "U?")
+       (instances (project p (path "/r" (reference "U5") (unit 2))))))"#)?
+    let n = netlist(s)?
+    assert n.components.len() == 1 && n.nets.len() == 2
+    assert n.components[0].unit == 2 && n.components[0].value == "child"
+    assert n.components[0].footprint == "PKG" && n.components[0].dnp
+    assert property(n.components[0].fields, "Reference") == "U5"
+    assert n.nets[0].name == "VCC" && n.nets[1].nodes[0].pin_number == "4"
+}
+
+test "nested relative paths and repeated files isolate local labels and bridge explicit ports" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("top/sub")?
+        std.sys.write_text("top/root.kicad_sch", r#"(kicad_sch (uuid R)
+          (sheet (uuid A) (at 0 0) (size 1 1) (property "Sheetname" "first")
+            (property "Sheetfile" "sub/middle.kicad_sch") (pin "PORT" input (at 1 1)))
+          (sheet (uuid B) (at 2 2) (size 1 1) (property "Sheetname" "second")
+            (property "Sheetfile" "sub/middle.kicad_sch") (pin "PORT" input (at 2 2)))
+          (wire (pts (xy 1 1) (xy 2 2))) (label "shared" (at 1 1)))"#)?
+        std.sys.write_text("top/sub/middle.kicad_sch", r#"(kicad_sch (uuid M)
+          (hierarchical_label "PORT" (at 4 4))
+          (sheet (uuid C) (at 4 4) (size 1 1) (property "Sheetname" "leaf")
+            (property "Sheetfile" "../leaf.kicad_sch") (pin "EXT" input (at 4 4))))"#)?
+        std.sys.write_text("top/leaf.kicad_sch", r#"(kicad_sch (uuid L)
+          (lib_symbols (symbol P (symbol P_1_1
+           (pin input line (at 1 0) (length 0) (name A) (number 1))
+           (pin output line (at 2 0) (length 0) (name B) (number 2))
+           (pin input line (at 3 0) (length 0) (name C) (number 3)))))
+          (symbol (lib_id P) (at 0 0) (property "Reference" "R?")
+            (instances (project p (path "/R/A/C" (reference "R1") (unit 1))
+                                  (path "/R/B/C" (reference "R?") (unit 1)))))
+          (hierarchical_label "EXT" (at 1 0)) (label "private" (at 2 0))
+          (global_label "global" (at 3 0)))"#)?
+        let project = load_project("top/root.kicad_sch")?
+        assert project.pages.len() == 5
+        assert annotate_project(mut project) == 1
+        assert annotate_project(mut project) == 0
+        assert write(project.pages[3].schematic) == write(project.pages[4].schematic)
+        let saved = parse(write(project.pages[3].schematic))?
+        assert saved.symbols[0].reference("/R/A/C") == "R1"
+        assert saved.symbols[0].reference("/R/B/C") == "R2"
+        let flat = extract_netlist(project)?
+        assert flat.components.len() == 2
+        assert flat.components[0].reference == "R1" && flat.components[1].reference == "R2"
+        assert flat.nets.len() == 4
+        assert flat.nets[0].name == "shared" && flat.nets[0].nodes.len() == 2
+        assert flat.nets[1].qualified_name == "/first/leaf/private"
+        assert flat.nets[2].qualified_name == "global" && flat.nets[2].nodes.len() == 2
+        assert flat.nets[3].qualified_name == "/second/leaf/private"
+    }
+}
+
+test "fail cyclic hierarchy without recursing indefinitely" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a", r#"(kicad_sch (uuid R)
+            (sheet (uuid A) (at 1 2) (size 3 4) (property "Sheetfile" "a")))"#)?
+        let project: Option<Project> = try load_project("a")
+        assert project.is_none()
+    }
+}
+
+test "derived defaults and alternate pin assignments round trip" {
+    let s = parse(r#"(kicad_sch (lib_symbols
+      (symbol A (in_bom no) (on_board no) (symbol A_1_1
+        (pin input line (at 0 0) (length 0) (name GPIO) (number 1) (alternate "TX" output line))))
+      (symbol B (extends A) (in_bom yes)))
+      (symbol (lib_id B) (at 0 0) (property "Reference" "U1") (pin "1" (alternate "TX"))))"#)?
+    let r = parse(write(s))?
+    let def = resolve_definition(r.lib_symbols, "B")?
+    assert def.in_bom && !def.on_board
+    let flat = netlist(r)?
+    assert flat.nets[0].nodes[0].pin_name == "TX"
+    assert flat.nets[0].nodes[0].electrical_type == "output"
+}
