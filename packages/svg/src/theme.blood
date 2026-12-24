@@ -1,0 +1,88 @@
+namespace svg
+
+/// Painter's order is independent of the file order. Preserve order inside each layer.
+priv fn layers() -> Vec<Layer> {
+    [.Substrate, .BZone, .BCu, .FZone, .FCu, .BPad, .FPad, .Through, .Drill,
+     .BSilk, .FSilk, .EdgeCuts, .BCourtyard, .FCourtyard, .Ratsnest, .Drc,
+     .Border, .Body, .Symbol, .Wire, .Bus, .Junction, .Pin, .PinText, .NoConnect,
+     .Local, .Hierarchical, .Global, .Power, .Erc]
+}
+
+pub fn Layer.name(l: Layer) -> str {
+    match l {
+        .Substrate => "Substrate", .BZone => "B.Zone", .BCu => "B.Cu",
+        .FZone => "F.Zone", .FCu => "F.Cu", .BPad => "B.Pad", .FPad => "F.Pad",
+        .Through => "Through", .Drill => "Drill", .BSilk => "B.SilkS",
+        .FSilk => "F.SilkS", .EdgeCuts => "Edge.Cuts", .BCourtyard => "B.CrtYd",
+        .FCourtyard => "F.CrtYd", .Ratsnest => "Ratsnest", .Drc => "DRC",
+        .Border => "Border", .Body => "Body", .Symbol => "Symbol", .Wire => "Wire",
+        .Bus => "Bus", .Junction => "Junction", .Pin => "Pin", .PinText => "PinText",
+        .NoConnect => "NoConnect", .Local => "Local", .Hierarchical => "Hierarchical",
+        .Global => "Global", .Power => "Power", .Erc => "ERC"
+    }
+}
+
+pub fn Options.visible(o: Options, l: Layer) -> bool {
+    if o.hidden.contains(l) { return false }
+    if o.theme is .Fab { side, .. } {
+        return match l {
+            .BZone | .BCu | .BPad | .BSilk => side == .Bottom,
+            .FZone | .FCu | .FPad | .FSilk => side == .Top,
+            .BCourtyard | .FCourtyard | .Ratsnest | .Drc => false,
+            _ => true
+        }
+    }
+    l != .Substrate || o.theme == .DefaultDark
+}
+
+pub fn Theme.mirrored(t: Theme) -> bool {
+    t is .Fab { side: .Bottom, .. }
+}
+
+/// RGB packed as 0xRRGGBB.
+pub fn Theme.background(t: Theme) -> u32 {
+    match t {
+        .DefaultDark => 0x1d2027, .Classic => 0x000000,
+        .Print => 0xffffff, .Fab { .. } => 0x20242b
+    }
+}
+
+priv fn mask_colors(mask: Mask) -> (u32, u32) {
+    match mask {
+        .Green => (0x105634, 0x218351), .Black => (0x141419, 0x34343b),
+        .Blue => (0x103678, 0x205aa4), .Red => (0x801521, 0xb8313c),
+        .White => (0xd9d9d1, 0xb6bab1)
+    }
+}
+
+pub fn Theme.color(t: Theme, l: Layer) -> u32 {
+    if l == .Drill { return t.background() }
+    if t == .Print { return if l == .Body { 0xffffff } else { 0 } }
+    if t is .Fab { mask, finish, .. } {
+        let colors = mask_colors(mask)
+        return match l {
+            .Substrate => colors.0,
+            .BCu | .FCu | .BZone | .FZone => colors.1,
+            .BPad | .FPad | .Through => if finish == .Enig { 0xe9bf62 } else { 0xc9ced1 },
+            .EdgeCuts => 0xb49e70,
+            _ => 0xffffff
+        }
+    }
+    let classic = t == .Classic
+    match l {
+        .Substrate => 0x272b32,
+        .FCu | .FPad => if classic { 0xff0000 } else { 0xc83434 },
+        .FZone => if classic { 0xa00000 } else { 0x852f34 },
+        .BCu | .BPad => if classic { 0x0000ff } else { 0x4d7fc4 },
+        .BZone => if classic { 0x0000a0 } else { 0x375378 },
+        .Through => if classic { 0xffff00 } else { 0xc3b581 },
+        .Drill => t.background(),
+        .BSilk => 0xe276df, .FSilk => 0xf2f2f2, .EdgeCuts => 0xd0d200,
+        .BCourtyard => 0x369494, .FCourtyard => 0xc2368b, .Ratsnest => 0x94d0eb,
+        .Drc | .Erc => 0xff633f,
+        .Border | .Symbol | .Pin | .Global | .Power => 0xf08080,
+        .Body => 0x484333, .Wire | .Junction => 0x63d88c,
+        .Bus | .NoConnect => 0x729dff, .PinText | .Hierarchical => 0x60ced1,
+        .Local => 0xf3f3f3
+    }
+}

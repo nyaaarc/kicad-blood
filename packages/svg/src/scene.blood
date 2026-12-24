@@ -1,0 +1,155 @@
+namespace svg
+
+/// Coordinates and widths are nanometres, +Y down. Angles are clockwise degrees.
+@derive(Copy, Eq)
+pub struct Point { pub x: i64, pub y: i64 }
+
+pub fn point(x: i64, y: i64) -> Point { Point { x, y } }
+
+@derive(Copy, Eq)
+pub enum Layer {
+    Substrate, BZone, BCu, FZone, FCu, BPad, FPad, Through, Drill,
+    BSilk, FSilk, EdgeCuts, BCourtyard, FCourtyard, Ratsnest, Drc,
+    Border, Body, Symbol, Wire, Bus, Junction, Pin, PinText, NoConnect,
+    Local, Hierarchical, Global, Power, Erc
+}
+
+@derive(Copy, Eq)
+pub enum Side { Top, Bottom }
+
+@derive(Copy, Eq)
+pub enum Mask { Green, Black, Blue, Red, White }
+
+@derive(Copy, Eq)
+pub enum Finish { Enig, Hasl }
+
+@derive(Copy, Eq)
+pub enum Theme {
+    DefaultDark, Classic, Print,
+    Fab { side: Side, mask: Mask, finish: Finish }
+}
+
+pub struct Options {
+    pub theme: Theme = .DefaultDark,
+    pub margin: i64 = 1000000,
+    pub hidden: Vec<Layer> = []
+}
+
+@derive(Copy)
+pub enum PadShape { Circle, Rect, Oval, RoundRect { radius: i64 } }
+
+pub struct Pad {
+    pub center: Point,
+    pub width: i64,
+    pub height: i64,
+    pub shape: PadShape = .Rect,
+    pub rotation: f64 = 0.0,
+    pub drill: i64 = 0,
+    pub side: Side = .Top
+}
+
+@derive(Copy)
+pub struct Arc {
+    pub center: Point,
+    pub radius: i64,
+    pub start: f64,
+    pub sweep: f64,
+    pub width: i64
+}
+
+@derive(Copy)
+pub struct BoxShape {
+    pub center: Point, pub width: i64, pub height: i64,
+    pub radius: i64 = 0, pub rotation: f64 = 0.0,
+    /// A positive stroke draws an outline instead of a solid shape.
+    pub stroke: i64 = 0
+}
+
+pub enum Shape {
+    Line { a: Point, b: Point, width: i64 },
+    Circle { center: Point, radius: i64, stroke: i64 },
+    Box(BoxShape), Arc(Arc),
+    Polygon { rings: Vec<Vec<Point>> },
+    Text { at: Point, value: str, height: i64, rotation: f64 }
+}
+
+pub struct Item { pub layer: Layer, pub shape: Shape }
+pub struct Scene { pub items: Vec<Item> = [] }
+
+pub fn Scene.add(mut s: Scene, layer: Layer, move shape: Shape) {
+    s.items.push(Item { layer, shape: move shape })
+}
+
+pub fn Scene.line(mut s: Scene, layer: Layer, a: Point, b: Point, width: i64) {
+    if width > 0 { s.add(layer, .Line { a, b, width }) }
+}
+
+pub fn Scene.polyline(mut s: Scene, layer: Layer, points: [Point], width: i64, closed: bool) {
+    if points.len() < 2 { return }
+    for i in 1..points.len() { s.line(layer, points[i - 1], points[i], width) }
+    if closed { s.line(layer, points[points.len() - 1], points[0], width) }
+}
+
+/// First ring is the perimeter. Additional rings cut slots and islands by even-odd parity.
+pub fn Scene.outline(mut s: Scene, move rings: Vec<Vec<Point>>, width: i64) {
+    for ring in rings { s.polyline(.EdgeCuts, ring, width, true) }
+    s.add(.Substrate, .Polygon { rings: move rings })
+}
+
+pub fn Scene.zone(mut s: Scene, side: Side, move rings: Vec<Vec<Point>>) {
+    s.add(if side == .Top { .FZone } else { .BZone }, .Polygon { rings: move rings })
+}
+
+pub fn Scene.track(mut s: Scene, side: Side, a: Point, b: Point, width: i64) {
+    s.line(if side == .Top { .FCu } else { .BCu }, a, b, width)
+}
+
+pub fn Scene.arc(mut s: Scene, layer: Layer, arc: Arc) {
+    if arc.radius > 0 && arc.width > 0 && arc.sweep != 0.0 { s.add(layer, .Arc(arc)) }
+}
+
+pub fn Scene.circle(mut s: Scene, layer: Layer, center: Point, radius: i64, stroke: i64) {
+    if radius > 0 { s.add(layer, .Circle { center, radius, stroke }) }
+}
+
+pub fn Scene.rect(mut s: Scene, layer: Layer, box: BoxShape) {
+    if box.width > 0 && box.height > 0 {
+        let radius = std.num.clamp(box.radius, 0, std.num.min(box.width, box.height) / 2)
+        s.add(layer, .Box(BoxShape { radius, ..box }))
+    }
+}
+
+pub fn Scene.via(mut s: Scene, center: Point, diameter: i64, drill: i64) {
+    s.circle(.Through, center, diameter / 2, 0)
+    s.circle(.Drill, center, drill / 2, 0)
+}
+
+pub fn Scene.pad(mut s: Scene, p: Pad) {
+    let layer: Layer = if p.drill > 0 { .Through } else if p.side == .Top { .FPad } else { .BPad }
+    if p.shape is .Circle {
+        s.circle(layer, p.center, p.width / 2, 0)
+    } else {
+        let radius = match p.shape {
+            .Oval => std.num.min(p.width, p.height) / 2,
+            .RoundRect(r) => r,
+            .Circle | .Rect => 0i64
+        }
+        s.rect(layer, BoxShape { center: p.center, width: p.width, height: p.height, radius, rotation: p.rotation })
+    }
+    s.circle(.Drill, p.center, p.drill / 2, 0)
+}
+
+/// Text starts at its upper left corner, including when rotated.
+pub fn Scene.text(mut s: Scene, layer: Layer, at: Point, value: str, height: i64, rotation: f64) {
+    if height > 0 && !value.is_empty() {
+        s.add(layer, .Text { at, value: value.clone(), height, rotation })
+    }
+}
+
+pub fn Scene.marker(mut s: Scene, layer: Layer, at: Point, size: i64) {
+    let r = size / 2
+    let w = std.num.max(size / 10, 1)
+    s.polyline(layer, [point(at.x, at.y - r), point(at.x + r, at.y + r), point(at.x - r, at.y + r)], w, true)
+    s.line(layer, point(at.x, at.y - r / 3), at, w)
+    s.circle(layer, point(at.x, at.y + r / 2), w / 2, 0)
+}

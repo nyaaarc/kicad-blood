@@ -1,0 +1,106 @@
+namespace svg
+
+@derive(Copy, Eq)
+pub struct ViewBox { pub x: i64, pub y: i64, pub width: i64, pub height: i64 }
+
+@derive(Copy)
+priv struct Bounds {
+    left: i64 = 0, top: i64 = 0, right: i64 = 0, bottom: i64 = 0, empty: bool = true
+}
+
+priv fn Bounds.include(mut b: Bounds, p: Point, dx: i64, dy: i64) {
+    if b.empty {
+        b.left = p.x - dx
+        b.right = p.x + dx
+        b.top = p.y - dy
+        b.bottom = p.y + dy
+        b.empty = false
+    } else {
+        b.left = std.num.min(b.left, p.x - dx)
+        b.right = std.num.max(b.right, p.x + dx)
+        b.top = std.num.min(b.top, p.y - dy)
+        b.bottom = std.num.max(b.bottom, p.y + dy)
+    }
+}
+
+priv fn text_width(value: str, height: i64) -> i64 {
+    let count = 0i64
+    for _ in value.chars() { count += 1 }
+    (count * 6 * height + 6) / 7
+}
+
+priv fn trig(degrees: f64) -> (f64, f64) {
+    let angle = std.f64.rem_euclid(degrees, 360.0)
+    if angle == 0.0 { return (0.0, 1.0) }
+    if angle == 90.0 { return (1.0, 0.0) }
+    if angle == 180.0 { return (0.0, -1.0) }
+    if angle == 270.0 { return (-1.0, 0.0) }
+    std.f64.sin_cos(angle * std.f64.PI / 180.0)
+}
+
+priv fn arc_point(a: Arc, degrees: f64) -> Point {
+    let (sn, cs) = trig(degrees)
+    point(a.center.x + std.f64.round(a.radius.to_f64() * cs).to_i64(),
+          a.center.y + std.f64.round(a.radius.to_f64() * sn).to_i64())
+}
+
+priv fn Bounds.add(mut b: Bounds, shape: Shape) {
+    match shape {
+        .Line { a, b: end, width } => {
+            let r = (width + 1) / 2
+            b.include(a, r, r)
+            b.include(end, r, r)
+        },
+        .Circle { center, radius, stroke } => {
+            let r = radius + (stroke + 1) / 2
+            b.include(center, r, r)
+        },
+        .Box(rect) => {
+            let (sn, cs) = trig(rect.rotation)
+            let x = rect.width.to_f64() / 2.0 - rect.radius.to_f64()
+            let y = rect.height.to_f64() / 2.0 - rect.radius.to_f64()
+            let r = rect.radius.to_f64() + rect.stroke.to_f64() / 2.0
+            b.include(rect.center, std.f64.ceil(x * cs.abs() + y * sn.abs() + r).to_i64(),
+                                  std.f64.ceil(x * sn.abs() + y * cs.abs() + r).to_i64())
+        },
+        .Arc(a) => {
+            let r = (a.width + 1) / 2
+            b.include(arc_point(a, a.start), r, r)
+            b.include(arc_point(a, a.start + a.sweep), r, r)
+            for i in 0..4 {
+                let angle = i.to_f64() * 90.0
+                let delta = if a.sweep < 0.0 { a.start - angle } else { angle - a.start }
+                if std.f64.rem_euclid(delta, 360.0) <= a.sweep.abs() {
+                    b.include(arc_point(a, angle), r, r)
+                }
+            }
+        },
+        .Polygon { rings } => {
+            for ring in rings {
+                if ring.len() >= 3 { for p in ring { b.include(p, 0, 0) } }
+            }
+        },
+        .Text { at, value, height, rotation } => {
+            let (sn, cs) = trig(rotation)
+            let w = text_width(value, height).to_f64()
+            for x in [0.0f64, w] {
+                for y in [0.0f64, height.to_f64()] {
+                    let dx = x * cs - y * sn
+                    let dy = x * sn + y * cs
+                    b.include(point(at.x + dx.floor().to_i64(), at.y + dy.floor().to_i64()), 0, 0)
+                    b.include(point(at.x + dx.ceil().to_i64(), at.y + dy.ceil().to_i64()), 0, 0)
+                }
+            }
+        }
+    }
+}
+
+pub fn Scene.view_box(s: Scene, options: Options) -> ViewBox {
+    let b = Bounds {}
+    for item in s.items {
+        if options.visible(item.layer) { b.add(item.shape) }
+    }
+    let m = std.num.max(0, options.margin)
+    ViewBox { x: b.left - m, y: b.top - m, width: std.num.max(1, b.right - b.left) + m * 2,
+              height: std.num.max(1, b.bottom - b.top) + m * 2 }
+}

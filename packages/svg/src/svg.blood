@@ -1,0 +1,98 @@
+namespace svg
+
+/// Escape element or attribute content and replace characters illegal in XML 1.0.
+pub fn escape(value: str) -> str {
+    let out = ""
+    for c in value.chars() {
+        match c {
+            38 => out.push("&amp;"), 60 => out.push("&lt;"), 62 => out.push("&gt;"),
+            34 => out.push("&quot;"), 39 => out.push("&apos;"),
+            _ => {
+                if (c < 32 && c != 9 && c != 10 && c != 13) || c == 65534 || c == 65535 {
+                    out.push("�")
+                } else { std.text.push_char(mut out, c) }
+            }
+        }
+    }
+    out
+}
+
+priv fn hex(rgb: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for i in 0..6 {
+        let index = ((rgb >> ((5 - i) * 4).to_u32()) & 15).to_u64()
+        out.push(digits[index..index + 1])
+    }
+    out
+}
+
+priv fn paint(stroke: i64) -> str {
+    if stroke > 0 { "fill=\"none\" stroke=\"currentColor\" stroke-width=\"$stroke\"" }
+    else { "fill=\"currentColor\"" }
+}
+
+priv fn emit_arc(mut out: str, a: Arc) {
+    let r = a.radius
+    let start = arc_point(a, a.start)
+    let end = arc_point(a, a.start + a.sweep)
+    let large = if a.sweep.abs() > 180.0 { 1i64 } else { 0i64 }
+    let sweep = if a.sweep < 0.0 { 0i64 } else { 1i64 }
+    if a.sweep.abs() >= 360.0 {
+        out.push("<circle cx=\"${a.center.x}\" cy=\"${a.center.y}\" r=\"$r\" ${paint(a.width)}/>\n")
+    } else {
+        out.push("<path d=\"M${start.x} ${start.y} A$r $r 0 $large $sweep ${end.x} ${end.y}\" ${paint(a.width)}/>\n")
+    }
+}
+
+priv fn emit_shape(mut out: str, shape: Shape) {
+    match shape {
+        .Line { a, b, width } => out.push("<line x1=\"${a.x}\" y1=\"${a.y}\" x2=\"${b.x}\" y2=\"${b.y}\" ${paint(width)}/>\n"),
+        .Arc(a) => emit_arc(mut out, a),
+        .Circle { center, radius, stroke } => out.push("<circle cx=\"${center.x}\" cy=\"${center.y}\" r=\"$radius\" ${paint(stroke)}/>\n"),
+        .Box(b) => {
+            out.push("<rect transform=\"translate(${b.center.x} ${b.center.y}) rotate(${b.rotation})\" ")
+            out.push("x=\"${-b.width.to_f64() / 2.0}\" y=\"${-b.height.to_f64() / 2.0}\" width=\"${b.width}\" height=\"${b.height}\" rx=\"${b.radius}\" ${paint(b.stroke)}/>\n")
+        },
+        .Polygon { rings } => {
+            out.push("<path fill=\"currentColor\" fill-rule=\"evenodd\" d=\"")
+            for ring in rings {
+                if ring.len() < 3 { continue }
+                out.push("M")
+                for p in ring { out.push("${p.x} ${p.y} ") }
+                out.push("Z")
+            }
+            out.push("\"/>\n")
+        },
+        .Text { at, value, height, rotation } => {
+            out.push("<text transform=\"translate(${at.x} ${at.y}) rotate($rotation)\" fill=\"currentColor\" ")
+            out.push("font-family=\"monospace\" font-size=\"$height\" dominant-baseline=\"text-before-edge\" textLength=\"${text_width(value, height)}\" lengthAdjust=\"spacingAndGlyphs\" xml:space=\"preserve\">${escape(value)}</text>\n")
+        }
+    }
+}
+
+/// Standalone SVG, using nanometre user units and physical millimetre dimensions.
+pub fn render_svg(scene: Scene, options: Options) -> str {
+    let v = scene.view_box(options)
+    let w = v.width.to_f64() / 1000000.0
+    let h = v.height.to_f64() / 1000000.0
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}mm\" height=\"${h}mm\" viewBox=\"${v.x} ${v.y} ${v.width} ${v.height}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n"
+    out.push("<rect x=\"${v.x}\" y=\"${v.y}\" width=\"${v.width}\" height=\"${v.height}\" fill=\"${hex(options.theme.background())}\"/>\n")
+    if options.theme.mirrored() { out.push("<g transform=\"translate(${v.x * 2 + v.width} 0) scale(-1 1)\">\n") }
+    for layer in layers() {
+        if !options.visible(layer) { continue }
+        let opened = false
+        for item in scene.items {
+            if item.layer != layer { continue }
+            if !opened {
+                out.push("<g id=\"${layer.name()}\" color=\"${hex(options.theme.color(layer))}\">\n")
+                opened = true
+            }
+            emit_shape(mut out, item.shape)
+        }
+        if opened { out.push("</g>\n") }
+    }
+    if options.theme.mirrored() { out.push("</g>\n") }
+    out.push("</svg>\n")
+    out
+}

@@ -1,0 +1,36 @@
+namespace svg
+
+priv fn chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_bytes(std.bytes.of_str(kind))
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}
+
+/// Encode straight RGBA using one zlib stream and the PNG "None" scanline filter.
+pub fn encode_png(frame: Frame) -> Vec<u8> fails { InvalidSize } {
+    if frame.width == 0 || frame.height == 0 || frame.width > 67108864 / frame.height ||
+        frame.pixels.len() != frame.width * frame.height { fail InvalidSize {} }
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let header = Vec.with_capacity<u8>(13)
+    header.push_u32_be(frame.width.to_u32())
+    header.push_u32_be(frame.height.to_u32())
+    header.push_bytes([8, 6, 0, 0, 0])
+    chunk(mut out, "IHDR", header)
+    let raw = Vec.with_capacity<u8>(frame.pixels.len() * 4 + frame.height)
+    for y in 0..frame.height {
+        raw.push(0)
+        let start = y * frame.width
+        for x in 0..frame.width { raw.push_u32_be(frame.pixels[start + x]) }
+    }
+    let stream = std.compress.deflate.deflate_zlib_level(raw, 1)
+    chunk(mut out, "IDAT", stream)
+    chunk(mut out, "IEND", [])
+    out
+}
+
+pub fn render_png(scene: Scene, options: Options, width: u64, height: u64) -> Vec<u8> fails { InvalidSize } {
+    encode_png(rasterize(scene, options, width, height)?)?
+}

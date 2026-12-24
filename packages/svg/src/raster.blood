@@ -1,0 +1,196 @@
+namespace svg
+
+/// Row-major RGBA pixels packed as 0xRRGGBBAA. Origin is the top left.
+pub struct Frame {
+    pub width: u64, pub height: u64, pub pixels: Vec<u32>
+}
+
+pub fn Frame.pixel(f: Frame, x: u64, y: u64) -> u32 {
+    assert x < f.width && y < f.height
+    f.pixels[y * f.width + x]
+}
+
+@derive(Copy)
+priv struct XY { x: f64, y: f64 }
+
+@derive(Copy)
+priv struct Camera {
+    origin: Point, scale: f64, left: f64, top: f64, mirror: bool
+}
+
+priv fn Camera.project(c: Camera, p: Point) -> XY {
+    XY { x: (p.x - c.origin.x).to_f64() * c.scale + c.left,
+         y: (p.y - c.origin.y).to_f64() * c.scale + c.top }
+}
+
+priv fn Camera.stroke(c: Camera, width: i64) -> f64 {
+    std.f64.max(1.0, width.to_f64() * c.scale)
+}
+
+priv fn limit(v: f64, size: u64) -> u64 { std.num.min(v.to_u64(), size) }
+
+priv fn put(mut f: Frame, x: u64, y: u64, color: u32, mirror: bool) {
+    let column = if mirror { f.width - 1 - x } else { x }
+    f.pixels[y * f.width + column] = color
+}
+
+/// Restrict each row to the segment within one stroke radius, even for long diagonals.
+priv fn capsule(mut f: Frame, a: XY, b: XY, radius: f64, color: u32, mirror: bool) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    let inv = if len2 > 0.0 { 1.0 / len2 } else { 0.0 }
+    let y0 = limit(std.f64.min(a.y, b.y) - radius, f.height)
+    let y1 = limit((std.f64.max(a.y, b.y) + radius).ceil(), f.height)
+    for y in y0..y1 {
+        let py = y.to_f64() + 0.5 - a.y
+        let left = a.x
+        let right = b.x
+        if dy != 0.0 {
+            left = a.x + dx * std.f64.clamp((py - radius) / dy, 0.0, 1.0)
+            right = a.x + dx * std.f64.clamp((py + radius) / dy, 0.0, 1.0)
+        }
+        let x0 = limit(std.f64.min(left, right) - radius, f.width)
+        let x1 = limit((std.f64.max(left, right) + radius).ceil(), f.width)
+        for x in x0..x1 {
+            let px = x.to_f64() + 0.5 - a.x
+            let t = std.f64.clamp((px * dx + py * dy) * inv, 0.0, 1.0)
+            let rx = px - t * dx
+            let ry = py - t * dy
+            if rx * rx + ry * ry <= radius * radius { put(mut f, x, y, color, mirror) }
+        }
+    }
+}
+
+priv fn disk(mut f: Frame, center: XY, radius: f64, stroke: f64, color: u32, mirror: bool) {
+    let outer = radius + stroke / 2.0
+    let inner = if stroke > 0.0 { std.f64.max(0.0, radius - stroke / 2.0) } else { 0.0 }
+    let x0 = limit(center.x - outer, f.width)
+    let x1 = limit((center.x + outer).ceil(), f.width)
+    for y in limit(center.y - outer, f.height)..limit((center.y + outer).ceil(), f.height) {
+        let dy = y.to_f64() + 0.5 - center.y
+        for x in x0..x1 {
+            let dx = x.to_f64() + 0.5 - center.x
+            let d2 = dx * dx + dy * dy
+            if d2 <= outer * outer && d2 >= inner * inner { put(mut f, x, y, color, mirror) }
+        }
+    }
+}
+
+/// Inverse rotation followed by the signed distance to a rounded rectangle.
+priv fn rounded(mut f: Frame, c: Camera, b: BoxShape, color: u32) {
+    let center = c.project(b.center)
+    let (sn, cs) = trig(b.rotation)
+    let half = if b.stroke > 0 { c.stroke(b.stroke) / 2.0 } else { 0.0 }
+    let w = b.width.to_f64() * c.scale / 2.0
+    let h = b.height.to_f64() * c.scale / 2.0
+    let r = b.radius.to_f64() * c.scale
+    let dx = w * cs.abs() + h * sn.abs() + half
+    let dy = w * sn.abs() + h * cs.abs() + half
+    let x0 = limit(center.x - dx, f.width)
+    let x1 = limit((center.x + dx).ceil(), f.width)
+    for y in limit(center.y - dy, f.height)..limit((center.y + dy).ceil(), f.height) {
+        let py = y.to_f64() + 0.5 - center.y
+        for x in x0..x1 {
+            let px = x.to_f64() + 0.5 - center.x
+            let qx = (px * cs + py * sn).abs() - w + r
+            let qy = (py * cs - px * sn).abs() - h + r
+            let ux = std.f64.max(0.0, qx)
+            let uy = std.f64.max(0.0, qy)
+            let d = (ux * ux + uy * uy).sqrt() + std.f64.min(0.0, std.f64.max(qx, qy)) - r
+            if d <= half && (half == 0.0 || d >= -half) { put(mut f, x, y, color, c.mirror) }
+        }
+    }
+}
+
+priv fn stroke_arc(mut f: Frame, c: Camera, arc: Arc, color: u32) {
+    let radius = arc.radius.to_f64() * c.scale
+    let width = c.stroke(arc.width)
+    let center = c.project(arc.center)
+    if arc.sweep.abs() >= 360.0 {
+        disk(mut f, center, radius, width, color, c.mirror)
+        return
+    }
+    // Limit chord sagitta to 1/8 pixel. Round joins also give round end caps.
+    let steps = std.num.max(1, (arc.sweep.abs() * std.f64.PI / 180.0 * radius.sqrt()).ceil().to_u64())
+    let prev = c.project(arc_point(arc, arc.start))
+    for i in 1..=steps {
+        let (sn, cs) = trig(arc.start + arc.sweep * i.to_f64() / steps.to_f64())
+        let next = XY { x: center.x + cs * radius, y: center.y + sn * radius }
+        capsule(mut f, prev, next, width / 2.0, color, c.mirror)
+        prev = next
+    }
+}
+
+@derive(Copy)
+priv struct Edge { a: XY, b: XY }
+
+/// Half-open edge intersections at pixel centers give even-odd fill for all rings together.
+priv fn polygon(mut f: Frame, c: Camera, rings: [Vec<Point>], color: u32) {
+    let edges: Vec<Edge> = []
+    let y0 = f.height
+    let y1 = 0u64
+    for ring in rings {
+        if ring.len() < 3 { continue }
+        let a = c.project(ring[ring.len() - 1])
+        for p in ring {
+            let b = c.project(p)
+            if a.y != b.y { edges.push(Edge { a, b }) }
+            y0 = std.num.min(y0, limit(b.y, f.height))
+            y1 = std.num.max(y1, limit(b.y.ceil(), f.height))
+            a = b
+        }
+    }
+    let xs: Vec<u64> = []
+    for y in y0..y1 {
+        xs.clear()
+        let py = y.to_f64() + 0.5
+        for e in edges {
+            if (e.a.y > py) != (e.b.y > py) {
+                let x = e.a.x + (py - e.a.y) * (e.b.x - e.a.x) / (e.b.y - e.a.y)
+                xs.push(limit((x - 0.5).ceil(), f.width))
+            }
+        }
+        xs.sort()
+        for i in 0..xs.len() / 2 {
+            for x in xs[i * 2]..xs[i * 2 + 1] { put(mut f, x, y, color, c.mirror) }
+        }
+    }
+}
+
+priv fn draw(mut f: Frame, c: Camera, shape: Shape, color: u32) {
+    match shape {
+        .Line { a, b, width } => capsule(mut f, c.project(a), c.project(b), c.stroke(width) / 2.0, color, c.mirror),
+        .Arc(a) => stroke_arc(mut f, c, a, color),
+        .Circle { center, radius, stroke } => {
+            let pen = if stroke > 0 { c.stroke(stroke) } else { 0.0 }
+            disk(mut f, c.project(center), radius.to_f64() * c.scale, pen, color, c.mirror)
+        },
+        .Box(b) => rounded(mut f, c, b, color),
+        .Polygon { rings } => polygon(mut f, c, rings, color),
+        .Text { at, value, height, rotation } => bitmap(mut f, c.project(at), value, height.to_f64() * c.scale, rotation, color, c.mirror)
+    }
+}
+
+@derive(Copy)
+pub struct InvalidSize {}
+
+/// Match SVG preserveAspectRatio="xMidYMid meet". Cap allocation at 64 megapixels.
+pub fn rasterize(scene: Scene, options: Options, width: u64, height: u64) -> Frame fails { InvalidSize } {
+    if width == 0 || height == 0 || width > 67108864 / height { fail InvalidSize {} }
+    let bg = (options.theme.background() << 8) | 255
+    let f = Frame { width, height, pixels: Vec.filled(width * height, bg) }
+    let v = scene.view_box(options)
+    let scale = std.f64.min(width.to_f64() / v.width.to_f64(), height.to_f64() / v.height.to_f64())
+    let c = Camera { origin: point(v.x, v.y), scale, mirror: options.theme.mirrored(),
+        left: (width.to_f64() - v.width.to_f64() * scale) / 2.0,
+        top: (height.to_f64() - v.height.to_f64() * scale) / 2.0 }
+    for layer in layers() {
+        if !options.visible(layer) { continue }
+        let color = (options.theme.color(layer) << 8) | 255
+        for item in scene.items {
+            if item.layer == layer { draw(mut f, c, item.shape, color) }
+        }
+    }
+    f
+}

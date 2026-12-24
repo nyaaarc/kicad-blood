@@ -1,0 +1,133 @@
+namespace svg
+
+priv fn square(x: i64, y: i64, size: i64) -> Vec<Point> {
+    [point(x, y), point(x + size, y), point(x + size, y + size), point(x, y + size)]
+}
+
+priv fn sample_board() -> Scene {
+    let s = Scene {}
+    s.outline([square(0, 0, 10000000)], 100000)
+    s.via(point(8000000, 8000000), 2000000, 1000000)
+    s.pad(Pad { center: point(2000000, 8000000), width: 3000000, height: 1000000,
+                rotation: 90.0, shape: .RoundRect { radius: 300000 } })
+    s.track(.Top, point(1000000, 2000000), point(8000000, 2000000), 500000)
+    s.track(.Bottom, point(2000000, 3000000), point(9000000, 3000000), 500000)
+    s.zone(.Top, [square(3500000, 3500000, 3000000), square(4500000, 4500000, 1000000)])
+    s
+}
+
+test "viewBox includes stroke radius and margin and respects visibility" {
+    let s = Scene {}
+    s.track(.Top, point(-2000000, 3000000), point(8000000, 3000000), 300000)
+    s.line(.Ratsnest, point(0, 0), point(9000000, 9000000), 20000)
+    let o = Options { margin: 100000, hidden: [.Ratsnest] }
+    assert s.view_box(o) == ViewBox { x: -2250000, y: 2750000, width: 10500000, height: 500000 }
+    let doc = render_svg(s, o)
+    assert doc.contains("viewBox=\"-2250000 2750000 10500000 500000\"")
+    assert !doc.contains("Ratsnest")
+    assert doc.contains("stroke-linecap=\"round\"")
+    assert doc.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert doc.ends_with("</svg>\n")
+}
+
+test "board layers are stable and themes change colors and visibility" {
+    let s = sample_board()
+    let doc = render_svg(s, Options {})
+    assert doc == render_svg(s, Options {})
+    assert doc.find("B.Cu")? < doc.find("F.Cu")?
+    assert doc.find("F.Zone")? < doc.find("F.Cu")?
+    assert doc.find("F.Cu")? < doc.find("F.Pad")?
+    assert doc.find("Through")? < doc.find("Drill")?
+    assert doc.contains("fill-rule=\"evenodd\"")
+    assert doc.contains("Edge.Cuts")
+    assert doc.contains("#c83434")
+    assert render_svg(s, Options { theme: .Classic }).contains("#ff0000")
+    let print = render_svg(s, Options { theme: .Print })
+    assert print.contains("#ffffff") && print.contains("#000000") && !print.contains("#c83434")
+    let bottom = render_svg(s, Options { theme: .Fab { side: .Bottom, mask: .Blue, finish: .Hasl } })
+    assert bottom.contains("scale(-1 1)") && bottom.contains("B.Cu") && !bottom.contains("F.Cu")
+    assert bottom.contains("#c9ced1") && bottom.contains("#103678")
+    let top = render_svg(s, Options { theme: .Fab { side: .Top, mask: .Green, finish: .Enig } })
+    assert !top.contains("B.Cu") && top.contains("F.Cu") && top.contains("#e9bf62")
+}
+
+test "negative arc sweeps and rounded corners fit tightly" {
+    let s = Scene {}
+    s.arc(.FSilk, Arc { center: point(100, 200), radius: 100, start: 90.0, sweep: -90.0, width: 10 })
+    assert s.view_box(Options { margin: 0 }) == ViewBox { x: 95, y: 195, width: 110, height: 110 }
+    assert render_svg(s, Options {}).contains("M100 300 A100 100 0 0 0 200 200")
+    let pad = Scene {}
+    pad.pad(Pad { center: point(0, 0), width: 800, height: 200, rotation: 90.0, shape: .Oval })
+    assert pad.view_box(Options { margin: 0 }) == ViewBox { x: -100, y: -400, width: 200, height: 800 }
+}
+
+priv fn sample_sheet() -> Scene {
+    let s = sheet(100000000, 80000000, "A&B <R> \"' Ω", "1")
+    let a = point(15000000, 20000000)
+    let b = point(35000000, 20000000)
+    s.wire(a, b)
+    s.bus(a, point(15000000, 50000000))
+    s.junction(a)
+    s.no_connect(point(60000000, 20000000))
+    s.symbol(point(50000000, 20000000), 20000000, 15000000)
+    s.pin(b, point(40000000, 20000000), "1", "VIN", 1500000)
+    s.circle(.Symbol, point(52000000, 20000000), 1000000, 200000)
+    s.arc(.Symbol, Arc { center: point(52000000, 20000000), radius: 2000000, start: 0.0, sweep: 225.0, width: 100000 })
+    s.label(.Power, a, "VCC", 1500000)
+    s.label(.Local, point(21000000, 20000000), "IN", 1500000)
+    s.label(.Global, point(15000000, 35000000), "DATA0", 1500000)
+    s.label(.Hierarchical, point(15000000, 45000000), "DATA1", 1500000)
+    s.marker(.Erc, point(60000000, 25000000), 2000000)
+    s
+}
+
+test "schematic geometry and escaped text" {
+    let doc = render_svg(sample_sheet(), Options {})
+    for id in ["Border", "Body", "Symbol", "Wire", "Bus", "Junction", "Pin", "PinText", "NoConnect", "Power", "Local", "Global", "Hierarchical", "ERC"] {
+        assert doc.contains("id=\"$id\"")
+    }
+    assert doc.contains("A&amp;B &lt;R&gt; &quot;&apos; Ω")
+    assert doc.contains(">VIN</text>") && doc.contains(">1</text>")
+    assert doc.contains("A2000000 2000000 0 1 1")
+    assert escape(std.text.from_scalar(1)) == "�"
+}
+
+test "complete SVG document for a print tile" {
+    let s = Scene {}
+    s.text(.FSilk, point(0, 0), "<&>", 700000, 0.0)
+    let doc = render_svg(s, Options { margin: 0, theme: .Print })
+    let expected = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1.8mm\" height=\"0.7mm\" viewBox=\"0 0 1800000 700000\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n"
+    expected.push("<rect x=\"0\" y=\"0\" width=\"1800000\" height=\"700000\" fill=\"#ffffff\"/>\n")
+    expected.push("<g id=\"F.SilkS\" color=\"#000000\">\n")
+    expected.push("<text transform=\"translate(0 0) rotate(0.0)\" fill=\"currentColor\" font-family=\"monospace\" font-size=\"700000\" dominant-baseline=\"text-before-edge\" textLength=\"1800000\" lengthAdjust=\"spacingAndGlyphs\" xml:space=\"preserve\">&lt;&amp;&gt;</text>\n")
+    expected.push("</g>\n</svg>\n")
+    assert doc == expected
+}
+
+test "fab masks, full copper arcs, courtyard, silk and drilled pad layers" {
+    let s = Scene {}
+    s.outline([square(0, 0, 1000), square(200, 200, 100)], 10)
+    s.arc(.FCu, Arc { center: point(500, 500), radius: 300, start: 45.0, sweep: -360.0, width: 50 })
+    s.polyline(.FCourtyard, square(400, 400, 200), 10, true)
+    s.line(.FSilk, point(200, 100), point(800, 100), 20)
+    s.line(.BSilk, point(200, 900), point(800, 900), 20)
+    s.pad(Pad { center: point(500, 500), width: 250, height: 250, drill: 100, rotation: 45.0 })
+    s.marker(.Drc, point(100, 500), 100)
+    let doc = render_svg(s, Options {})
+    assert doc.contains("F.CrtYd") && doc.contains("DRC")
+    assert doc.contains("<circle cx=\"500\" cy=\"500\" r=\"300\"")
+    let masks: Vec<Mask> = [.Green, .Black, .Blue, .Red, .White]
+    let colors: Vec<u32> = [0x105634ff, 0x141419ff, 0x103678ff, 0x801521ff, 0xd9d9d1ff]
+    for i in 0..masks.len() {
+        let o = Options { margin: 95, theme: .Fab { side: .Top, mask: masks[i], finish: .Enig } }
+        let svg = render_svg(s, o)
+        assert !svg.contains("F.CrtYd") && !svg.contains("DRC")
+        assert svg.contains("F.SilkS") && !svg.contains("B.SilkS")
+        let f = rasterize(s, o, 120, 120)?
+        assert f.pixel(20, 20) == colors[i]
+        assert f.pixel(60, 60) == 0x20242bff && f.pixel(60, 70) == 0xe9bf62ff
+        assert f.pixel(35, 35) == 0x20242bff
+        assert f.pixel(60, 20) == 0xffffffff
+        assert f.pixel(90, 60) != colors[i]
+    }
+}

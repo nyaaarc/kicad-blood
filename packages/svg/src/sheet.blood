@@ -1,0 +1,80 @@
+namespace svg
+
+@derive(Copy)
+pub enum Label { Power, Global, Hierarchical, Local }
+
+/// Border and title block scale with the page, including small custom sheets.
+pub fn sheet(width: i64, height: i64, title: str, revision: str) -> Scene {
+    let s = Scene {}
+    let unit = std.num.max(1, std.num.min(width, height) / 100)
+    let pen = std.num.max(1, unit / 10)
+    s.rect(.Border, BoxShape { center: point(width / 2, height / 2), width, height, stroke: pen })
+    let left = width - 48 * unit
+    let top = height - 10 * unit
+    s.polyline(.Border, [point(left, height), point(left, top), point(width, top)], pen, false)
+    s.line(.Border, point(left, top + 5 * unit), point(width, top + 5 * unit), pen)
+    s.text(.Border, point(left + unit, top + unit), title, 3 * unit, 0.0)
+    s.text(.Border, point(left + unit, top + 6 * unit), "Rev $revision", 2 * unit, 0.0)
+    s
+}
+
+pub fn Scene.wire(mut s: Scene, a: Point, b: Point) { s.line(.Wire, a, b, 150000) }
+pub fn Scene.bus(mut s: Scene, a: Point, b: Point) { s.line(.Bus, a, b, 400000) }
+pub fn Scene.junction(mut s: Scene, at: Point) { s.circle(.Junction, at, 350000, 0) }
+
+pub fn Scene.no_connect(mut s: Scene, at: Point) {
+    let r = 450000i64
+    s.line(.NoConnect, point(at.x - r, at.y - r), point(at.x + r, at.y + r), 150000)
+    s.line(.NoConnect, point(at.x - r, at.y + r), point(at.x + r, at.y - r), 150000)
+}
+
+pub fn Scene.label(mut s: Scene, kind: Label, at: Point, value: str, height: i64) {
+    if height <= 0 { return }
+    let w = std.num.max(height / 10, 1)
+    let x = at.x
+    let y = at.y
+    let len = text_width(value, height)
+    match kind {
+        .Local => s.text(.Local, point(x, y - height - w), value, height, 0.0),
+        .Power => {
+            s.line(.Power, at, point(x, y - height), w)
+            s.polyline(.Power, [point(x - height / 3, y - height * 2 / 3),
+                point(x, y - height), point(x + height / 3, y - height * 2 / 3)], w, false)
+            s.text(.Power, point(x - len / 2, y - 2 * height - 2 * w), value, height, 0.0)
+        },
+        .Global | .Hierarchical => {
+            let layer: Layer = if kind is .Global { .Global } else { .Hierarchical }
+            let end = x + 2 * height + len
+            let start = x + height
+            let r = height * 3 / 4
+            let tip = if kind is .Global { end } else { end - r }
+            s.polyline(layer, [at, point(x + r, y - r), point(end, y - r),
+                point(tip, y), point(end, y + r), point(x + r, y + r)], w, true)
+            s.text(layer, point(start, y - height / 2), value, height, 0.0)
+        }
+    }
+}
+
+/// Add a filled rectangular symbol. Use .Symbol polylines, circles and arcs for custom bodies.
+pub fn Scene.symbol(mut s: Scene, center: Point, width: i64, height: i64) {
+    let body = BoxShape { center, width, height }
+    s.rect(.Body, body)
+    s.rect(.Symbol, BoxShape { stroke: 200000, ..body })
+}
+
+/// The tip is the connection and the base is the body end.
+pub fn Scene.pin(mut s: Scene, tip: Point, base: Point, number: str, name: str, height: i64) {
+    s.line(.Pin, tip, base, 150000)
+    let gap = height / 4
+    let n = text_width(number, height)
+    let len = text_width(name, height)
+    if tip.x == base.x {
+        let y = if base.y < tip.y { base.y - gap } else { base.y + gap + len }
+        s.text(.PinText, point(base.x - height / 2, y), name, height, -90.0)
+        s.text(.PinText, point(base.x - height - gap, (tip.y + base.y + n) / 2), number, height, -90.0)
+    } else {
+        let x = if base.x > tip.x { base.x + gap } else { base.x - len - gap }
+        s.text(.PinText, point(x, base.y - height / 2), name, height, 0.0)
+        s.text(.PinText, point((tip.x + base.x - n) / 2, tip.y - height - gap), number, height, 0.0)
+    }
+}

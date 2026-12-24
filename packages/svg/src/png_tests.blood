@@ -1,0 +1,128 @@
+namespace svg
+
+priv fn be32(bytes: [u8], start: u64) -> u32 {
+    let n = 0u32
+    for i in 0..4 { n = (n << 8) | bytes[start + i].to_u32() }
+    n
+}
+
+/// Deliberately independent of the encoder's std.hash implementation.
+priv fn reference_crc(bytes: [u8]) -> u32 {
+    let crc = 0xffffffffu32
+    for b in bytes {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xedb88320 }
+            else { crc = crc >> 1 }
+        }
+    }
+    crc ^ 0xffffffff
+}
+
+priv fn reference_adler(bytes: [u8]) -> u32 {
+    let a = 1u32
+    let b = 0u32
+    for byte in bytes {
+        a = (a + byte.to_u32()) % 65521
+        b = (a + b) % 65521
+    }
+    (b << 16) | a
+}
+
+test "PNG signature, chunk CRCs, zlib checksums, RGBA rows and determinism" {
+    let s = sample_board()
+    let frame = rasterize(s, Options {}, 192, 128)?
+    let png = encode_png(frame)?
+    assert png == render_png(s, Options {}, 192, 128)?
+    let signature: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    assert png.slice(0, 8) == signature
+    let pos = 8u64
+    for name in ["IHDR", "IDAT", "IEND"] {
+        let n = be32(png, pos).to_u64()
+        let start = pos + 8
+        let end = start + n
+        assert png.slice(pos + 4, start) == std.bytes.of_str(name)
+        assert reference_crc(png.view_of()[pos + 4..end]) == be32(png, end)
+        if name == "IHDR" {
+            assert n == 13 && be32(png, start) == 192 && be32(png, start + 4) == 128
+            assert png[start + 8] == 8 && png[start + 9] == 6
+            assert png[start + 10] == 0 && png[start + 11] == 0 && png[start + 12] == 0
+        } else if name == "IDAT" {
+            let data = std.compress.deflate.inflate_zlib(png.view_of()[start..end], std.compress.deflate.Options.default())?
+            assert data.len() == 128 * 769
+            assert reference_adler(data) == be32(png, end - 4)
+            for y in 0..128 {
+                let row = y * 769
+                assert data[row] == 0
+                for x in 0..192 {
+                    assert be32(data, row + 1 + x * 4) == frame.pixel(x, y)
+                }
+            }
+        } else { assert n == 0 }
+        pos = end + 4
+    }
+    assert pos == png.len()
+}
+
+test "copper, zone cutouts, drilled vias and rotated pads at expected pixels" {
+    let s = sample_board()
+    let f = rasterize(s, Options { margin: 950000 }, 120, 120)?
+    assert f.pixel(50, 30) == 0xc83434ff
+    assert f.pixel(50, 40) == 0x4d7fc4ff
+    assert f.pixel(50, 50) == 0x852f34ff
+    assert f.pixel(60, 60) == 0x272b32ff
+    assert f.pixel(90, 90) == 0x1d2027ff
+    assert f.pixel(97, 90) == 0xc3b581ff
+    assert f.pixel(30, 80) == 0xc83434ff
+    assert f.pixel(40, 90) == 0x272b32ff
+    assert f.pixel(0, 0) == 0x1d2027ff
+    let fab = rasterize(s, Options { margin: 950000, theme: .Fab { side: .Bottom, mask: .Red, finish: .Enig } }, 120, 120)?
+    assert fab.pixel(22, 90) == 0xe9bf62ff
+    assert fab.pixel(29, 90) == 0x20242bff
+    assert fab.pixel(50, 30) == 0x801521ff
+    assert fab.pixel(50, 40) == 0xb8313cff
+}
+
+test "capsules, arc quadrants, bitmap glyphs, pad variants and DRC markers" {
+    let s = Scene {}
+    s.outline([square(0, 0, 1000)], 0)
+    s.track(.Top, point(200, 100), point(800, 100), 100)
+    s.arc(.FSilk, Arc { center: point(500, 500), radius: 200, start: 0.0, sweep: 90.0, width: 50 })
+    s.text(.FSilk, point(100, 400), "T", 140, 0.0)
+    s.pad(Pad { center: point(300, 300), width: 100, height: 100, shape: .Circle })
+    s.pad(Pad { center: point(500, 300), width: 100, height: 100 })
+    s.pad(Pad { center: point(700, 300), width: 200, height: 100, shape: .Oval })
+    s.marker(.Drc, point(500, 850), 160)
+    let f = rasterize(s, Options { margin: 0 }, 100, 100)?
+    assert f.pixel(16, 10) == 0xc83434ff && f.pixel(15, 5) == 0x272b32ff
+    assert f.pixel(64, 64) == 0xf2f2f2ff && f.pixel(36, 36) == 0x272b32ff
+    assert f.pixel(10, 40) == 0xf2f2f2ff && f.pixel(10, 45) == 0x272b32ff
+    assert f.pixel(15, 50) == 0xf2f2f2ff
+    assert f.pixel(30, 30) == 0xc83434ff && f.pixel(25, 25) == 0x272b32ff
+    assert f.pixel(45, 25) == 0xc83434ff && f.pixel(60, 25) == 0x272b32ff
+    assert f.pixel(61, 30) == 0xc83434ff && f.pixel(50, 84) == 0xff633fff
+}
+
+test "sheet uses the same drawing operations and supports letterboxing" {
+    let s = sample_sheet()
+    let f = rasterize(s, Options { margin: 960000 }, 510, 510)?
+    assert f.pixel(80, 155) == 0x63d88cff
+    assert f.pixel(80, 200) == 0x729dffff
+    assert f.pixel(250, 170) == 0x484333ff
+    assert f.pixel(250, 10) == 0x1d2027ff
+    assert render_png(s, Options {}, 256, 256)?.len() > 100
+}
+
+test "empty frame, alpha preservation and invalid dimensions" {
+    let s = Scene {}
+    assert s.view_box(Options { margin: 0 }) == ViewBox { x: 0, y: 0, width: 1, height: 1 }
+    let f = rasterize(s, Options {}, 1, 1)?
+    assert f.pixel(0, 0) == 0x1d2027ff
+    f.pixels[0] = 0x01020380
+    let png = encode_png(f)?
+    let raw = std.compress.deflate.inflate_zlib(png.view_of()[41..41 + be32(png, 33).to_u64()], std.compress.deflate.Options.default())?
+    assert be32(raw, 1) == 0x01020380
+    assert (try rasterize(s, Options {}, 0, 1)).is_err()
+    assert (try rasterize(s, Options {}, 100000, 100000)).is_err()
+    assert (try encode_png(Frame { width: 2, height: 1, pixels: [] })).is_err()
+}
