@@ -1,0 +1,4 @@
+Package {
+    name: "kicad_pro"
+    deps: [Dep { name: "geom" }, Dep { name: "sexpr" }]
+}

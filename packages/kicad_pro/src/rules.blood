@@ -1,0 +1,251 @@
+namespace kicad_pro
+
+@derive(Copy, Eq)
+pub enum ConstraintKind {
+    Clearance, TrackWidth, HoleClearance, EdgeClearance, ViaDiameter, AnnularWidth,
+    Disallow, HoleSize, HoleToHole, DiffPairGap, DiffPairUncoupled, PhysicalClearance,
+    PhysicalHoleClearance, SilkClearance, TextHeight, TextThickness, Length, Skew,
+    TrackSegmentLength, CourtyardClearance, ThermalReliefGap, ThermalSpokeWidth,
+    ConnectionWidth, ViaCount, MinResolvedSpokes
+}
+
+fn constraint_kind(name: str, offset: u64) -> ConstraintKind fails { RuleError } {
+    match name {
+        "clearance" => .Clearance,
+        "track_width" => .TrackWidth,
+        "hole_clearance" => .HoleClearance,
+        "edge_clearance" => .EdgeClearance,
+        "via_diameter" => .ViaDiameter,
+        "annular_width" => .AnnularWidth,
+        "disallow" => .Disallow,
+        "hole_size" => .HoleSize,
+        "hole_to_hole" => .HoleToHole,
+        "diff_pair_gap" => .DiffPairGap,
+        "diff_pair_uncoupled" => .DiffPairUncoupled,
+        "physical_clearance" => .PhysicalClearance,
+        "physical_hole_clearance" => .PhysicalHoleClearance,
+        "silk_clearance" => .SilkClearance,
+        "text_height" => .TextHeight,
+        "text_thickness" => .TextThickness,
+        "length" => .Length,
+        "skew" => .Skew,
+        "track_segment_length" => .TrackSegmentLength,
+        "courtyard_clearance" => .CourtyardClearance,
+        "thermal_relief_gap" => .ThermalReliefGap,
+        "thermal_spoke_width" => .ThermalSpokeWidth,
+        "connection_width" => .ConnectionWidth,
+        "via_count" => .ViaCount,
+        "min_resolved_spokes" => .MinResolvedSpokes,
+        _ => fail RuleError { offset, message: "unsupported constraint $name" },
+    }
+}
+
+pub struct Constraint {
+    kind: ConstraintKind
+    min: Option<i64> = .None
+    opt: Option<i64> = .None
+    max: Option<i64> = .None
+    disallow: Vec<str> = []
+}
+
+pub struct Rule {
+    name: str
+    layer: Option<str> = .None
+    condition: Option<Condition> = .None
+    constraints: Vec<Constraint> = []
+    severity: Severity = .Error
+}
+
+pub struct RuleSet {
+    version: i64
+    rules: Vec<Rule>
+}
+
+pub struct RuleMatch {
+    name: str
+    severity: Severity
+    constraint: Constraint
+}
+
+fn offset_of(doc: sexpr.Document, id: u64) -> u64 {
+    let n = doc.node(id).start
+    if n == 0 { 0 } else { n - 1 }
+}
+
+fn invalid(doc: sexpr.Document, id: u64, message: str) -> RuleError {
+    RuleError { offset: offset_of(doc, id), message: message.clone() }
+}
+
+fn atom(doc: sexpr.Document, id: u64) -> str fails { RuleError } {
+    let result = try doc.value(id)
+    if result is .Ok(v) { return v.clone() }
+    fail invalid(doc, id, "expected atom or string")
+}
+
+fn argument(doc: sexpr.Document, id: u64) -> str fails { RuleError } {
+    if doc.node(id).kind != sexpr.Kind.List || doc.node(id).after != id + 3 {
+        fail invalid(doc, id, "expected exactly one argument")
+    }
+    atom(doc, id + 2)?
+}
+
+fn unit_suffix(s: str) -> (u64, i64) {
+    let unit = 1i64
+    let end = s.len()
+    if s.ends_with("mm") { unit = MM; end -= 2 }
+    else if s.ends_with("mil") { unit = MIL; end -= 3 }
+    else if s.ends_with("th") { unit = MIL; end -= 2 }
+    else if s.ends_with("in") { unit = 25400000; end -= 2 }
+    else if s.ends_with("\"") { unit = 25400000; end -= 1 }
+    else if s.ends_with("um") { unit = 1000; end -= 2 }
+    else if s.ends_with("nm") { end -= 2 }
+    (end, unit)
+}
+
+/// Unitless distances in custom rules are internal units (nm).
+pub fn parse_length(text: str) -> i64 fails { std.Malformed } {
+    let s = std.text.ascii_lower_str(text.trim())
+    let (end, unit) = unit_suffix(s)
+    scaled(s[0..end].trim(), unit)?
+}
+
+fn parse_constraint(doc: sexpr.Document, id: u64) -> Constraint fails { RuleError } {
+    let end = doc.node(id).after
+    if end <= id + 3 { fail invalid(doc, id, "missing constraint arguments") }
+    let kind = constraint_kind(atom(doc, id + 2)?, offset_of(doc, id + 2))?
+    let c = Constraint { kind }
+    let i = id + 3
+    while i < end {
+        if kind == ConstraintKind.Disallow {
+            let name = atom(doc, i)?
+            match name {
+                "track" | "via" | "micro_via" | "buried_via" | "blind_via" | "pad" |
+                "zone" | "text" | "graphic" | "hole" | "footprint" => c.disallow.push(move name),
+                _ => fail invalid(doc, i, "unknown disallowed item type"),
+            }
+        } else {
+            let value: Option<i64> = if kind is .ViaCount | .MinResolvedSpokes {
+                let text = argument(doc, i)?
+                try std.num.parse_i64(text)
+            } else { try bound_value(doc, i) }
+            let .Some(n) = value else { fail invalid(doc, i, "invalid constraint value") }
+            if doc.has_head(i, "min") && c.min.is_none() { c.min = .Some(n) }
+            else if doc.has_head(i, "opt") && c.opt.is_none() { c.opt = .Some(n) }
+            else if doc.has_head(i, "max") && c.max.is_none() { c.max = .Some(n) }
+            else { fail invalid(doc, i, "expected unique min, opt or max") }
+        }
+        i = doc.node(i).after
+    }
+    c
+}
+
+fn parse_rule(doc: sexpr.Document, id: u64) -> Rule fails { RuleError } {
+    let end = doc.node(id).after
+    if !doc.has_head(id, "rule") || end <= id + 2 { fail invalid(doc, id, "expected named rule") }
+    let r = Rule { name: atom(doc, id + 2)? }
+    let has_severity = false
+    let i = id + 3
+    while i < end {
+        if doc.has_head(i, "constraint") {
+            r.constraints.push(parse_constraint(doc, i)?)
+        } else if doc.has_head(i, "condition") && r.condition.is_none() {
+            let value = argument(doc, i)?
+            r.condition = .Some(compile_condition(value, offset_of(doc, i + 2) + 1)?)
+        } else if doc.has_head(i, "layer") && r.layer.is_none() {
+            r.layer = .Some(argument(doc, i)?)
+        } else if doc.has_head(i, "severity") && !has_severity {
+            let .Some(level) = severity(argument(doc, i)?) else { fail invalid(doc, i, "invalid severity") }
+            if level == Severity.Info { fail invalid(doc, i, "invalid rule severity") }
+            r.severity = level
+            has_severity = true
+        } else { fail invalid(doc, i, "unknown or duplicate rule clause") }
+        i = doc.node(i).after
+    }
+    if r.constraints.is_empty() { fail invalid(doc, id, "rule has no constraints") }
+    r
+}
+
+/// Wrap the sequence in one list for sexpr. The newline terminates trailing comments.
+pub fn parse_dru(source: str) -> RuleSet fails { RuleError } {
+    let start = if source.starts_with("﻿") { 3u64 } else { 0u64 }
+    let wrapped = "(${source[start..source.len()]}\n)"
+    let doc = try { sexpr.parse(move wrapped)? } catch {
+        sexpr.SyntaxError { offset, message, .. } => {
+            let pos = if offset == 0 { 0u64 } else { offset - 1 }
+            fail RuleError { offset: pos, message: message.clone() }
+        },
+    }
+    if doc.len() < 2 || !doc.has_head(1, "version") {
+        fail RuleError { offset: 0, message: "missing version header" }
+    }
+    if argument(doc, 1)? != "1" { fail invalid(doc, 1, "unsupported rule version") }
+    let rules = Vec.new<Rule>()
+    let i = doc.node(1).after
+    while i < doc.len() {
+        rules.push(parse_rule(doc, i)?)
+        i = doc.node(i).after
+    }
+    RuleSet { version: 1, rules: move rules }
+}
+
+fn layer_matches(filter: str, layer: str) -> bool {
+    if filter == "outer" { return layer == "F.Cu" || layer == "B.Cu" }
+    if filter == "inner" { return layer.starts_with("In") && layer.ends_with(".Cu") }
+    matches(filter, layer)
+}
+
+fn Rule.applies(r: Rule, a: Item, b: Item, pair: bool) -> bool {
+    if r.layer is .Some(layer) {
+        if !layer_matches(layer, a.layer) { return false }
+    }
+    if r.condition is .Some(c) {
+        if !pair {
+            for node in c.nodes {
+                if node is .Compare { lhs, rhs, .. } {
+                    if lhs is .Field { second: true, .. } { return false }
+                    if rhs is .Field { second: true, .. } { return false }
+                }
+            }
+        }
+        return c.evaluate(a, b)
+    }
+    true
+}
+
+fn RuleSet.find(set: RuleSet, kind: ConstraintKind, a: Item, b: Item, pair: bool) -> Option<RuleMatch> {
+    let i = set.rules.len()
+    while i > 0 {
+        i -= 1
+        let r: view Rule = set.rules[i]
+        if !r.applies(a, b, pair) && !(pair && r.applies(b, a, true)) { continue }
+        for c in r.constraints {
+            if c.kind != kind { continue }
+            if kind == ConstraintKind.Disallow && !c.disallow.contains(std.text.ascii_lower_str(a.item_type)) { continue }
+            return .Some(RuleMatch { name: r.name.clone(), severity: r.severity, constraint: c.clone() })
+        }
+    }
+    .None
+}
+
+/// Last matching rule of this kind wins. Ignore also supersedes earlier rules.
+pub fn RuleSet.query(set: RuleSet, kind: ConstraintKind, item: Item) -> Option<RuleMatch> {
+    set.find(kind, item, Item {}, false)
+}
+
+pub fn RuleSet.query_pair(set: RuleSet, kind: ConstraintKind, a: Item, b: Item) -> Option<RuleMatch> {
+    set.find(kind, a, b, true)
+}
+
+/// Check a measured length in nm (or a count for count constraints).
+/// Opt is a routing preference, and ignored rules suppress earlier matches.
+pub fn RuleMatch.violates(hit: RuleMatch, measured: i64) -> bool {
+    if hit.severity == Severity.Ignore { return false }
+    if hit.constraint.kind == ConstraintKind.Disallow { return true }
+    if hit.constraint.min is .Some(n) {
+        if measured < n { return true }
+    }
+    if hit.constraint.max is .Some(n) {
+        if measured > n { return true }
+    }
+    false
+}

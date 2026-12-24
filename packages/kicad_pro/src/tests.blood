@@ -1,0 +1,111 @@
+namespace kicad_pro
+
+test "real custom-kvm project and canonical round trip" {
+    provide { std.sys.Host } {
+        let path = r#""#
+        if std.sys.Fs.exists(path)? {
+            let p = parse(std.sys.Fs.read_text(path)?)?
+            assert (p.meta.filename ?? "") == "custom-kvm.kicad_pro"
+            assert (p.board.design_settings.rules.min_clearance ?? 0) == 127000
+            assert (p.board.design_settings.rules.min_via_annular_width ?? 0) == 100000
+            assert p.board.design_settings.track_widths[2] == 200000
+            assert p.net_settings.classes.len() == 6
+            assert p.net_settings.netclass_patterns.len() == 28
+            assert (p.net_settings.classes[0].bus_width ?? 0) == 304800
+            assert (p.schematic.connection_grid_size ?? 0) == 1270000
+            assert p.sheets.len() == 8
+            assert p.resolve("/USB_H1_TX_P").netclass.name == "USB_90OHM"
+            assert (p.resolve("+5V_SYS").netclass.track_width ?? 0) == 500000
+            assert p.resolve("GND").netclass.name == "Default"
+            assert p.text_variables.get("REVISION")? == "2.1"
+            let output = write(p)?
+            assert output.contains("pinned_footprint_libs")
+            assert output.contains("custom_kvm")
+            assert output.contains("\"netclass_assignments\": null")
+            assert write(parse(output)?)? == output
+        }
+    }
+}
+
+test "unknown JSON nested extensions survive typed edits" {
+    let p = parse(r#"{"unknown":{"b":[null,"Ω",false],"a":3},"board":{"design_settings":{"rules":{"min_track_width":1.5e-1,"extra":true}}}}"#)?
+    assert (p.board.design_settings.rules.min_track_width ?? 0) == 150000
+    p.board.design_settings.rules.min_track_width = .Some(100001)
+    p.text_variables.insert("REV", "quoted \"\\")
+    let out = write(p)?
+    assert out.contains("0.100001")
+    let q = parse(out)?
+    assert q.text_variables.get("REV")? == "quoted \"\\"
+    assert q.board.design_settings.rules.extra.values.get("extra")?.as_bool() ?? false
+    assert (q.extra.values.get("unknown")?.get("b")?.at(1)?.as_str() ?? "") == "Ω"
+    assert write(q)? == out
+}
+
+test "net assignment precedence and independent inheritance with board minima" {
+    let p = parse(r#"{
+        "board":{"design_settings":{"rules":{"min_track_width":0.2,"min_clearance":0.12,"min_through_hole_diameter":0.3}}},
+        "net_settings":{
+            "classes":[{"name":"Default","via_drill":0.2,"via_diameter":0.6},
+                       {"name":"Exact","clearance":0.05,"track_width":0.1},
+                       {"name":"Power","track_width":0.7,"diff_pair_gap":0.23},
+                       {"name":"First","priority":0,"track_width":0.4,"nets":["legacy"]}],
+            "netclass_assignments":{"VDD":"Exact","VCC":["Exact","First","Missing"]},
+            "netclass_patterns":[{"pattern":"V*","netclass":"Power"}]
+        }}"#)?
+    let r = p.resolve("VDD")
+    assert r.netclass.name == "Exact"
+    assert (r.netclass.via_drill ?? 0) == 300000
+    assert (r.netclass.via_diameter ?? 0) == 600000
+    assert (r.netclass.track_width ?? 0) == 200000
+    assert (r.netclass.diff_pair_gap ?? 0) == 230000
+    assert (r.rules.min_clearance ?? 0) == 120000
+    assert (p.resolve("VCC").netclass.track_width ?? 0) == 400000
+    assert p.resolve("legacy").netclass.name == "First"
+    assert p.resolve("VSS").netclass.name == "Power"
+    assert parse(write(p)?)?.resolve("VCC").netclass.name == "First"
+    assert matches("*Ω?*TX", "Ω🔌TX")
+    assert !matches("?_TX", "ΩΩ_TX")
+}
+
+test "project validation and legacy marker forms" {
+    let p = parse(r#"{"erc":{"erc_exclusions":["old",["signature","comment"]],"rule_severities":{"pin":"warning"}},"board":{"design_settings":{"drc_exclusions":[["via",""]],"rule_severities":{"silk":"ignore"}}}}"#)?
+    let q = parse(write(p)?)?
+    assert q.erc.erc_exclusions.len() == 2
+    assert q.erc.rule_severities.get("pin")? == Severity.Warning
+    assert q.board.design_settings.drc_exclusions[0].marker == "via"
+    assert q.board.design_settings.rule_severities.get("silk")? == Severity.Ignore
+    for s in ["[]", "{", "{} garbage", r#"{"sheets":[["x"]]}"#, r#"{"net_settings":{"classes":[{"name":"x","via_drill":"bad"}]}}"#] {
+        let result = try parse(s)
+        assert result.is_err()
+    }
+}
+
+test "canonical ordering, fractional mil conversion and clearing arrays" {
+    let p = parse(r#"{
+        "sheets":[["uuid","Root"]],
+        "net_settings":{"classes":[{"name":"Default","wire_width":6.25,"clearance":0.15000000000000002}]},
+        "meta":{"version":1},"extension":{"z":0,"a":1}}"#)?
+    assert (p.net_settings.classes[0].wire_width ?? 0) == 158750
+    assert (p.net_settings.classes[0].clearance ?? 0) == 150000
+    p.sheets.clear()
+    let out = write(p)?
+    assert out.contains("\"sheets\": []")
+    assert out.find("\"a\"")? < out.find("\"z\"")?
+    assert out.find("\"extension\"")? < out.find("\"meta\"")?
+    assert write(parse(out)?)? == out
+}
+
+test "signed nanometer round trip, absent optional properties and unknown arrays" {
+    let p = Project {}
+    p.board.design_settings.rules.min_copper_edge_clearance = .Some(-150001)
+    p.board.design_settings.rules.max_error = .Some(1)
+    p.board.design_settings.rules.min_via_diameter = .Some(0)
+    let text = write(p)?
+    assert text.contains("-0.150001")
+    assert text.contains("0.000001")
+    assert !text.contains("min_clearance")
+    let q = parse(text)?
+    assert (q.board.design_settings.rules.min_via_diameter ?? 999) == 0
+    assert (q.board.design_settings.rules.min_copper_edge_clearance ?? 0) == -150001
+    assert (q.board.design_settings.rules.max_error ?? 0) == 1
+}

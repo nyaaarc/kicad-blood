@@ -1,0 +1,87 @@
+namespace kicad_pro
+
+// Keep fractions until the entire expression has been evaluated. A scalar
+// multiplier is unitless while suffixed operands are converted to nanometers.
+struct Arithmetic {
+    text: str
+    pos: u64 = 0
+}
+
+fn Arithmetic.space(mut expr: Arithmetic) {
+    while expr.pos < expr.text.len() && expr.text.byte(expr.pos) <= 32 { expr.pos += 1 }
+}
+
+fn Arithmetic.peek(mut expr: Arithmetic) -> u8 {
+    expr.space()
+    if expr.pos < expr.text.len() { expr.text.byte(expr.pos) } else { 0 }
+}
+
+fn Arithmetic.factor(mut expr: Arithmetic, depth: u64) -> f64 fails { std.Malformed } {
+    if depth > 100 { fail std.Malformed { at: expr.pos } }
+    let c = expr.peek()
+    if c == '+' || c == '-' {
+        expr.pos += 1
+        let v = expr.factor(depth + 1)?
+        return if c == '-' { -v } else { v }
+    }
+    if c == '(' {
+        expr.pos += 1
+        let v = expr.sum(depth + 1)?
+        if expr.peek() != ')' { fail std.Malformed { at: expr.pos } }
+        expr.pos += 1
+        return v
+    }
+    let start = expr.pos
+    while expr.pos < expr.text.len() {
+        let ch = expr.text.byte(expr.pos)
+        if ch <= 32 || ch == ')' || ch == '(' || ch == '*' || ch == '/' { break }
+        if (ch == '+' || ch == '-') && (expr.pos == start || expr.text.byte(expr.pos-1) != 'e') { break }
+        expr.pos += 1
+    }
+    if start == expr.pos { fail std.Malformed { at: start } }
+    let token: view str = expr.text[start..expr.pos]
+    let (end, scale) = unit_suffix(token)
+    std.num.parse_f64(token[0..end])? * scale.to_f64()
+}
+
+fn Arithmetic.product(mut expr: Arithmetic, depth: u64) -> f64 fails { std.Malformed } {
+    let n = expr.factor(depth)?
+    while true {
+        let op = expr.peek()
+        if op != '*' && op != '/' { break }
+        expr.pos += 1
+        let v = expr.factor(depth)?
+        if op == '*' { n *= v }
+        else if v == 0.0 { fail std.Malformed { at: expr.pos } }
+        else { n /= v }
+    }
+    n
+}
+
+fn Arithmetic.sum(mut expr: Arithmetic, depth: u64) -> f64 fails { std.Malformed } {
+    let n = expr.product(depth)?
+    while true {
+        let op = expr.peek()
+        if op != '+' && op != '-' { break }
+        expr.pos += 1
+        let v = expr.product(depth)?
+        if op == '+' { n += v } else { n -= v }
+    }
+    n
+}
+
+fn bound_value(doc: sexpr.Document, id: u64) -> i64 fails { std.Malformed } {
+    if doc.node(id).kind != sexpr.Kind.List || doc.node(id).after <= id + 2 {
+        fail std.Malformed { at: offset_of(doc, id) }
+    }
+    let start = doc.node(id + 2).start
+    let stop = doc.node(id).end - 1
+    let text = std.text.ascii_lower_str(doc.lossless()[start..stop].trim())
+    let simple = try parse_length(text)
+    if simple is .Ok(n) { return n }
+    let expr = Arithmetic { text: move text }
+    let n = expr.sum(0)?
+    expr.space()
+    if expr.pos != expr.text.len() { fail std.Malformed { at: expr.pos } }
+    rounded(n)?
+}

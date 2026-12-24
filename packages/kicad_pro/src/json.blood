@@ -1,0 +1,182 @@
+namespace kicad_pro
+
+/// Fields outside the typed schema, including version-specific settings.
+pub struct Fields {
+    values: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+}
+
+fn bad(key: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(key.clone()), expected: "valid KiCad field", found: .Other }
+}
+
+fn Fields.read(v: std.json.Value) -> Fields fails { std.json.Bad } {
+    let f = Fields {}
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if f.values.contains(k) { fail bad(k) }
+            f.values.insert(k.clone(), values.get(i).clone())
+        }
+    } else if !v.is_null() { fail bad("object") }
+    f
+}
+
+// Null values and empty containers carry schema information. Keep them when
+// untouched, but allow typed fields to replace them on the next write.
+fn Fields.take(mut f: Fields, key: str) -> std.json.Value {
+    let .Some(v) = f.values.remove(key) else { return .Null }
+    if v.is_null() { f.values.insert(key.clone(), .Null) }
+    else if v.is_array() { f.values.insert(key.clone(), .List { items: Vec.new<std.json.Value>().items }) }
+    else if v.is_object() { f.values.insert(key.clone(), std.json.object().finish()) }
+    v
+}
+
+fn Fields.put(mut f: Fields, key: str, move value: std.json.Value) {
+    if value.is_null() || ((value.is_object() || value.is_array()) && value.len() == 0) { return }
+    f.values.insert(key.clone(), move value)
+}
+
+fn Fields.json(f: Fields) -> std.json.Value {
+    let obj = std.json.object()
+    f.values.for_each { k, v => obj.push(k, v) }
+    obj.finish()
+}
+
+fn canonical(v: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    if v.is_object() {
+        let f = Fields.read(v)?
+        let keys = Vec.new<str>()
+        for key in f.values.keys_view() { keys.push(key.clone()) }
+        keys.sort()
+        let obj = std.json.object()
+        for key in keys {
+            let .Some(child) = f.values.get_view(key) else { fail bad(key) }
+            obj.push(key, canonical(child)?)
+        }
+        return obj.finish()
+    }
+    if v is .List { items } {
+        let out = Vec.new<std.json.Value>()
+        for i in 0..items.len() { out.push(canonical(items.get(i))?) }
+        return .List { items: out.items }
+    }
+    v.clone()
+}
+
+fn Fields.string(mut f: Fields, key: str) -> Option<str> fails { std.json.Bad } {
+    let v = f.take(key)
+    if v.is_null() { return .None }
+    if v is .Str { value } { return .Some(value.clone()) }
+    fail bad(key)
+}
+
+fn Fields.integer(mut f: Fields, key: str) -> Option<i64> fails { std.json.Bad } {
+    let v = f.take(key)
+    if v.is_null() { return .None }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    fail bad(key)
+}
+
+fn Fields.boolean(mut f: Fields, key: str) -> Option<bool> fails { std.json.Bad } {
+    let v = f.take(key)
+    if v.is_null() { return .None }
+    if v is .Bool { value } { return .Some(value) }
+    fail bad(key)
+}
+
+fn Fields.array(mut f: Fields, key: str) -> Vec<std.json.Value> fails { std.json.Bad } {
+    let v = f.take(key)
+    if v.is_null() { return [] }
+    if move v is .List { items } { return Vec { items } }
+    fail bad(key)
+}
+
+fn strings(v: std.json.Value, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out = Vec.new<str>()
+    if v.is_null() { return out }
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let .Some(s) = items.get(i).as_str() else { fail bad(key) }
+            out.push(move s)
+        }
+        return out
+    }
+    fail bad(key)
+}
+
+fn string_list(values: Vec<str>) -> std.json.Value {
+    let out = Vec.new<std.json.Value>()
+    for s in values { out.push(.Str(s.clone())) }
+    .List { items: out.items }
+}
+
+fn string_map(v: std.json.Value) -> Map<str, str> fails { std.json.Bad } {
+    let f = Fields.read(v)?
+    let out = Map.new<str, str>()
+    for k in f.values.keys_view() {
+        let .Some(s) = (f.values.get(k) ?? .Null).as_str() else { fail bad(k) }
+        out.insert(k.clone(), move s)
+    }
+    out
+}
+
+fn map_json(values: Map<str, str>) -> std.json.Value {
+    let obj = std.json.object()
+    values.for_each { k, v => obj.push(k, .Str(v.clone())) }
+    obj.finish()
+}
+
+const MM: i64 = 1000000
+const MIL: i64 = 25400
+
+// Retain exact integer arithmetic for ordinary PCB decimals. KiCad also
+// writes floating-point tails, e.g. 0.15000000000000002. Round those to nm.
+fn scaled(s: str, unit: i64) -> i64 fails { std.Malformed } {
+    if unit == MM {
+        let exact: Option<i64> = try geom.parse_mm(s)
+        if exact is .Some(n) { return n }
+    }
+    if unit == 1 {
+        let exact: Option<i64> = try std.num.parse_i64(s)
+        if exact is .Some(n) { return n }
+    }
+    rounded(std.num.parse_f64(s)? * unit.to_f64())?
+}
+
+fn rounded(n: f64) -> i64 fails { std.Malformed } {
+    if !(n < 9223372036854775808.0 && n >= -9223372036854775808.0) {
+        fail std.Malformed { at: 0 }
+    }
+    if n < 0.0 { (n - 0.5).to_i64() } else { (n + 0.5).to_i64() }
+}
+
+fn dimension(v: std.json.Value, key: str, unit: i64) -> i64 fails { std.json.Bad } {
+    if v is .Number { value } {
+        let parsed = try scaled(value.text, unit)
+        if parsed is .Ok(n) { return n }
+    }
+    fail bad(key)
+}
+
+fn Fields.size(mut f: Fields, key: str, unit: i64) -> Option<i64> fails { std.json.Bad } {
+    let v = f.take(key)
+    if v.is_null() { return .None }
+    .Some(dimension(v, key, unit)?)
+}
+
+// Six places suffice for mm and give < 0.03 nm truncation for mils.
+fn number(n: i64, unit: i64) -> std.json.Value {
+    let text = if n < 0 { "-" } else { "" }
+    let whole = n / unit
+    text.push_i64(if whole < 0 { -whole } else { whole })
+    let r = n % unit
+    if r < 0 { r = -r }
+    if r != 0 { text.push(".") }
+    for _ in 0..6 {
+        if r == 0 { break }
+        r *= 10
+        text.push_i64(r / unit)
+        r %= unit
+    }
+    .Number(std.json.Number { text })
+}

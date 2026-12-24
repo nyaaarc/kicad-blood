@@ -1,0 +1,127 @@
+namespace kicad_pro
+
+/// Whole-string glob. '?' consumes one Unicode scalar, '*' zero or more.
+pub fn matches(pattern: str, value: str) -> bool {
+    let i = 0u64
+    let j = 0u64
+    let star = 0u64
+    let retry = 0u64
+    while j < value.len() {
+        if i < pattern.len() && pattern.byte(i) == '*' {
+            i += 1
+            star = i
+            retry = j
+        } else if i < pattern.len() && (pattern.byte(i) == '?' ||
+                std.text.decode_char(pattern, i).c == std.text.decode_char(value, j).c) {
+            i += std.text.decode_char(pattern, i).len
+            j += std.text.decode_char(value, j).len
+        } else if star != 0 && retry < value.len() {
+            retry += std.text.decode_char(value, retry).len
+            j = retry
+            i = star
+        } else { return false }
+    }
+    while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
+    i == pattern.len()
+}
+
+pub struct ResolvedNet {
+    classes: Vec<str>
+    netclass: NetClass
+    rules: DesignRules
+}
+
+fn inherit(mut dest: NetClass, src: NetClass) {
+    if dest.clearance.is_none() { dest.clearance = src.clearance }
+    if dest.track_width.is_none() { dest.track_width = src.track_width }
+    if dest.via_diameter.is_none() { dest.via_diameter = src.via_diameter }
+    if dest.via_drill.is_none() { dest.via_drill = src.via_drill }
+    if dest.microvia_diameter.is_none() { dest.microvia_diameter = src.microvia_diameter }
+    if dest.microvia_drill.is_none() { dest.microvia_drill = src.microvia_drill }
+    if dest.diff_pair_width.is_none() { dest.diff_pair_width = src.diff_pair_width }
+    if dest.diff_pair_gap.is_none() { dest.diff_pair_gap = src.diff_pair_gap }
+    if dest.diff_pair_via_gap.is_none() { dest.diff_pair_via_gap = src.diff_pair_via_gap }
+    if dest.bus_width.is_none() { dest.bus_width = src.bus_width }
+    if dest.wire_width.is_none() { dest.wire_width = src.wire_width }
+    if dest.pcb_color.is_none() { dest.pcb_color = src.pcb_color.clone() }
+    if dest.schematic_color.is_none() { dest.schematic_color = src.schematic_color.clone() }
+    if dest.tuning_profile.is_none() { dest.tuning_profile = src.tuning_profile.clone() }
+    if dest.line_style.is_none() { dest.line_style = src.line_style }
+}
+
+fn floor_size(preferred: Option<i64>, minimum: Option<i64>) -> Option<i64> {
+    if minimum is .Some(m) { return .Some(std.num.max(preferred ?? m, m)) }
+    preferred
+}
+
+fn NetSettings.index_of(settings: NetSettings, name: str) -> Option<u64> {
+    for i in 0..settings.classes.len() {
+        if settings.classes[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// Smaller priority numbers come first. Break ties by assignment order:
+// explicit names, legacy membership, then matching patterns in file order.
+fn NetSettings.include(settings: NetSettings, mut order: Vec<u64>, name: str) {
+    if name == "Default" { return }
+    let .Some(index) = settings.index_of(name) else { return }
+    if order.contains(index) { return }
+    let priority = settings.classes[index].priority ?? std.i64.MAX
+    let i = order.len()
+    order.push(index)
+    while i > 0 && (settings.classes[order[i-1]].priority ?? std.i64.MAX) > priority {
+        let previous = order[i-1]
+        order[i] = previous
+        i -= 1
+    }
+    order[i] = index
+}
+
+/// The merged netclass supplies routing preferences. The returned rules keep
+/// board minima distinct from preferred widths and incorporate net clearance.
+pub fn Project.resolve(p: Project, net: str) -> ResolvedNet {
+    let settings: view NetSettings = p.net_settings
+    let order = Vec.new<u64>()
+    if settings.netclass_assignments.get_view(net) is .Some(a) {
+        match a {
+            .Single(name) => settings.include(mut order, name),
+            .Multiple(names) => {
+                for name in names { settings.include(mut order, name) }
+            },
+        }
+    }
+    for c in settings.classes {
+        if c.nets.contains(net) { settings.include(mut order, c.name) }
+    }
+    for entry in settings.netclass_patterns {
+        if matches(entry.pattern, net) { settings.include(mut order, entry.netclass) }
+    }
+    let names = Vec.new<str>()
+    let effective = NetClass { name: "Default" }
+    if !order.is_empty() {
+        let first: view NetClass = settings.classes[order[0]]
+        effective.name = first.name.clone()
+        effective.priority = first.priority
+    }
+    for i in order {
+        names.push(settings.classes[i].name.clone())
+        inherit(mut effective, settings.classes[i])
+    }
+    if settings.index_of("Default") is .Some(i) {
+        inherit(mut effective, settings.classes[i])
+    }
+    names.push("Default")
+    let rules = p.board.design_settings.rules.clone()
+    rules.min_clearance = floor_size(effective.clearance, rules.min_clearance)
+    rules.min_via_drill = floor_size(rules.min_via_drill, rules.min_through_hole_diameter)
+    rules.min_annular_width = floor_size(rules.min_annular_width, rules.min_via_annular_width)
+    effective.clearance = rules.min_clearance
+    effective.track_width = floor_size(effective.track_width, rules.min_track_width)
+    effective.via_diameter = floor_size(effective.via_diameter, rules.min_via_diameter)
+    effective.via_drill = floor_size(effective.via_drill, rules.min_via_drill)
+    effective.microvia_diameter = floor_size(effective.microvia_diameter, rules.min_microvia_diameter)
+    effective.microvia_drill = floor_size(effective.microvia_drill, rules.min_microvia_drill)
+    effective.diff_pair_width = floor_size(effective.diff_pair_width, rules.min_track_width)
+    ResolvedNet { classes: move names, netclass: move effective, rules: move rules }
+}

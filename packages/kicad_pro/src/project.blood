@@ -1,0 +1,222 @@
+namespace kicad_pro
+
+pub struct Meta {
+    filename: Option<str> = .None
+    version: Option<i64> = .None
+    extra: Fields = Fields {}
+}
+
+fn Meta.read(value: std.json.Value) -> Meta fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = Meta {}
+    x.filename = f.string("filename")?
+    x.version = f.integer("version")?
+    x.extra = move f
+    x
+}
+
+fn Meta.json(x: Meta) -> std.json.Value {
+    let f = x.extra.clone()
+    if x.filename is .Some(v) { f.put("filename", .Str(v.clone())) }
+    if x.version is .Some(v) { f.put("version", std.json.Value.from_i64(v)) }
+    f.json()
+}
+
+pub struct Erc {
+    meta: Meta = Meta {}
+    erc_exclusions: Vec<Exclusion> = []
+    rule_severities: Map<str, Severity> = Map.new<str, Severity>()
+    extra: Fields = Fields {}
+}
+
+fn Erc.read(value: std.json.Value) -> Erc fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = Erc {}
+    x.meta = Meta.read(f.take("meta"))?
+    for item in f.array("erc_exclusions")? { x.erc_exclusions.push(Exclusion.read(item)?) }
+    x.rule_severities = severities(f.take("rule_severities"))?
+    x.extra = move f
+    x
+}
+
+fn Erc.json(x: Erc) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("meta", x.meta.json())
+    let erc_exclusions = Vec.new<std.json.Value>()
+    for item in x.erc_exclusions { erc_exclusions.push(item.json()) }
+    f.put("erc_exclusions", .List { items: erc_exclusions.items })
+    f.put("rule_severities", severity_json(x.rule_severities))
+    f.json()
+}
+
+pub struct Drawing {
+    default_line_thickness: Option<i64> = .None
+    default_text_size: Option<i64> = .None
+    default_bus_thickness: Option<i64> = .None
+    default_wire_thickness: Option<i64> = .None
+    default_junction_size: Option<i64> = .None
+    default_pin_length: Option<i64> = .None
+    default_pin_name_size: Option<i64> = .None
+    default_pin_num_size: Option<i64> = .None
+    default_field_size: Option<i64> = .None
+    extra: Fields = Fields {}
+}
+
+fn Drawing.read(value: std.json.Value) -> Drawing fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = Drawing {}
+    x.default_line_thickness = f.size("default_line_thickness", MIL)?
+    x.default_text_size = f.size("default_text_size", MIL)?
+    x.default_bus_thickness = f.size("default_bus_thickness", MIL)?
+    x.default_wire_thickness = f.size("default_wire_thickness", MIL)?
+    x.default_junction_size = f.size("default_junction_size", MIL)?
+    x.default_pin_length = f.size("default_pin_length", MIL)?
+    x.default_pin_name_size = f.size("default_pin_name_size", MIL)?
+    x.default_pin_num_size = f.size("default_pin_num_size", MIL)?
+    x.default_field_size = f.size("default_field_size", MIL)?
+    x.extra = move f
+    x
+}
+
+fn Drawing.json(x: Drawing) -> std.json.Value {
+    let f = x.extra.clone()
+    if x.default_line_thickness is .Some(v) { f.put("default_line_thickness", number(v, MIL)) }
+    if x.default_text_size is .Some(v) { f.put("default_text_size", number(v, MIL)) }
+    if x.default_bus_thickness is .Some(v) { f.put("default_bus_thickness", number(v, MIL)) }
+    if x.default_wire_thickness is .Some(v) { f.put("default_wire_thickness", number(v, MIL)) }
+    if x.default_junction_size is .Some(v) { f.put("default_junction_size", number(v, MIL)) }
+    if x.default_pin_length is .Some(v) { f.put("default_pin_length", number(v, MIL)) }
+    if x.default_pin_name_size is .Some(v) { f.put("default_pin_name_size", number(v, MIL)) }
+    if x.default_pin_num_size is .Some(v) { f.put("default_pin_num_size", number(v, MIL)) }
+    if x.default_field_size is .Some(v) { f.put("default_field_size", number(v, MIL)) }
+    f.json()
+}
+
+pub struct Schematic {
+    meta: Meta = Meta {}
+    drawing: Drawing = Drawing {}
+    annotate_start_num: Option<i64> = .None
+    subpart_first_id: Option<i64> = .None
+    subpart_id_separator: Option<i64> = .None
+    connection_grid_size: Option<i64> = .None
+    legacy_lib_dir: Option<str> = .None
+    net_format_name: Option<str> = .None
+    page_layout_descr_file: Option<str> = .None
+    plot_directory: Option<str> = .None
+    legacy_lib_list: Vec<str> = []
+    extra: Fields = Fields {}
+}
+
+fn Schematic.read(value: std.json.Value) -> Schematic fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = Schematic {}
+    x.meta = Meta.read(f.take("meta"))?
+    x.drawing = Drawing.read(f.take("drawing"))?
+    x.annotate_start_num = f.integer("annotate_start_num")?
+    x.subpart_first_id = f.integer("subpart_first_id")?
+    x.subpart_id_separator = f.integer("subpart_id_separator")?
+    x.connection_grid_size = f.size("connection_grid_size", MIL)?
+    x.legacy_lib_dir = f.string("legacy_lib_dir")?
+    x.net_format_name = f.string("net_format_name")?
+    x.page_layout_descr_file = f.string("page_layout_descr_file")?
+    x.plot_directory = f.string("plot_directory")?
+    x.legacy_lib_list = strings(f.take("legacy_lib_list"), "legacy_lib_list")?
+    x.extra = move f
+    x
+}
+
+fn Schematic.json(x: Schematic) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("meta", x.meta.json())
+    f.put("drawing", x.drawing.json())
+    if x.annotate_start_num is .Some(v) { f.put("annotate_start_num", std.json.Value.from_i64(v)) }
+    if x.subpart_first_id is .Some(v) { f.put("subpart_first_id", std.json.Value.from_i64(v)) }
+    if x.subpart_id_separator is .Some(v) { f.put("subpart_id_separator", std.json.Value.from_i64(v)) }
+    if x.connection_grid_size is .Some(v) { f.put("connection_grid_size", number(v, MIL)) }
+    if x.legacy_lib_dir is .Some(v) { f.put("legacy_lib_dir", .Str(v.clone())) }
+    if x.net_format_name is .Some(v) { f.put("net_format_name", .Str(v.clone())) }
+    if x.page_layout_descr_file is .Some(v) { f.put("page_layout_descr_file", .Str(v.clone())) }
+    if x.plot_directory is .Some(v) { f.put("plot_directory", .Str(v.clone())) }
+    f.put("legacy_lib_list", string_list(x.legacy_lib_list))
+    f.json()
+}
+
+pub struct Pcbnew {
+    last_paths: Map<str, str> = Map.new<str, str>()
+    page_layout_descr_file: Option<str> = .None
+    extra: Fields = Fields {}
+}
+
+fn Pcbnew.read(value: std.json.Value) -> Pcbnew fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = Pcbnew {}
+    x.last_paths = string_map(f.take("last_paths"))?
+    x.page_layout_descr_file = f.string("page_layout_descr_file")?
+    x.extra = move f
+    x
+}
+
+fn Pcbnew.json(x: Pcbnew) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("last_paths", map_json(x.last_paths))
+    if x.page_layout_descr_file is .Some(v) { f.put("page_layout_descr_file", .Str(v.clone())) }
+    f.json()
+}
+
+/// All dimensions are stored in nanometers, including schematic mil values.
+pub struct Project {
+    meta: Meta = Meta {}
+    board: Board = Board {}
+    net_settings: NetSettings = NetSettings {}
+    schematic: Schematic = Schematic {}
+    erc: Erc = Erc {}
+    pcbnew: Pcbnew = Pcbnew {}
+    text_variables: Map<str, str> = Map.new<str, str>()
+    sheets: Vec<Sheet> = []
+    extra: Fields = Fields {}
+}
+
+fn Project.read(value: std.json.Value) -> Project fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = Project {}
+    x.meta = Meta.read(f.take("meta"))?
+    x.board = Board.read(f.take("board"))?
+    x.net_settings = NetSettings.read(f.take("net_settings"))?
+    x.schematic = Schematic.read(f.take("schematic"))?
+    x.erc = Erc.read(f.take("erc"))?
+    x.pcbnew = Pcbnew.read(f.take("pcbnew"))?
+    x.text_variables = string_map(f.take("text_variables"))?
+    for item in f.array("sheets")? { x.sheets.push(Sheet.read(item)?) }
+    x.extra = move f
+    x
+}
+
+fn Project.json(x: Project) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("meta", x.meta.json())
+    f.put("board", x.board.json())
+    f.put("net_settings", x.net_settings.json())
+    f.put("schematic", x.schematic.json())
+    f.put("erc", x.erc.json())
+    f.put("pcbnew", x.pcbnew.json())
+    f.put("text_variables", map_json(x.text_variables))
+    let sheets = Vec.new<std.json.Value>()
+    for item in x.sheets { sheets.push(item.json()) }
+    f.put("sheets", .List { items: sheets.items })
+    f.json()
+}
+
+
+pub fn parse(source: str) -> Project fails { std.json.Bad } {
+    let root = std.json.Value.parse(source)?
+    if !root.is_object() { fail bad("project") }
+    Project.read(root)?
+}
+
+/// Deterministic key order, preserved array order and one trailing newline.
+pub fn write(project: Project) -> str fails { std.json.Bad } {
+    let value = canonical(project.json())?
+    let out = std.json.format_pretty(value.encode())?
+    out.push("\n")
+    out
+}

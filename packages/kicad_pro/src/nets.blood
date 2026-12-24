@@ -1,0 +1,133 @@
+namespace kicad_pro
+
+/// All lengths are nanometers. A missing field inherits from a lower priority class.
+pub struct NetClass {
+    name: str = ""
+    clearance: Option<i64> = .None
+    track_width: Option<i64> = .None
+    via_diameter: Option<i64> = .None
+    via_drill: Option<i64> = .None
+    microvia_diameter: Option<i64> = .None
+    microvia_drill: Option<i64> = .None
+    diff_pair_width: Option<i64> = .None
+    diff_pair_gap: Option<i64> = .None
+    diff_pair_via_gap: Option<i64> = .None
+    bus_width: Option<i64> = .None
+    wire_width: Option<i64> = .None
+    priority: Option<i64> = .None
+    line_style: Option<i64> = .None
+    pcb_color: Option<str> = .None
+    schematic_color: Option<str> = .None
+    tuning_profile: Option<str> = .None
+    nets: Vec<str> = []
+    extra: Fields = Fields {}
+}
+
+fn NetClass.read(value: std.json.Value) -> NetClass fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = NetClass {}
+    x.name = f.string("name")? ?? ""
+    if x.name.is_empty() { fail bad("name") }
+    x.clearance = f.size("clearance", MM)?
+    x.track_width = f.size("track_width", MM)?
+    x.via_diameter = f.size("via_diameter", MM)?
+    x.via_drill = f.size("via_drill", MM)?
+    x.microvia_diameter = f.size("microvia_diameter", MM)?
+    x.microvia_drill = f.size("microvia_drill", MM)?
+    x.diff_pair_width = f.size("diff_pair_width", MM)?
+    x.diff_pair_gap = f.size("diff_pair_gap", MM)?
+    x.diff_pair_via_gap = f.size("diff_pair_via_gap", MM)?
+    x.bus_width = f.size("bus_width", MIL)?
+    x.wire_width = f.size("wire_width", MIL)?
+    x.priority = f.integer("priority")?
+    x.line_style = f.integer("line_style")?
+    x.pcb_color = f.string("pcb_color")?
+    x.schematic_color = f.string("schematic_color")?
+    x.tuning_profile = f.string("tuning_profile")?
+    x.nets = strings(f.take("nets"), "nets")?
+    x.extra = move f
+    x
+}
+
+fn NetClass.json(x: NetClass) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("name", .Str(x.name.clone()))
+    if x.clearance is .Some(v) { f.put("clearance", number(v, MM)) }
+    if x.track_width is .Some(v) { f.put("track_width", number(v, MM)) }
+    if x.via_diameter is .Some(v) { f.put("via_diameter", number(v, MM)) }
+    if x.via_drill is .Some(v) { f.put("via_drill", number(v, MM)) }
+    if x.microvia_diameter is .Some(v) { f.put("microvia_diameter", number(v, MM)) }
+    if x.microvia_drill is .Some(v) { f.put("microvia_drill", number(v, MM)) }
+    if x.diff_pair_width is .Some(v) { f.put("diff_pair_width", number(v, MM)) }
+    if x.diff_pair_gap is .Some(v) { f.put("diff_pair_gap", number(v, MM)) }
+    if x.diff_pair_via_gap is .Some(v) { f.put("diff_pair_via_gap", number(v, MM)) }
+    if x.bus_width is .Some(v) { f.put("bus_width", number(v, MIL)) }
+    if x.wire_width is .Some(v) { f.put("wire_width", number(v, MIL)) }
+    if x.priority is .Some(v) { f.put("priority", std.json.Value.from_i64(v)) }
+    if x.line_style is .Some(v) { f.put("line_style", std.json.Value.from_i64(v)) }
+    if x.pcb_color is .Some(v) { f.put("pcb_color", .Str(v.clone())) }
+    if x.schematic_color is .Some(v) { f.put("schematic_color", .Str(v.clone())) }
+    if x.tuning_profile is .Some(v) { f.put("tuning_profile", .Str(v.clone())) }
+    f.put("nets", string_list(x.nets))
+    f.json()
+}
+
+pub struct NetClassPattern {
+    pattern: str = ""
+    netclass: str = ""
+    extra: Fields = Fields {}
+}
+
+fn NetClassPattern.read(value: std.json.Value) -> NetClassPattern fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = NetClassPattern {}
+    x.pattern = f.string("pattern")? ?? ""
+    if x.pattern.is_empty() { fail bad("pattern") }
+    x.netclass = f.string("netclass")? ?? ""
+    if x.netclass.is_empty() { fail bad("netclass") }
+    x.extra = move f
+    x
+}
+
+fn NetClassPattern.json(x: NetClassPattern) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("pattern", .Str(x.pattern.clone()))
+    f.put("netclass", .Str(x.netclass.clone()))
+    f.json()
+}
+
+pub struct NetSettings {
+    meta: Meta = Meta {}
+    classes: Vec<NetClass> = []
+    netclass_patterns: Vec<NetClassPattern> = []
+    netclass_assignments: Map<str, Assignment> = Map.new<str, Assignment>()
+    net_colors: Map<str, str> = Map.new<str, str>()
+    extra: Fields = Fields {}
+}
+
+fn NetSettings.read(value: std.json.Value) -> NetSettings fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = NetSettings {}
+    x.meta = Meta.read(f.take("meta"))?
+    for item in f.array("classes")? { x.classes.push(NetClass.read(item)?) }
+    for item in f.array("netclass_patterns")? { x.netclass_patterns.push(NetClassPattern.read(item)?) }
+    x.netclass_assignments = assignments(f.take("netclass_assignments"))?
+    x.net_colors = string_map(f.take("net_colors"))?
+    x.extra = move f
+    x
+}
+
+fn NetSettings.json(x: NetSettings) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("meta", x.meta.json())
+    let classes = Vec.new<std.json.Value>()
+    for item in x.classes { classes.push(item.json()) }
+    f.put("classes", .List { items: classes.items })
+    let netclass_patterns = Vec.new<std.json.Value>()
+    for item in x.netclass_patterns { netclass_patterns.push(item.json()) }
+    f.put("netclass_patterns", .List { items: netclass_patterns.items })
+    f.put("netclass_assignments", assignment_json(x.netclass_assignments))
+    f.put("net_colors", map_json(x.net_colors))
+    f.json()
+}
+

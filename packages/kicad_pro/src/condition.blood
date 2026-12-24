@@ -1,0 +1,253 @@
+namespace kicad_pro
+
+pub struct Item {
+    net: str = ""
+    netclass: str = ""
+    layer: str = ""
+    item_type: str = ""
+    footprint: str = ""
+    reference: str = ""
+}
+
+pub fn Project.resolve_item(p: Project, move item: Item) -> Item {
+    let resolved = p.resolve(item.net)
+    item.netclass = std.text.join(resolved.classes, ",")
+    item
+}
+
+@derive(Copy, Eq)
+pub enum Property { Net, NetClass, Layer, Type, Footprint, Reference }
+
+pub enum Operand {
+    Literal(str)
+    Field { second: bool, property: Property }
+}
+
+@derive(Copy, Eq)
+pub enum Operator { Equal, Unequal, Less, Greater, AtMost, AtLeast, Exact }
+
+/// Postorder condition tree. Comparisons push a value, boolean nodes combine them.
+pub enum Predicate {
+    Compare { lhs: Operand, op: Operator, rhs: Operand }
+    Not
+    And
+    Or
+}
+
+pub struct Condition {
+    source: str
+    nodes: Vec<Predicate>
+}
+
+pub struct RuleError {
+    offset: u64
+    message: str
+}
+
+struct Scanner {
+    text: str
+    pos: u64 = 0
+    base: u64 = 0
+    nodes: Vec<Predicate> = []
+}
+
+fn Scanner.error(s: Scanner, message: str) -> RuleError {
+    RuleError { offset: s.base + s.pos, message: message.clone() }
+}
+
+fn Scanner.space(mut s: Scanner) {
+    while s.pos < s.text.len() && s.text.byte(s.pos) <= 32 { s.pos += 1 }
+}
+
+fn Scanner.eat(mut s: Scanner, token: str) -> bool {
+    s.space()
+    if !s.text[s.pos..s.text.len()].starts_with(token) { return false }
+    s.pos += token.len()
+    true
+}
+
+fn Scanner.word(mut s: Scanner) -> str fails { RuleError } {
+    s.space()
+    let start = s.pos
+    while s.pos < s.text.len() {
+        let c = s.text.byte(s.pos)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') { break }
+        s.pos += 1
+    }
+    if start == s.pos { fail s.error("expected identifier") }
+    let word = ""
+    word.push(s.text[start..s.pos])
+    std.text.ascii_lower_str(word)
+}
+
+fn Scanner.literal(mut s: Scanner) -> str fails { RuleError } {
+    s.space()
+    if s.pos == s.text.len() { fail s.error("missing string") }
+    let quote = s.text.byte(s.pos)
+    if quote != '\'' && quote != '"' { fail s.error("expected quoted string") }
+    s.pos += 1
+    let out = ""
+    while s.pos < s.text.len() {
+        if s.text.byte(s.pos) == quote { s.pos += 1; return out }
+        if s.text.byte(s.pos) == '\\' {
+            s.pos += 1
+            if s.pos == s.text.len() { break }
+        }
+        let end = s.pos + std.text.decode_char(s.text, s.pos).len
+        out.push(s.text[s.pos..end])
+        s.pos = end
+    }
+    fail s.error("unclosed string")
+}
+
+fn Scanner.field(mut s: Scanner) -> (bool, str) fails { RuleError } {
+    let object = s.word()?
+    if (object != "a" && object != "b") || !s.eat(".") { fail s.error("expected A. or B.") }
+    (object == "b", s.word()?)
+}
+
+fn Scanner.property(s: Scanner, name: str) -> Property fails { RuleError } {
+    match name {
+        "net" | "netname" => .Net,
+        "netclass" => .NetClass,
+        "layer" => .Layer,
+        "type" | "itemtype" => .Type,
+        "footprint" | "footprintname" | "footprintid" | "library_identifier" => .Footprint,
+        "reference" | "refdes" => .Reference,
+        _ => fail s.error("unsupported property $name"),
+    }
+}
+
+fn Scanner.operator(mut s: Scanner) -> Operator fails { RuleError } {
+    if s.eat("==") { return .Equal }
+    if s.eat("!=") { return .Unequal }
+    if s.eat("<=") { return .AtMost }
+    if s.eat(">=") { return .AtLeast }
+    if s.eat("<") { return .Less }
+    if s.eat(">") { return .Greater }
+    fail s.error("expected comparison")
+}
+
+fn Scanner.comparison(mut s: Scanner) fails { RuleError } {
+    let (second, name) = s.field()?
+    if s.eat("(") {
+        let property: Property = match name {
+            "hasnetclass" | "hasexactnetclass" => .NetClass,
+            "infootprint" | "insidefootprint" | "memberoffootprint" | "intersectsfootprint" => .Footprint,
+            "existsonlayer" | "onlayer" => .Layer,
+            _ => fail s.error("unsupported predicate $name"),
+        }
+        let arg = s.literal()?
+        if !s.eat(")") { fail s.error("expected closing parenthesis") }
+        let op = if name == "hasexactnetclass" { Operator.Exact } else { Operator.Equal }
+        s.nodes.push(.Compare { lhs: .Field { second, property }, op, rhs: .Literal(move arg) })
+        return
+    }
+    let lhs = Operand.Field { second, property: s.property(name)? }
+    let op = s.operator()?
+    s.space()
+    if s.pos == s.text.len() { fail s.error("missing comparison operand") }
+    let rhs: Operand = if s.text.byte(s.pos) == '\'' || s.text.byte(s.pos) == '"' {
+        .Literal(s.literal()?)
+    } else {
+        let (other, key) = s.field()?
+        .Field { second: other, property: s.property(key)? }
+    }
+    s.nodes.push(.Compare { lhs: move lhs, op, rhs: move rhs })
+}
+
+// KiCad evaluates && and || left to right at equal precedence.
+fn Scanner.expression(mut s: Scanner, depth: u64) fails { RuleError } {
+    if depth > 128 { fail s.error("condition nested too deeply") }
+    let combine: Option<Predicate> = .None
+    while true {
+        let negate = false
+        while s.eat("!") { negate = !negate }
+        if s.eat("(") {
+            s.expression(depth + 1)?
+            if !s.eat(")") { fail s.error("expected closing parenthesis") }
+        } else { s.comparison()? }
+        if negate { s.nodes.push(.Not) }
+        if move combine is .Some(node) { s.nodes.push(move node) }
+        if s.eat("&&") { combine = .Some(.And) }
+        else if s.eat("||") { combine = .Some(.Or) }
+        else { break }
+    }
+}
+
+fn compile_condition(text: str, base: u64) -> Condition fails { RuleError } {
+    let s = Scanner { text: text.clone(), base }
+    s.expression(0)?
+    s.space()
+    if s.pos != text.len() { fail s.error("trailing input") }
+    Condition { source: s.text, nodes: s.nodes }
+}
+
+pub fn parse_condition(text: str) -> Condition fails { RuleError } {
+    compile_condition(text, 0)?
+}
+
+fn Item.value(item: Item, key: Property) -> view str {
+    match key {
+        .Net => item.net,
+        .NetClass => item.netclass,
+        .Layer => item.layer,
+        .Type => item.item_type,
+        .Footprint => item.footprint,
+        .Reference => item.reference,
+    }
+}
+
+fn operand(v: Operand, a: Item, b: Item) -> str {
+    match v {
+        .Literal(s) => s.clone(),
+        .Field { second, property } => if second { "${b.value(property)}" } else { "${a.value(property)}" },
+    }
+}
+
+fn compare(lhs: Operand, op: Operator, rhs: Operand, a: Item, b: Item) -> bool {
+    let x = operand(lhs, a, b)
+    let y = operand(rhs, a, b)
+    match op {
+        .Less => return x < y,
+        .Greater => return x > y,
+        .AtLeast => return x >= y,
+        .AtMost => return x <= y,
+        .Exact => return x.replace(", ", ",") == y.replace(", ", ","),
+        .Equal | .Unequal => {},
+    }
+    let same = x == y
+    if rhs is .Literal(_) {
+        same = matches(y, x)
+        if lhs is .Field { property, .. } {
+            if property == Property.NetClass {
+                for name in x.split(",") {
+                    if matches(y, name.trim()) { same = true }
+                }
+            } else if property == Property.Type {
+                same = matches(std.text.ascii_lower_str(y), std.text.ascii_lower_str(x))
+            }
+        }
+    }
+    if op == Operator.Unequal { !same } else { same }
+}
+
+/// Evaluate a single ordering. RuleSet.query_pair checks both A/B orderings.
+pub fn Condition.evaluate(c: Condition, a: Item, b: Item) -> bool {
+    let stack = Vec.new<bool>()
+    for node in c.nodes {
+        match node {
+            .Compare { lhs, op, rhs } => stack.push(compare(lhs, op, rhs, a, b)),
+            .Not => {
+                let value = stack.pop() ?? false
+                stack.push(!value)
+            },
+            .And | .Or => {
+                let right = stack.pop() ?? false
+                let left = stack.pop() ?? false
+                if node is .And { stack.push(left && right) } else { stack.push(left || right) }
+            },
+        }
+    }
+    stack.len() == 1 && stack[0]
+}

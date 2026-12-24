@@ -1,0 +1,110 @@
+namespace kicad_pro
+
+test "custom rules version units layers and multiple constraints" {
+    let set = parse_dru(r#"# first line
+(version 1)
+(rule "outer geometry" (layer outer) (severity warning)
+    (condition "A.Type == 'Track' && A.NetName == 'USB_?'")
+    (constraint track_width (min 6mil) (opt 0.2mm) (max 0.01in))
+    (constraint edge_clearance (min -1)))
+(rule "inner" (layer inner)
+    (constraint via_diameter (min 500um))
+    (constraint annular_width (min 4th))
+    (constraint hole_clearance (min 200000nm))) # final comment"#)?
+    assert set.version == 1 && set.rules.len() == 2
+    let item = Item { net: "USB_P", layer: "B.Cu", item_type: "track" }
+    let .Some(hit) = set.query(.TrackWidth, item) else { assert false; return }
+    assert hit.severity == Severity.Warning
+    assert (hit.constraint.min ?? 0) == 152400
+    assert (hit.constraint.opt ?? 0) == 200000
+    assert (hit.constraint.max ?? 0) == 254000
+    assert hit.violates(152399)
+    assert !hit.violates(152400)
+    assert !hit.violates(254000)
+    assert hit.violates(254001)
+    assert set.query(.EdgeClearance, item).is_some()
+    assert set.query(.AnnularWidth, item).is_none()
+    item.layer = "In2.Cu"
+    assert set.query(.TrackWidth, item).is_none()
+    assert set.query(.AnnularWidth, item).is_some()
+    assert (set.rules[1].constraints[0].min ?? 0) == 500000
+    assert (set.rules[1].constraints[1].min ?? 0) == 101600
+    assert (set.rules[1].constraints[2].min ?? 0) == 200000
+    assert (set.rules[0].constraints[1].min ?? 0) == -1
+}
+
+test "clearance matches unordered pairs over both classes and net comparisons" {
+    let set = parse_dru(r#"(version 1)
+    (rule "general" (constraint clearance (min 0.12mm)))
+    (rule "power pad"
+        (condition "A.hasNetclass('Power') && B.Type == 'Pad' && A.NetName != B.NetName")
+        (constraint clearance (min 0.5mm)))
+    (rule "exception" (severity ignore)
+        (condition "A.Footprint == 'Lib:R_*' && B.Reference == 'J?'")
+        (constraint clearance (min 0)))"#)?
+    let p = parse(r#"{"net_settings":{"classes":[{"name":"Default"},{"name":"Power","nets":["VDD"]}]}}"#)?
+    let a = p.resolve_item(Item { net: "VDD", item_type: "Track" })
+    let b = Item { net: "GND", item_type: "Pad", reference: "J1" }
+    let .Some(hit) = set.query_pair(.Clearance, b, a) else { assert false; return }
+    assert hit.name == "power pad"
+    assert hit.severity == Severity.Error
+    assert (hit.constraint.min ?? 0) == 500000
+    b.net = "VDD"
+    let .Some(general) = set.query_pair(.Clearance, a, b) else { assert false; return }
+    assert general.name == "general"
+    a.footprint = "Lib:R_0402"
+    let .Some(ignored) = set.query_pair(.Clearance, a, b) else { assert false; return }
+    assert ignored.severity == Severity.Ignore
+    assert ignored.name == "exception"
+    assert !ignored.violates(-1)
+}
+
+test "disallow respects listed item types layer and footprint" {
+    let set = parse_dru(r#"(version 1)
+    (rule banned (layer "F.Cu") (severity exclusion)
+        (condition "A.inFootprint('QFN*') && !(A.NetClass == 'Safe' || A.Net == 'GND')")
+        (constraint disallow via track))"#)?
+    let item = Item { item_type: "Via", layer: "F.Cu", footprint: "QFN-32", netclass: "Power, Default" }
+    let .Some(hit) = set.query(.Disallow, item) else { assert false; return }
+    assert hit.severity == Severity.Exclusion
+    assert hit.violates(0)
+    item.item_type = "Pad"
+    assert set.query(.Disallow, item).is_none()
+    item.item_type = "Track"
+    item.netclass = "Power, Safe"
+    assert set.query(.Disallow, item).is_none()
+    item.netclass = "Power"
+    item.net = "GND"
+    assert set.query(.Disallow, item).is_none()
+}
+
+test "condition grouping and equal boolean precedence" {
+    let a = Item { net: "A", layer: "F.Cu", netclass: "A, B" }
+    let b = Item { net: "B" }
+    assert !parse_condition("A.Net == 'A' || B.Net == 'X' && B.Layer == 'F.Cu'")?.evaluate(a, b)
+    assert parse_condition("A.Net == 'A' || (B.Net == 'X' && B.Layer == 'F.Cu')")?.evaluate(a, b)
+    assert parse_condition("!!A.hasExactNetclass('A,B') && A.Layer == '*.Cu'")?.evaluate(a, b)
+    assert parse_condition("A.NetClass == 'B' && A.Net != B.Net")?.evaluate(a, b)
+}
+
+test "invalid rules fail without broadening the matching set" {
+    for source in ["", "(rule noheader)", "(version 2)", "(version 1) (rule a)",
+        "(version 1)(rule a (constraint clearance))",
+        "(version 1)(rule b (constraint clearance (min 1foo)))",
+        "(version 1)(rule a (constraint track_width (min 1)(min 2)))",
+        "(version 1)(rule x (severity other)(constraint disallow track))",
+        "(version 1)(rule x (constraint disallow track)",
+        r#"(version 1)(rule x (condition "A.Unknown == 'a'") (constraint disallow via))"#,
+        r#"(version 1)(rule x (condition "A.NetName == 'unterminated") (constraint disallow via))"#] {
+        let result = try parse_dru(source)
+        assert result.is_err()
+    }
+}
+
+test "arithmetic bounds convert before rounding and reject divide by zero" {
+    let rules = parse_dru("(version 1)(rule p (constraint clearance (min 0.1mm + (4mil * 2) / 2) (opt 1mm/4)))")?
+    assert (rules.rules[0].constraints[0].min ?? 0) == 201600
+    assert (rules.rules[0].constraints[0].opt ?? 0) == 250000
+    let invalid_rule = try parse_dru("(version 1)(rule p (constraint clearance (min 1mm / 0)))")
+    assert invalid_rule.is_err()
+}

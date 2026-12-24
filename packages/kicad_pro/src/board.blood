@@ -1,0 +1,286 @@
+namespace kicad_pro
+
+pub struct DesignRules {
+    max_error: Option<i64> = .None
+    min_clearance: Option<i64> = .None
+    min_connection: Option<i64> = .None
+    min_copper_edge_clearance: Option<i64> = .None
+    min_hole_clearance: Option<i64> = .None
+    min_hole_to_hole: Option<i64> = .None
+    min_microvia_diameter: Option<i64> = .None
+    min_microvia_drill: Option<i64> = .None
+    min_silk_clearance: Option<i64> = .None
+    min_text_height: Option<i64> = .None
+    min_text_thickness: Option<i64> = .None
+    min_through_hole_diameter: Option<i64> = .None
+    min_track_width: Option<i64> = .None
+    min_via_annular_width: Option<i64> = .None
+    min_via_diameter: Option<i64> = .None
+    min_via_drill: Option<i64> = .None
+    min_annular_width: Option<i64> = .None
+    solder_mask_to_copper_clearance: Option<i64> = .None
+    solder_mask_min_width: Option<i64> = .None
+    min_solder_mask_bridge: Option<i64> = .None
+    min_groove_width: Option<i64> = .None
+    min_resolved_spokes: Option<i64> = .None
+    allow_blind_buried_vias: Option<bool> = .None
+    allow_microvias: Option<bool> = .None
+    use_height_for_length_calcs: Option<bool> = .None
+    extra: Fields = Fields {}
+}
+
+fn DesignRules.read(value: std.json.Value) -> DesignRules fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = DesignRules {}
+    x.max_error = f.size("max_error", MM)?
+    x.min_clearance = f.size("min_clearance", MM)?
+    x.min_connection = f.size("min_connection", MM)?
+    x.min_copper_edge_clearance = f.size("min_copper_edge_clearance", MM)?
+    x.min_hole_clearance = f.size("min_hole_clearance", MM)?
+    x.min_hole_to_hole = f.size("min_hole_to_hole", MM)?
+    x.min_microvia_diameter = f.size("min_microvia_diameter", MM)?
+    x.min_microvia_drill = f.size("min_microvia_drill", MM)?
+    x.min_silk_clearance = f.size("min_silk_clearance", MM)?
+    x.min_text_height = f.size("min_text_height", MM)?
+    x.min_text_thickness = f.size("min_text_thickness", MM)?
+    x.min_through_hole_diameter = f.size("min_through_hole_diameter", MM)?
+    x.min_track_width = f.size("min_track_width", MM)?
+    x.min_via_annular_width = f.size("min_via_annular_width", MM)?
+    x.min_via_diameter = f.size("min_via_diameter", MM)?
+    x.min_via_drill = f.size("min_via_drill", MM)?
+    x.min_annular_width = f.size("min_annular_width", MM)?
+    x.solder_mask_to_copper_clearance = f.size("solder_mask_to_copper_clearance", MM)?
+    x.solder_mask_min_width = f.size("solder_mask_min_width", MM)?
+    x.min_solder_mask_bridge = f.size("min_solder_mask_bridge", MM)?
+    x.min_groove_width = f.size("min_groove_width", MM)?
+    x.min_resolved_spokes = f.integer("min_resolved_spokes")?
+    x.allow_blind_buried_vias = f.boolean("allow_blind_buried_vias")?
+    x.allow_microvias = f.boolean("allow_microvias")?
+    x.use_height_for_length_calcs = f.boolean("use_height_for_length_calcs")?
+    x.extra = move f
+    x
+}
+
+fn DesignRules.json(x: DesignRules) -> std.json.Value {
+    let f = x.extra.clone()
+    if x.max_error is .Some(v) { f.put("max_error", number(v, MM)) }
+    if x.min_clearance is .Some(v) { f.put("min_clearance", number(v, MM)) }
+    if x.min_connection is .Some(v) { f.put("min_connection", number(v, MM)) }
+    if x.min_copper_edge_clearance is .Some(v) { f.put("min_copper_edge_clearance", number(v, MM)) }
+    if x.min_hole_clearance is .Some(v) { f.put("min_hole_clearance", number(v, MM)) }
+    if x.min_hole_to_hole is .Some(v) { f.put("min_hole_to_hole", number(v, MM)) }
+    if x.min_microvia_diameter is .Some(v) { f.put("min_microvia_diameter", number(v, MM)) }
+    if x.min_microvia_drill is .Some(v) { f.put("min_microvia_drill", number(v, MM)) }
+    if x.min_silk_clearance is .Some(v) { f.put("min_silk_clearance", number(v, MM)) }
+    if x.min_text_height is .Some(v) { f.put("min_text_height", number(v, MM)) }
+    if x.min_text_thickness is .Some(v) { f.put("min_text_thickness", number(v, MM)) }
+    if x.min_through_hole_diameter is .Some(v) { f.put("min_through_hole_diameter", number(v, MM)) }
+    if x.min_track_width is .Some(v) { f.put("min_track_width", number(v, MM)) }
+    if x.min_via_annular_width is .Some(v) { f.put("min_via_annular_width", number(v, MM)) }
+    if x.min_via_diameter is .Some(v) { f.put("min_via_diameter", number(v, MM)) }
+    if x.min_via_drill is .Some(v) { f.put("min_via_drill", number(v, MM)) }
+    if x.min_annular_width is .Some(v) { f.put("min_annular_width", number(v, MM)) }
+    if x.solder_mask_to_copper_clearance is .Some(v) { f.put("solder_mask_to_copper_clearance", number(v, MM)) }
+    if x.solder_mask_min_width is .Some(v) { f.put("solder_mask_min_width", number(v, MM)) }
+    if x.min_solder_mask_bridge is .Some(v) { f.put("min_solder_mask_bridge", number(v, MM)) }
+    if x.min_groove_width is .Some(v) { f.put("min_groove_width", number(v, MM)) }
+    if x.min_resolved_spokes is .Some(v) { f.put("min_resolved_spokes", std.json.Value.from_i64(v)) }
+    if x.allow_blind_buried_vias is .Some(v) { f.put("allow_blind_buried_vias", .Bool(v)) }
+    if x.allow_microvias is .Some(v) { f.put("allow_microvias", .Bool(v)) }
+    if x.use_height_for_length_calcs is .Some(v) { f.put("use_height_for_length_calcs", .Bool(v)) }
+    f.json()
+}
+
+pub struct ViaDimensions {
+    diameter: Option<i64> = .None
+    drill: Option<i64> = .None
+    extra: Fields = Fields {}
+}
+
+fn ViaDimensions.read(value: std.json.Value) -> ViaDimensions fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = ViaDimensions {}
+    x.diameter = f.size("diameter", MM)?
+    x.drill = f.size("drill", MM)?
+    x.extra = move f
+    x
+}
+
+fn ViaDimensions.json(x: ViaDimensions) -> std.json.Value {
+    let f = x.extra.clone()
+    if x.diameter is .Some(v) { f.put("diameter", number(v, MM)) }
+    if x.drill is .Some(v) { f.put("drill", number(v, MM)) }
+    f.json()
+}
+
+pub struct DiffPairDimensions {
+    gap: Option<i64> = .None
+    via_gap: Option<i64> = .None
+    width: Option<i64> = .None
+    extra: Fields = Fields {}
+}
+
+fn DiffPairDimensions.read(value: std.json.Value) -> DiffPairDimensions fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = DiffPairDimensions {}
+    x.gap = f.size("gap", MM)?
+    x.via_gap = f.size("via_gap", MM)?
+    x.width = f.size("width", MM)?
+    x.extra = move f
+    x
+}
+
+fn DiffPairDimensions.json(x: DiffPairDimensions) -> std.json.Value {
+    let f = x.extra.clone()
+    if x.gap is .Some(v) { f.put("gap", number(v, MM)) }
+    if x.via_gap is .Some(v) { f.put("via_gap", number(v, MM)) }
+    if x.width is .Some(v) { f.put("width", number(v, MM)) }
+    f.json()
+}
+
+pub struct BoardDefaults {
+    board_outline_line_width: Option<i64> = .None
+    copper_line_width: Option<i64> = .None
+    copper_text_size_h: Option<i64> = .None
+    copper_text_size_v: Option<i64> = .None
+    copper_text_thickness: Option<i64> = .None
+    courtyard_line_width: Option<i64> = .None
+    fab_line_width: Option<i64> = .None
+    fab_text_size_h: Option<i64> = .None
+    fab_text_size_v: Option<i64> = .None
+    fab_text_thickness: Option<i64> = .None
+    silk_line_width: Option<i64> = .None
+    silk_text_size_h: Option<i64> = .None
+    silk_text_size_v: Option<i64> = .None
+    silk_text_thickness: Option<i64> = .None
+    other_line_width: Option<i64> = .None
+    other_text_size_h: Option<i64> = .None
+    other_text_size_v: Option<i64> = .None
+    other_text_thickness: Option<i64> = .None
+    extra: Fields = Fields {}
+}
+
+fn BoardDefaults.read(value: std.json.Value) -> BoardDefaults fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = BoardDefaults {}
+    x.board_outline_line_width = f.size("board_outline_line_width", MM)?
+    x.copper_line_width = f.size("copper_line_width", MM)?
+    x.copper_text_size_h = f.size("copper_text_size_h", MM)?
+    x.copper_text_size_v = f.size("copper_text_size_v", MM)?
+    x.copper_text_thickness = f.size("copper_text_thickness", MM)?
+    x.courtyard_line_width = f.size("courtyard_line_width", MM)?
+    x.fab_line_width = f.size("fab_line_width", MM)?
+    x.fab_text_size_h = f.size("fab_text_size_h", MM)?
+    x.fab_text_size_v = f.size("fab_text_size_v", MM)?
+    x.fab_text_thickness = f.size("fab_text_thickness", MM)?
+    x.silk_line_width = f.size("silk_line_width", MM)?
+    x.silk_text_size_h = f.size("silk_text_size_h", MM)?
+    x.silk_text_size_v = f.size("silk_text_size_v", MM)?
+    x.silk_text_thickness = f.size("silk_text_thickness", MM)?
+    x.other_line_width = f.size("other_line_width", MM)?
+    x.other_text_size_h = f.size("other_text_size_h", MM)?
+    x.other_text_size_v = f.size("other_text_size_v", MM)?
+    x.other_text_thickness = f.size("other_text_thickness", MM)?
+    x.extra = move f
+    x
+}
+
+fn BoardDefaults.json(x: BoardDefaults) -> std.json.Value {
+    let f = x.extra.clone()
+    if x.board_outline_line_width is .Some(v) { f.put("board_outline_line_width", number(v, MM)) }
+    if x.copper_line_width is .Some(v) { f.put("copper_line_width", number(v, MM)) }
+    if x.copper_text_size_h is .Some(v) { f.put("copper_text_size_h", number(v, MM)) }
+    if x.copper_text_size_v is .Some(v) { f.put("copper_text_size_v", number(v, MM)) }
+    if x.copper_text_thickness is .Some(v) { f.put("copper_text_thickness", number(v, MM)) }
+    if x.courtyard_line_width is .Some(v) { f.put("courtyard_line_width", number(v, MM)) }
+    if x.fab_line_width is .Some(v) { f.put("fab_line_width", number(v, MM)) }
+    if x.fab_text_size_h is .Some(v) { f.put("fab_text_size_h", number(v, MM)) }
+    if x.fab_text_size_v is .Some(v) { f.put("fab_text_size_v", number(v, MM)) }
+    if x.fab_text_thickness is .Some(v) { f.put("fab_text_thickness", number(v, MM)) }
+    if x.silk_line_width is .Some(v) { f.put("silk_line_width", number(v, MM)) }
+    if x.silk_text_size_h is .Some(v) { f.put("silk_text_size_h", number(v, MM)) }
+    if x.silk_text_size_v is .Some(v) { f.put("silk_text_size_v", number(v, MM)) }
+    if x.silk_text_thickness is .Some(v) { f.put("silk_text_thickness", number(v, MM)) }
+    if x.other_line_width is .Some(v) { f.put("other_line_width", number(v, MM)) }
+    if x.other_text_size_h is .Some(v) { f.put("other_text_size_h", number(v, MM)) }
+    if x.other_text_size_v is .Some(v) { f.put("other_text_size_v", number(v, MM)) }
+    if x.other_text_thickness is .Some(v) { f.put("other_text_thickness", number(v, MM)) }
+    f.json()
+}
+
+pub struct DesignSettings {
+    meta: Meta = Meta {}
+    defaults: BoardDefaults = BoardDefaults {}
+    rules: DesignRules = DesignRules {}
+    track_widths: Vec<i64> = []
+    via_dimensions: Vec<ViaDimensions> = []
+    diff_pair_dimensions: Vec<DiffPairDimensions> = []
+    drc_exclusions: Vec<Exclusion> = []
+    rule_severities: Map<str, Severity> = Map.new<str, Severity>()
+    solder_mask_min_width: Option<i64> = .None
+    solder_mask_clearance: Option<i64> = .None
+    solder_paste_clearance: Option<i64> = .None
+    extra: Fields = Fields {}
+}
+
+fn DesignSettings.read(value: std.json.Value) -> DesignSettings fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = DesignSettings {}
+    x.meta = Meta.read(f.take("meta"))?
+    x.defaults = BoardDefaults.read(f.take("defaults"))?
+    x.rules = DesignRules.read(f.take("rules"))?
+    for item in f.array("track_widths")? { x.track_widths.push(dimension(item, "track_widths", MM)?) }
+    for item in f.array("via_dimensions")? { x.via_dimensions.push(ViaDimensions.read(item)?) }
+    for item in f.array("diff_pair_dimensions")? { x.diff_pair_dimensions.push(DiffPairDimensions.read(item)?) }
+    for item in f.array("drc_exclusions")? { x.drc_exclusions.push(Exclusion.read(item)?) }
+    x.rule_severities = severities(f.take("rule_severities"))?
+    x.solder_mask_min_width = f.size("solder_mask_min_width", MM)?
+    x.solder_mask_clearance = f.size("solder_mask_clearance", MM)?
+    x.solder_paste_clearance = f.size("solder_paste_clearance", MM)?
+    x.extra = move f
+    x
+}
+
+fn DesignSettings.json(x: DesignSettings) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("meta", x.meta.json())
+    f.put("defaults", x.defaults.json())
+    f.put("rules", x.rules.json())
+    let track_widths = Vec.new<std.json.Value>()
+    for item in x.track_widths { track_widths.push(number(item, MM)) }
+    f.put("track_widths", .List { items: track_widths.items })
+    let via_dimensions = Vec.new<std.json.Value>()
+    for item in x.via_dimensions { via_dimensions.push(item.json()) }
+    f.put("via_dimensions", .List { items: via_dimensions.items })
+    let diff_pair_dimensions = Vec.new<std.json.Value>()
+    for item in x.diff_pair_dimensions { diff_pair_dimensions.push(item.json()) }
+    f.put("diff_pair_dimensions", .List { items: diff_pair_dimensions.items })
+    let drc_exclusions = Vec.new<std.json.Value>()
+    for item in x.drc_exclusions { drc_exclusions.push(item.json()) }
+    f.put("drc_exclusions", .List { items: drc_exclusions.items })
+    f.put("rule_severities", severity_json(x.rule_severities))
+    if x.solder_mask_min_width is .Some(v) { f.put("solder_mask_min_width", number(v, MM)) }
+    if x.solder_mask_clearance is .Some(v) { f.put("solder_mask_clearance", number(v, MM)) }
+    if x.solder_paste_clearance is .Some(v) { f.put("solder_paste_clearance", number(v, MM)) }
+    f.json()
+}
+
+pub struct Board {
+    design_settings: DesignSettings = DesignSettings {}
+    extra: Fields = Fields {}
+}
+
+fn Board.read(value: std.json.Value) -> Board fails { std.json.Bad } {
+    let f = Fields.read(value)?
+    let x = Board {}
+    x.design_settings = DesignSettings.read(f.take("design_settings"))?
+    x.extra = move f
+    x
+}
+
+fn Board.json(x: Board) -> std.json.Value {
+    let f = x.extra.clone()
+    f.put("design_settings", x.design_settings.json())
+    f.json()
+}
+

@@ -1,0 +1,99 @@
+namespace kicad_pro
+
+@derive(Copy, Eq)
+pub enum Severity { Error, Warning, Ignore, Exclusion, Info }
+
+fn severity(s: str) -> Option<Severity> {
+    match s {
+        "error" => .Some(.Error),
+        "warning" => .Some(.Warning),
+        "ignore" => .Some(.Ignore),
+        "exclusion" => .Some(.Exclusion),
+        "info" => .Some(.Info),
+        _ => .None,
+    }
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+        .Ignore => "ignore",
+        .Exclusion => "exclusion",
+        .Info => "info",
+    }
+}
+
+fn severities(v: std.json.Value) -> Map<str, Severity> fails { std.json.Bad } {
+    let values = string_map(v)?
+    let out = Map.new<str, Severity>()
+    for key in values.keys_view() {
+        let .Some(s) = severity(values.get(key) ?? "") else { fail bad(key) }
+        out.insert(key.clone(), s)
+    }
+    out
+}
+
+fn severity_json(values: Map<str, Severity>) -> std.json.Value {
+    let obj = std.json.object()
+    values.for_each { k, s => obj.push(k, .Str(s.label())) }
+    obj.finish()
+}
+
+/// Older projects store bare marker signatures, newer ones include comments.
+pub struct Exclusion {
+    marker: str
+    comment: Option<str> = .None
+}
+
+fn Exclusion.read(v: std.json.Value) -> Exclusion fails { std.json.Bad } {
+    if v is .Str { value } { return Exclusion { marker: value.clone() } }
+    let pair = strings(v, "exclusion")?
+    if pair.len() != 2 { fail bad("exclusion") }
+    Exclusion { marker: pair[0].clone(), comment: .Some(pair[1].clone()) }
+}
+
+fn Exclusion.json(e: Exclusion) -> std.json.Value {
+    if e.comment is .Some(c) { return string_list([e.marker.clone(), c.clone()]) }
+    .Str(e.marker.clone())
+}
+
+pub struct Sheet { uuid: str, name: str }
+
+fn Sheet.read(v: std.json.Value) -> Sheet fails { std.json.Bad } {
+    let pair = strings(v, "sheets")?
+    if pair.len() != 2 { fail bad("sheets") }
+    Sheet { uuid: pair[0].clone(), name: pair[1].clone() }
+}
+
+fn Sheet.json(s: Sheet) -> std.json.Value {
+    string_list([s.uuid.clone(), s.name.clone()])
+}
+
+/// Single class strings (legacy) and ordered class lists both occur.
+pub enum Assignment { Single(str), Multiple(Vec<str>) }
+
+fn assignments(v: std.json.Value) -> Map<str, Assignment> fails { std.json.Bad } {
+    let f = Fields.read(v)?
+    let out = Map.new<str, Assignment>()
+    for key in f.values.keys_view() {
+        let .Some(value) = f.values.get_view(key) else { fail bad(key) }
+        if value is .Str { value: name } {
+            out.insert(key.clone(), .Single(name.clone()))
+        } else if value.is_array() {
+            out.insert(key.clone(), .Multiple(strings(value, key)?))
+        } else { fail bad(key) }
+    }
+    out
+}
+
+fn assignment_json(values: Map<str, Assignment>) -> std.json.Value {
+    let obj = std.json.object()
+    values.for_each { k, a =>
+        match a {
+            .Single(s) => obj.push(k, .Str(s.clone())),
+            .Multiple(names) => obj.push(k, string_list(names)),
+        }
+    }
+    obj.finish()
+}
