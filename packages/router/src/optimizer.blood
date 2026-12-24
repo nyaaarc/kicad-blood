@@ -41,7 +41,11 @@ pub fn optimize(board: Board, route: Route, others: [Route]) -> Vec<Point> {
     while i + 1 < pts.len() {
         let j = pts.len() - 1
         while j > i + 1 {
-            if aligned(pts[i],pts[j]) && clear(board,route,pts[i],pts[j],obstacles) { break }
+            // A vertical shortcut may reuse a checked barrel at either
+            // endpoint, never introduce a new drill after search.
+            let planar = pts[i].layer == pts[j].layer
+            let barrel = pts[i].layer != pts[i+1].layer || pts[j-1].layer != pts[j].layer
+            if (planar || barrel) && aligned(pts[i],pts[j]) && clear(board,route,pts[i],pts[j],obstacles) { break }
             j = j - 1
         }
         if pts[j] != pts[i] { short.push(pts[j]) }

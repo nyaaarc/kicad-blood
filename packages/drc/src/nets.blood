@@ -119,16 +119,26 @@ pub fn resolve_artwork(mut board: DrcBoard) {
         else { contacts.push(Pair { a: pair.b, b: pair.a }) }
     }
     let nets = Map.new<u64,Vec<i64>>()
+    let groups = Map.new<u64,u64>()
     for pair in contacts {
         let net = board.items[pair.b].net
         if net <= 0 { continue }
         let root = sets.root(pair.a)
+        // A drawing can belong to only one tie. Zero stays ambiguous once
+        // two groups meet. Ungrouped pads are checked individually.
+        let group = board.items[pair.b].tie_group
+        if group != 0 {
+            let prior = groups.lookup(root) ?? group
+            groups.insert(root,if prior == group { group } else { 0 })
+        }
         let ids = nets.lookup(root) ?? []
         if !ids.contains(net) { ids.push(net); nets.insert(root,move ids) }
     }
     for i in 0..board.items.len() {
-        let .Some(ids) = nets.lookup(sets.root(i)) else { continue }
+        let root = sets.root(i)
+        let .Some(ids) = nets.lookup(root) else { continue }
         if ids.len() == 1 { board.items[i].net = ids[0] }
+        board.items[i].tie_group = groups.lookup(root) ?? 0
         board.items[i].contact_nets = move ids
     }
 }

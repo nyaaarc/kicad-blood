@@ -21,6 +21,46 @@ test "bridge MST and audited PathFinder route close a real airwire" {
     assert compute_ratsnest(b)?.wires.is_empty()
     assert run_drc(b,.None,.None)?.summary.unconnected == 0
 }
+test "same-net branches share a drill or respect drill spacing after optimization" {
+    let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}}}"#)?
+    for offset in [0i64,500000i64] {
+        let b = fixture()?
+        b.footprints[0].at = pt(5000000,4000000)
+        b.footprints[0].pads[0].size = pt(200000,200000)
+        b.footprints[1].at = pt(5000000,2000000)
+        b.footprints[1].pads[0].layers = ["B.Cu"]
+        let bottom = b.footprints[1].clone()
+        bottom.at = pt(5000000+offset,6000000)
+        b.footprints.push(move bottom)
+        if offset > 0 {
+            let front = b.footprints[0].clone()
+            front.at.x += offset
+            b.footprints.push(move front)
+        }
+        route_around(mut b,.Some(project.clone()))?
+        if offset == 0 { assert b.vias.len() == 1 }
+        else { assert b.vias.len() >= 2 }
+        for i in 0..b.vias.len() {
+            for j in 0..i {
+                assert router.distance(rp(b.vias[i].at,0),rp(b.vias[j].at,0)) >= 550000.0
+            }
+        }
+        assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_clearance")
+    }
+}
+
+test "thin plated ring reserves drill clearance beyond copper clearance" {
+    let b = fixture()?
+    b.footprints.push(pcb.parse_footprint(r#"(footprint "PTH" (at 5 4.5) (layer "F.Cu")
+        (pad "1" thru_hole circle (at 0 0) (size 0.62 0.62) (drill 0.36) (layers "*.Cu") (net 17)))"#)?)
+    let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_clearance":0.1,"min_hole_clearance":0.25}}}}"#)?
+    let rules = router.Rules { clearance: 100000 }
+    let .Some(result) = autoroute_board_with_project(mut b,rules,.Some(project.clone()))? else { assert false; return }
+    assert result.audit.clean() && b.segments.len() > 1
+    let report = run_drc(b,.Some(move project),.None)?
+    assert !reported(report,"hole_to_copper") && report.summary.errors == 0 && report.summary.unconnected == 0
+}
+
 test "bridge zone refill preserves drilled clearance and connectivity" {
     let b = fixture()?
     b.vias.push(pcb.Via { at: pt(5000000,4000000), size: 600000, drill: 300000, net: 17 })

@@ -20,6 +20,10 @@ pub struct Block {
     lo: Point, hi: Point, owner: Option<u64> = .None, clearance: i64 = 0,
 }
 
+/// Only a through via on the same net can be reused for a layer change.
+@derive(Copy)
+pub struct ViaDrill { at: Point, diameter: i64, owner: Option<u64> = .None }
+
 /// Bounds constrain centerlines. Costs are in units of 1/1000 of a grid step.
 /// Even layers prefer horizontal tracks, odd layers prefer vertical tracks.
 pub struct Board {
@@ -28,6 +32,7 @@ pub struct Board {
     via_cost: i64 = 8000, wrong_way: i64 = 150,
     present: i64 = 1200, history: i64 = 2000, max_iterations: u64 = 24,
     nets: Vec<Net> = [], blocks: Vec<Block> = [],
+    drills: Vec<ViaDrill> = [], hole_clearance: i64 = 0,
 }
 
 pub struct Route { wire: Airwire, rules: Rules, points: Vec<Point> }
@@ -77,6 +82,14 @@ fn near_point(a: Point, b: Point, p: Point, limit: i64, closed: bool) -> bool {
         if sx != 0 && sy != 0 { 2 * h * h } else { 4 * h * h }
     }
     d < limit * limit || (closed && d == limit * limit)
+}
+
+fn drill_blocked(drills: [ViaDrill], at: Point, net: u64, diameter: i64, gap: i64) -> bool {
+    for hole in drills {
+        if hole.owner == .Some(net) && hole.at.x == at.x && hole.at.y == at.y { continue }
+        if near_point(at,at,hole.at,diameter + hole.diameter + 2*gap,false) { return true }
+    }
+    false
 }
 
 fn straddles(a: Point, b: Point, c: Point, d: Point) -> bool {

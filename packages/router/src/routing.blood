@@ -35,9 +35,13 @@ pub fn valid(board: Board) -> bool {
         board.origin_x < -9000000000000000000 || board.origin_x > 9000000000000000000 ||
         board.origin_y < -9000000000000000000 || board.origin_y > 9000000000000000000 ||
         board.max_iterations == 0 || board.max_iterations > 10000 ||
+        board.hole_clearance < 0 || board.hole_clearance > 100000000 ||
         board.via_cost <= 0 || board.wrong_way < 0 || board.history < 0 || board.present < 0 ||
         board.via_cost > 100000000 || board.wrong_way > 100000000 ||
         board.history > 100000000 || board.present > 100000000 { return false }
+    for hole in board.drills {
+        if !local(board,hole.at) || hole.diameter <= 0 || hole.diameter > 100000000 { return false }
+    }
     for b in board.blocks {
         if !local(board,b.lo) || !local(board,b.hi) || b.clearance < 0 || b.clearance > 100000000 ||
             b.lo.x > b.hi.x || b.lo.y > b.hi.y || b.lo.layer > b.hi.layer || b.hi.layer >= board.layers {
@@ -92,6 +96,27 @@ fn record(mut report: Audit, mut copper: Vec<Stroke>, move s: Stroke) {
     copper.push(s)
 }
 
+fn fixed_drills(board: Board) -> Vec<ViaDrill> {
+    let holes = board.drills.clone()
+    for net in board.nets {
+        for edge in net.copper {
+            if edge.a.layer != edge.b.layer {
+                holes.push(ViaDrill { at: edge.a, diameter: net.rules.drill, owner: .Some(net.id) })
+            }
+        }
+    }
+    move holes
+}
+
+fn branch_drills(mut holes: Vec<ViaDrill>, path: Route) {
+    for i in 1..path.points.len() {
+        let a = path.points[i-1]
+        if a.layer != path.points[i].layer {
+            holes.push(ViaDrill { at: a, diameter: path.rules.drill, owner: .Some(path.wire.net) })
+        }
+    }
+}
+
 /// Audit the complete MST branch set emitted by route. Each path must join the
 /// specified endpoints continuously with planar octilinear edges or vias.
 /// Clearance counts include contact. Shorts are the subset touching copper.
@@ -108,6 +133,7 @@ pub fn audit(board: Board, paths: [Route]) -> Audit {
         if count > 1 { report.invalid = report.invalid + 1 }
     }
     let copper = Vec.new<Stroke>()
+    let drills = fixed_drills(board)
     for net in board.nets {
         for s in move fixed_copper(net) {
             record(mut report,mut copper,move s)
@@ -128,6 +154,10 @@ pub fn audit(board: Board, paths: [Route]) -> Audit {
             }
             for block in board.blocks {
                 if hits_block(s,block) { report.blocked = report.blocked + 1 }
+            }
+            if s.a.layer != s.b.layer {
+                if drill_blocked(drills,s.a,s.net,path.rules.drill,board.hole_clearance) { report.blocked += 1 }
+                drills.push(ViaDrill { at: s.a, diameter: path.rules.drill, owner: .Some(s.net) })
             }
             record(mut report,mut copper,move s)
         }
@@ -190,7 +220,13 @@ pub fn route(board: Board) -> Option<Solution> {
             let i = (offset + iterations) % paths.len()
             let wire = paths[i].wire
             let obstacles = others(paths,wire.net)
-            let points = search(board,wire,paths[i].rules,obstacles,history,present)
+            // Rip up only this branch. Other branches may reuse a barrel,
+            // but their drills constrain every net, including their own.
+            let drills = fixed_drills(board)
+            for j in 0..paths.len() {
+                if j != i { branch_drills(mut drills,paths[j]) }
+            }
+            let points = search(board,wire,paths[i].rules,obstacles,drills,history,present)
             paths[i].points = points
         }
         iterations = iterations + 1

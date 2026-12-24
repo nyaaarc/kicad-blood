@@ -202,10 +202,15 @@ fn local_contact(a: Item, b: Item) -> bool {
         if a.kind == .Pad && b.kind == .Pad { return a.tie_group != 0 && a.tie_group == b.tie_group }
         if a.kind == .Graphic && (a.net == 0 || !a.contact_nets.is_empty()) {
             if b.kind == .Graphic && (b.net == 0 || !b.contact_nets.is_empty()) { return true }
-            if b.kind == .Pad && (b.tie_group != 0 || touching(a,b)) { return true }
+            // Decide here before the net-based track and zone exemption.
+            if b.kind == .Pad {
+                return (b.tie_group != 0 && a.tie_group == b.tie_group) ||
+                    (a.contact_nets.len() < 2 && touching(a,b))
+            }
         }
     }
-    b.net > 0 && (a.kind == .Graphic || (a.kind == .Pad && b.kind == .Zone)) && a.contact_nets.contains(b.net)
+    b.net > 0 && ((a.kind == .Graphic && b.kind != .Pad) || (a.kind == .Pad && b.kind == .Zone)) &&
+        a.contact_nets.contains(b.net)
 }
 
 fn drill_copper(a: Item, b: Item, tree: EdgeTree, width: i64, margin: i64) -> bool {

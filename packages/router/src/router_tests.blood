@@ -96,6 +96,22 @@ test "six layer through vias honor every intermediate keepout" {
     assert layer_name(6,6).is_none()
 }
 
+test "optimizer keeps a via detour around an existing same-net drill" {
+    let a = pt(3,3,0)
+    let b = pt(3,3,1)
+    let board = Board { cols: 7, rows: 7, layers: 2, pitch: 500000,
+        nets: [pair(1,a,b)], hole_clearance: 250000,
+        drills: [ViaDrill { at: pt(2,3,0), diameter: 400000, owner: .Some(1) }] }
+    let direct = plan(board)
+    direct[0].points = [a,b]
+    assert audit(board,direct).blocked == 1
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.clean() && via_count(sol) == 1 && sol.routes[0].points.len() >= 4
+    // The exact boundary is legal, even for unequal drill diameters.
+    board.hole_clearance = 150000
+    assert audit(board,direct).clean()
+}
+
 test "fully blocked wall is disconnected and off-grid pads are rejected" {
     let board = Board { cols: 9, rows: 9, layers: 2, pitch: 500000,
         nets: [pair(1,pt(0,4,0),pt(8,4,0))],

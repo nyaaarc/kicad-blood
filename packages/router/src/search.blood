@@ -60,11 +60,22 @@ fn estimate(board: Board, a: Point, b: Point) -> i64 {
 }
 
 @derive(Copy)
-struct Visit { cost: i64, parent: u64 }
+struct Visit { cost: i64, parent: u64, last_via: u64 = std.u64.MAX }
+
+// Follow only the layer changes in the candidate path, not every step.
+fn near_path_drill(board: Board, seen: Map<u64,Visit>, last: u64, at: Point, drill: i64) -> bool {
+    let cell = last
+    while cell != std.u64.MAX {
+        if near_point(at,at,point(board,cell),2*(drill+board.hole_clearance),false) { return true }
+        let .Some(prev) = seen.lookup(cell) else { break }
+        cell = prev.last_via
+    }
+    false
+}
 
 // Lazy decrease-key keeps the frontier compact and avoids clearing an entire
 // multi-layer grid per airwire. Stale entries are skipped upon extraction.
-fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke],
+fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke], drills: [ViaDrill],
           history: Map<u64,i64>, present: i64) -> Vec<Point> {
     let start = index(board,wire.a)
     let finish = index(board,wire.b)
@@ -113,9 +124,15 @@ fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke],
             if previous is .Some(old) { if base >= old.cost { continue } }
             let s = stroke(wire.net,rules,a,b)
             if blocked(board,s) { continue }
+            let last_via = visit.last_via
+            if a.layer != b.layer {
+                if drill_blocked(drills,a,wire.net,rules.drill,board.hole_clearance) ||
+                    near_path_drill(board,seen,last_via,a,rules.drill) { continue }
+                last_via = current.cell
+            }
             let cost = base + present * sharing(s,obstacles)
             if previous is .Some(old) { if cost >= old.cost { continue } }
-            seen.insert(next,Visit { cost, parent: current.cell })
+            seen.insert(next,Visit { cost, parent: current.cell, last_via })
             enqueue(mut heap,Entry { cell: next, cost, score: cost + estimate(board,b,wire.b) })
         }
     }

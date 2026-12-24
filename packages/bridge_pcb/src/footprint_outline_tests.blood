@@ -42,6 +42,7 @@ test "net tie pad groups scope clearance and preserve the entire solid rim" {
 test "antenna joins plated stitching hole and feed without blocking the routed feed" {
     let b = fixture()?
     b.footprints[1] = pcb.parse_footprint(r#"(footprint "Texas_SWRA117D_2.4GHz_Left" (layer "F.Cu") (at 8 4)
+        (net_tie_pad_groups "1,2")
         (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net 7))
         (pad "2" thru_hole circle (at 0 -2) (size 0.8 0.8) (drill 0.4) (layers "*.Cu") (net 17))
         (fp_line (start 0 0) (end 1 0) (width 0.3) (layer "F.Cu"))
@@ -54,6 +55,53 @@ test "antenna joins plated stitching hole and feed without blocking the routed f
     route_around(mut b,.Some(project.clone()))?
     b.segments.push(pcb.Segment { start: pt(8500000,3000000), end: pt(9500000,3000000), width: 150000, layer: "F.Cu", net: 99 })
     assert reported(run_drc(b,.Some(move project),.None)?,"clearance")
+}
+
+fn bridge_fixture(art: str) -> pcb.Board fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    let b = fixture()?
+    let pads = r#"(footprint "Bridge" (layer "F.Cu") (at 5 4)
+        (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu") (net 7))
+        (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu") (net 17))
+        "#
+    b.footprints = [pcb.parse_footprint("$pads$art)")?]
+    move b
+}
+
+test "untied copper line and polygon report shorts between separated pads" {
+    for art in [
+        r#"(fp_line (start -1 0) (end 1 0) (width 0.2) (layer "F.Cu"))"#,
+        r#"(fp_poly (pts (xy -1 -0.1) (xy 1 -0.1) (xy 1 0.1) (xy -1 0.1)) (width 0) (fill solid) (layer "F.Cu"))"#,
+    ] {
+        let b = bridge_fixture(art)?
+        assert reported(run_drc(b,.None,.None)?,"clearance")
+        b.footprints[0].net_tie_pad_groups = ["1,3","2,4"]
+        assert reported(run_drc(b,.None,.None)?,"clearance")
+    }
+}
+
+test "untied copper strokes propagate both pad nets across their junction" {
+    let b = bridge_fixture(r#"(fp_line (start -1 0) (end 0 0) (width 0.2) (layer "F.Cu"))
+        (fp_line (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu"))"#)?
+    assert reported(run_drc(b,.None,.None)?,"clearance")
+}
+
+test "a tie bridge touching an unrelated third pad reports that pad" {
+    let b = bridge_fixture(r#"(net_tie_pad_groups "1,2")
+        (pad "3" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu") (net 23))
+        (fp_line (start -1 0) (end 1 0) (width 0.2) (layer "F.Cu"))"#)?
+    b.nets.push(pcb.Net { id: 23, name: "C" })
+    b.index_nets()
+    let input = to_drc(b,.None,.None)?
+    let report = drc.check(input.board,input.rules)
+    let hits = 0u64
+    for v in report.violations {
+        if v.code != "clearance" { continue }
+        let .Some(second) = v.second else { assert false; return }
+        assert v.severity == .Error
+        assert input.board.items[v.first].net == 23 || input.board.items[second].net == 23
+        hits += 1
+    }
+    assert hits == 1
 }
 
 test "joined footprint copper strokes still obstruct a foreign crossing" {
