@@ -1,0 +1,209 @@
+namespace ipc_mcp
+
+priv fn unpack_args(name: str, data: [u8]) -> std.json.Value fails { std.Malformed } {
+    let o = std.json.object()
+    let types: Vec<str> = []
+    let items: Vec<std.json.Value> = []
+    let ids: Vec<str> = []
+    let at = 0u64
+    while at < data.len() {
+        let f = next_field(data, mut at)?
+        let value = data[f.start..f.end]
+        if f.tag == 2 && (name == "GetItems" || name == "GetSelection") {
+            if f.wire == 0 { types.push(type_name(f.num)) }
+            if f.wire == 2 {
+                let pos = 0u64
+                while pos < value.len() { types.push(type_name(read_varint(value, mut pos)?)) }
+            }
+        } else if f.tag == 2 && f.wire == 2 {
+            if name == "CreateItems" || name == "UpdateItems" {
+                items.push(unpack_item(value)?)
+            } else if name == "DeleteItems" || name == "SetSelection" || name == "RefillZones" {
+                ids.push(text_field(value, 1)?)
+            }
+        }
+    }
+    match name {
+        "GetOpenDocuments" => o.push("documentType", uint(number(data, 1)?)),
+        "EndCommit" => {
+            let action = match number(data, 2)? {
+                1 => "commit", 2 => "rollback", _ => fail std.Malformed { at: 0 },
+            }
+            o.push("id", string(text_field(bytes_field(data, 1)?, 1)?))
+            o.push("action", string(action))
+            o.push("message", string(text_field(data, 3)?))
+        },
+        "GetItems" | "GetSelection" => o.push("types", strings(types)),
+        "CreateItems" | "UpdateItems" => o.push("items", list(items)),
+        "DeleteItems" | "SetSelection" | "RefillZones" => o.push("ids", strings(ids)),
+        _ => (),
+    }
+    if name == "GetItems" || name == "GetSelection" || name == "CreateItems" ||
+        name == "UpdateItems" || name == "DeleteItems" || name == "SetSelection" {
+        let header = bytes_field(data, 1)?
+        o.push("header", string(std.enc.hex_str(header)))
+        o.push("document", string(std.enc.hex_str(bytes_field(header, 1)?)))
+    } else if name == "SaveDocument" || name == "RevertDocument" || name == "RefillZones" || name == "GetNets" || name == "GetBoardStackup" {
+        o.push("document", string(std.enc.hex_str(bytes_field(data, 1)?)))
+    }
+    o.finish()
+}
+
+priv fn pack_items(mut out: std.bytes.Bytes, cmd: Command, body: std.json.Value) fails { std.Malformed } {
+    let selection = cmd.name == "GetSelection" || cmd.name == "SetSelection"
+    if !selection {
+        block(mut out, 1, std.enc.hex_decode_vec(field(cmd.args, "header"))?)
+        scalar(mut out, 2, 1)
+    }
+    if cmd.name == "DeleteItems" {
+        let ids = member(body, "ids")
+        for i in 0..ids.len() {
+            let record = std.bytes.Bytes.new()
+            block(mut record, 1, kiid((ids.at(i) ?? .Null).as_str() ?? ""))
+            scalar(mut record, 2, 1)
+            block(mut out, 3, record)
+        }
+        return
+    }
+    let items = member(body, "items")
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail std.Malformed { at: i } }
+        let any = pack_item(item)?
+        if cmd.name == "CreateItems" || cmd.name == "UpdateItems" {
+            let status = std.bytes.Bytes.new()
+            scalar(mut status, 1, 1)
+            let record = std.bytes.Bytes.new()
+            block(mut record, 1, status)
+            block(mut record, 2, any)
+            block(mut out, 3, record)
+        } else {
+            block(mut out, if selection { 1 } else { 3 }, any)
+        }
+    }
+}
+
+priv fn pack_documents(mut out: std.bytes.Bytes, cmd: Command, body: std.json.Value) {
+    let requested = member(cmd.args, "documentType").as_u64() ?? 0
+    let docs = member(body, "documents")
+    for i in 0..docs.len() {
+        let path = (docs.at(i) ?? .Null).as_str() ?? ""
+        let kind = if path.ends_with(".kicad_sch") { 1u64 } else if path.ends_with(".kicad_pro") { 6u64 } else { 3u64 }
+        if requested != 0 && requested != kind { continue }
+        let doc = std.bytes.Bytes.new()
+        scalar(mut doc, 1, kind)
+        if kind == 3 { string_field(mut doc, 4, path) }
+        let project = std.bytes.Bytes.new()
+        string_field(mut project, 2, path)
+        block(mut doc, 5, project)
+        block(mut out, 1, doc)
+    }
+}
+
+priv fn pack_version(mut out: std.bytes.Bytes, body: std.json.Value) {
+    let version = field(body, "version")
+    let record = std.bytes.Bytes.new()
+    let parts = version.split(".")
+    for i in 0..std.num.min(3u64, parts.len()) {
+        scalar(mut record, i + 1, std.num.parse_u64(parts[i]) ?? 0)
+    }
+    string_field(mut record, 4, version)
+    block(mut out, 1, record)
+}
+
+priv fn pack_stackup(mut out: std.bytes.Bytes, body: std.json.Value) {
+    let layers = member(body, "layers")
+    let stack = std.bytes.Bytes.new()
+    for i in 0..layers.len() {
+        let name = (layers.at(i) ?? .Null).as_str() ?? ""
+        let record = std.bytes.Bytes.new()
+        scalar(mut record, 2, layer_number(name))
+        scalar(mut record, 3, 1)
+        scalar(mut record, 4, if name.ends_with(".Cu") { 1 } else { 2 })
+        string_field(mut record, 8, name)
+        block(mut stack, 4, record)
+    }
+    block(mut out, 1, stack)
+}
+
+priv fn pack_response(cmd: Command, body: std.json.Value) -> Envelope fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let common = "kiapi.common.commands"
+    let board = "kiapi.board.commands"
+    let name = match cmd.name {
+        "GetVersion" => {
+            pack_version(mut out, body)
+            "$common.GetVersionResponse"
+        },
+        "BeginCommit" => {
+            block(mut out, 1, kiid(field(body, "id")))
+            "$common.BeginCommitResponse"
+        },
+        "EndCommit" => "$common.EndCommitResponse",
+        "GetOpenDocuments" => {
+            pack_documents(mut out, cmd, body)
+            "$common.GetOpenDocumentsResponse"
+        },
+        "GetNets" => {
+            let nets = member(body, "nets")
+            for i in 0..nets.len() {
+                block(mut out, 1, net_record((nets.at(i) ?? .Null).as_str() ?? "", i + 1))
+            }
+            "$board.NetsResponse"
+        },
+        "GetBoardStackup" => {
+            pack_stackup(mut out, body)
+            "$board.BoardStackupResponse"
+        },
+        "GetItems" | "CreateItems" | "UpdateItems" | "DeleteItems" => {
+            pack_items(mut out, cmd, body)?
+            "$common.${cmd.name}Response"
+        },
+        "GetSelection" | "SetSelection" => {
+            pack_items(mut out, cmd, body)?
+            "$common.SelectionResponse"
+        },
+        _ => "google.protobuf.Empty",
+    }
+    Envelope { status: 1, type_url: "type.googleapis.com/$name", payload: std.bytes.Bytes.into_vec(move out) }
+}
+
+priv fn command_name(url: str) -> str {
+    let parts = url.split("/")
+    if parts.len() < 2 { return "" }
+    let full = parts[parts.len() - 1]
+    for name in ["Ping", "GetVersion", "GetOpenDocuments", "SaveDocument", "BeginCommit",
+        "EndCommit", "RevertDocument", "GetItems", "CreateItems", "UpdateItems", "DeleteItems", "GetSelection"] {
+        if full == "kiapi.common.commands.$name" { return name.clone() }
+    }
+    for name in ["GetBoardStackup", "GetNets", "RefillZones"] {
+        if full == "kiapi.board.commands.$name" { return name.clone() }
+    }
+    // Extensions have their own namespace, separate from stock KiCad.
+    for name in ["RunDrc", "RunErc", "OptimizeTracks", "SetSelection"] {
+        if full == "kicad_blood.commands.$name" { return name.clone() }
+    }
+    ""
+}
+
+priv fn route_binary(data: [u8], token: str, dispatch: Command -> Response) -> Envelope fails { std.Malformed } {
+    let e = decode_envelope(data, false)?
+    if !e.token.is_empty() && e.token != token { return Envelope { status: 6, error: "Token mismatch" } }
+    let name = command_name(e.type_url)
+    if name.is_empty() { return Envelope { status: 5, error: "Unknown command type" } }
+    let args = unpack_args(name, e.payload)?
+    let cmd = Command { name, client: e.client, args, protobuf: .Some(e.payload) }
+    let r = dispatch(cmd)
+    if r.status != 1 { return Envelope { status: r.status, error: r.message } }
+    if r.native is .Some(native) {
+        return Envelope { status: 1, type_url: native.type_url.clone(), payload: native.payload.clone() }
+    }
+    pack_response(cmd, r.body)?
+}
+
+/// Call once per complete transport message. Invalid frames produce a
+/// structured AS_BAD_REQUEST response without terminating the server.
+pub fn handle_binary(data: [u8], token: str, dispatch: Command -> Response) -> Vec<u8> {
+    let e = route_binary(data, token, dispatch) ?? Envelope { status: 3, error: "Malformed protobuf" }
+    e.token = token.clone()
+    encode_envelope(e, true)
+}

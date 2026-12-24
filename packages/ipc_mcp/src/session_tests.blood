@@ -1,0 +1,95 @@
+namespace ipc_mcp
+
+priv fn run_command(mut s: Session, name: str, args: str) -> Response {
+    s.dispatch(Command { name: name.clone(), client: "a", args: std.json.Value.parse(args) ?? .Null })
+}
+
+priv fn count_items(s: Response) -> u64 { member(s.body, "items").len() }
+
+test "debug JSON token and malformed frame validation" {
+    let s = Session.new()
+    let ping = handle_json(r#"{"header":{"clientName":"c","kicadToken":"k"},"command":"Ping"}"#, "k") { c => s.dispatch(c) }
+    let v = std.json.Value.parse(ping)?
+    assert member(v, "status") == uint(1)
+    assert field(member(v, "header"), "kicadToken") == "k"
+    for bad in ["{", "[]", r#"{"command":"Ping","args":2}"#] {
+        assert handle_json(bad, "k") { c => s.dispatch(c) }.contains("\"status\":3")
+    }
+    let stale = handle_json(r#"{"header":{"kicadToken":"x"},"command":"Ping"}"#, "k") { c => s.dispatch(c) }
+    assert stale.contains("\"status\":6")
+}
+
+test "private drafts, owner checks, rollback and history" {
+    let s = Session.new()
+    let start = run_command(mut s, "BeginCommit", "{}")
+    let id = field(start.body, "id")
+    assert run_command(mut s, "BeginCommit", "{}").status == 7
+    let items = r#"{"items":[{"type":"track","id":"one"},{"type":"via","id":"two"}]}"#
+    assert run_command(mut s, "CreateItems", items).status == 1
+    assert count_items(run_command(mut s, "GetItems", "{}")) == 2
+    assert count_items(s.dispatch(Command { client: "b", name: "GetItems" })) == 0
+    assert s.dispatch(Command { client: "b", name: "CreateItems" }).status == 7
+    let rollback = "{\"id\":\"$id\",\"action\":\"rollback\"}"
+    assert s.dispatch(Command { client: "b", name: "EndCommit", args: std.json.Value.parse(rollback)? }).status == 3
+    assert run_command(mut s, "EndCommit", r#"{"id":"no","action":"commit"}"#).status == 3
+    assert run_command(mut s, "Undo", "{}").status == 7
+    assert run_command(mut s, "EndCommit", rollback).status == 1
+    assert count_items(run_command(mut s, "GetItems", "{}")) == 0
+    assert run_command(mut s, "Undo", "{}").status == 3
+    let next = field(run_command(mut s, "BeginCommit", "{}").body, "id")
+    assert id != next
+    assert run_command(mut s, "CreateItems", items).status == 1
+    assert run_command(mut s, "DeleteItems", r#"{"ids":["two"]}"#).status == 1
+    let commit = "{\"id\":\"$next\",\"action\":\"commit\"}"
+    assert run_command(mut s, "EndCommit", commit).status == 1
+    assert count_items(s.dispatch(Command { client: "b", name: "GetItems" })) == 1
+    assert run_command(mut s, "Undo", "{}").status == 1
+    assert count_items(run_command(mut s, "GetItems", "{}")) == 0
+    assert run_command(mut s, "Redo", "{}").status == 1
+    assert count_items(run_command(mut s, "GetItems", "{}")) == 1
+    assert run_command(mut s, "Undo", "{}").status == 1
+    assert run_command(mut s, "CreateItems", items).status == 1
+    assert run_command(mut s, "Redo", "{}").status == 3
+}
+
+test "invalid batches never partially apply, filters intersect, selection tracks deletion" {
+    let s = Session.new()
+    let tracks = r#"{"items":[{"type":"track","id":"a","x":0,"y":0,"end_x":3,"layer":"F.Cu","net":"GND"},{"type":"via","id":"b","net":"GND"}]}"#
+    assert run_command(mut s, "CreateItems", tracks).status == 1
+    let both = r#"{"type":"track","layer":"F.Cu","net":"GND","bbox":[1,-1,2,1]}"#
+    assert count_items(run_command(mut s, "GetItems", both)) == 1
+    assert count_items(run_command(mut s, "GetItems", r#"{"type":"track","layer":"B.Cu"}"#)) == 0
+    assert member(run_command(mut s, "GetNets", "{}").body, "nets") == strings(["GND"])
+    let bad = r#"{"items":[{"id":"a","net":"VCC"},{"id":"bad","net":"VCC"}]}"#
+    assert run_command(mut s, "UpdateItems", bad).status == 3
+    assert count_items(run_command(mut s, "GetItems", both)) == 1
+    assert run_command(mut s, "DeleteItems", r#"{"ids":["a","bad"]}"#).status == 3
+    assert run_command(mut s, "SetSelection", r#"{"ids":["a","b"]}"#).status == 1
+    assert count_items(run_command(mut s, "GetSelection", "{}")) == 2
+    assert run_command(mut s, "DeleteItems", r#"{"ids":["b"]}"#).status == 1
+    assert count_items(run_command(mut s, "GetSelection", "{}")) == 1
+}
+
+test "open and save in memory, explicit engine errors" {
+    let s = Session.new()
+    assert run_command(mut s, "OpenProject", r#"{"path":"demo.kicad_pcb"}"#).status == 1
+    assert member(run_command(mut s, "GetOpenDocuments", "{}").body, "documents") == strings(["demo.kicad_pcb"])
+    assert run_command(mut s, "SaveDocument", "{}").status == 1
+    assert member(run_command(mut s, "GetBoardStackup", "{}").body, "layers").len() == 2
+    for cmd in ["RunDrc", "RunErc", "OptimizeTracks", "RefillZones"] {
+        assert run_command(mut s, cmd, "{}").status == 8
+    }
+    assert run_command(mut s, "Invented", "{}").status == 5
+}
+test "save revert and moving a segment without changing its length" {
+    let s = Session.new()
+    let track = r#"{"items":[{"type":"track","id":"a","x":1,"y":0,"end_x":3,"end_y":0}]}"#
+    assert run_command(mut s, "CreateItems", track).status == 1
+    assert run_command(mut s, "SaveDocument", "{}").status == 1
+    let shifted = run_command(mut s, "UpdateItems", r#"{"items":[{"id":"a","x":5,"y":-1}]}"#)
+    let moved = member(shifted.body, "items").at(0) ?? .Null
+    assert nm(moved, "end_x") == 7000000 && nm(moved, "end_y").to_i64() == -1000000
+    assert run_command(mut s, "RevertDocument", "{}").status == 1
+    let original = member(run_command(mut s, "GetItems", "{}").body, "items").at(0) ?? .Null
+    assert nm(original, "end_x") == 3000000 && nm(original, "end_y") == 0
+}

@@ -1,0 +1,134 @@
+namespace ipc_mcp
+
+/// Keep one lifecycle per transport connection. Supply a distinct client
+/// identity if multiple connections share a backend.
+pub struct Mcp {
+    pub client: str = "stdio",
+    pub version: str = "",
+    priv ready: bool = false,
+}
+
+pub fn Mcp.new(client: str) -> Mcp { Mcp { client: client.clone() } }
+
+priv fn reply(id: std.json.Value, result: std.json.Value) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn rpc_error(id: std.json.Value, code: i64, detail: str) -> str {
+    let reason = std.json.encode(detail)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$reason}}"
+}
+
+priv fn initialize(mut m: Mcp, id: std.json.Value, params: std.json.Value) -> str {
+    if !m.version.is_empty() { return rpc_error(id, -32600, "Already initialized") }
+    let version = field(params, "protocolVersion")
+    let info = member(params, "clientInfo")
+    if version.is_empty() || !member(params, "capabilities").is_object() ||
+        field(info, "name").is_empty() || field(info, "version").is_empty() {
+        return rpc_error(id, -32602, "Expected protocolVersion, clientInfo and capabilities")
+    }
+    m.version = if version == "2024-11-05" { version } else { "2025-03-26" }
+    let result = std.json.object()
+    result.push("protocolVersion", string(m.version))
+    result.push("capabilities", std.json.Value.parse(r#"{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false}}"#) ?? .Null)
+    result.push("serverInfo", std.json.Value.parse(r#"{"name":"kicad-blood","version":"0.1.0"}"#) ?? .Null)
+    reply(id, result.finish())
+}
+
+priv fn call_tool(id: std.json.Value, params: std.json.Value, client: str, dispatch: Command -> Response) -> str {
+    let name = field(params, "name")
+    let args = params.get("arguments") ?? empty()
+    for t in catalog() {
+        if t.name != name { continue }
+        let reason = validate(t, args)
+        if !reason.is_empty() { return rpc_error(id, -32602, reason) }
+        let r = dispatch(tool_command(t, args, client))
+        let content = std.json.object()
+        content.push("type", string("text"))
+        content.push("text", string(if r.status == 1 { r.body.encode() } else { r.message.clone() }))
+        let result = std.json.object()
+        result.push("content", list([content.finish()]))
+        result.push("isError", .Bool(r.status != 1))
+        return reply(id, result.finish())
+    }
+    rpc_error(id, -32602, "Unknown tool $name")
+}
+
+priv fn resource(id: std.json.Value, params: std.json.Value, client: str, read: bool, dispatch: Command -> Response) -> str {
+    let target = field(params, "uri")
+    if read && target.is_empty() { return rpc_error(id, -32602, "Expected uri") }
+    let entries: Vec<std.json.Value> = []
+    for key in ["board", "schematic", "nets", "selection"] {
+        let uri = "kicad://active/$key"
+        let entry = std.json.object()
+        entry.push("uri", string(uri))
+        entry.push("mimeType", string("application/json"))
+        if read {
+            if target != uri { continue }
+            let name = match key {
+                "board" => "BoardSummary",
+                "schematic" => "SchematicSummary",
+                "nets" => "GetNets",
+                _ => "GetSelection",
+            }
+            let r = dispatch(Command { name, client: client.clone(), args: empty() })
+            if r.status != 1 { return rpc_error(id, -32603, r.message) }
+            entry.push("text", string(r.body.encode()))
+        } else {
+            entry.push("name", string(key))
+        }
+        entries.push(entry.finish())
+    }
+    if entries.is_empty() { return rpc_error(id, -32002, "Resource not found") }
+    reply(id, pair(if read { "contents" } else { "resources" }, list(entries)))
+}
+
+priv fn request(mut m: Mcp, obj: std.json.Value, batch: bool, dispatch: Command -> Response) -> str {
+    let method = field(obj, "method")
+    let id = member(obj, "id")
+    if field(obj, "jsonrpc") != "2.0" || method.is_empty() ||
+        (has(obj, "id") && !id.is_str() && id.as_i64().is_none() && id.as_u64().is_none()) {
+        return rpc_error(.Null, -32600, "Invalid Request")
+    }
+    let params = obj.get("params") ?? empty()
+    if !has(obj, "id") {
+        if method == "notifications/initialized" && !m.version.is_empty() && params.is_object() {
+            m.ready = true
+        }
+        return ""
+    }
+    if !params.is_object() { return rpc_error(id, -32602, "Expected params object") }
+    if method == "ping" { return reply(id, empty()) }
+    if method == "initialize" {
+        if batch { return rpc_error(id, -32600, "Cannot initialize in a batch") }
+        return initialize(mut m, id, params)
+    }
+    if !m.ready { return rpc_error(id, -32002, "Server not initialized") }
+    match method {
+        "tools/list" => reply(id, tools_list()),
+        "tools/call" => call_tool(id, params, m.client, dispatch),
+        "resources/list" => resource(id, params, m.client, false, dispatch),
+        "resources/read" => resource(id, params, m.client, true, dispatch),
+        _ => rpc_error(id, -32601, "Method not found"),
+    }
+}
+
+/// Return one compact JSON line without its terminator. An empty string
+/// suppresses output for notifications, including notification-only batches.
+pub fn Mcp.handle(mut m: Mcp, line: str, dispatch: Command -> Response) -> str {
+    let parsed = try std.json.Value.parse(line)
+    let .Ok(obj) = parsed else { return rpc_error(.Null, -32700, "Parse error") }
+    if obj.is_array() {
+        if obj.len() == 0 { return rpc_error(.Null, -32600, "Empty batch") }
+        let responses: Vec<str> = []
+        for i in 0..obj.len() {
+            if obj.at_view(i) is .Some(v) {
+                let result = request(mut m, v, true, dispatch)
+                if !result.is_empty() { responses.push(move result) }
+            }
+        }
+        if responses.is_empty() { return "" }
+        return "[${std.text.join(responses, ",")}]"
+    }
+    request(mut m, obj, false, dispatch)
+}

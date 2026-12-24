@@ -1,0 +1,274 @@
+namespace ipc_mcp
+
+priv struct Document {
+    items: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    selection: Vec<str> = [],
+}
+
+priv struct Transaction {
+    owner: str,
+    id: str,
+    draft: Document,
+}
+
+/// A lightweight backend for one open project. Share it across clients.
+/// An active draft is private to its owner until EndCommit publishes it.
+pub struct Session {
+    priv path: str = "",
+    priv current: Document = Document {},
+    priv saved: Option<Document> = .None,
+    priv active: Option<Transaction> = .None,
+    priv undo: Vec<Document> = [],
+    priv redo: Vec<Document> = [],
+    priv seq: u64 = 0,
+}
+
+pub fn Session.new() -> Session { Session {} }
+
+priv fn allocate(mut s: Session) -> str {
+    s.seq = s.seq + 1
+    let digits = "${s.seq}"
+    let zeros = "000000000000"
+    let pad = zeros[std.num.min(digits.len(), 12)..zeros.len()]
+    "00000000-0000-4000-8000-$pad$digits"
+}
+
+priv fn publish(mut s: Session, move doc: Document) {
+    s.undo.push(std.mem.replace(mut s.current, move doc))
+    s.redo.clear()
+}
+
+priv fn begin(mut s: Session, owner: str) -> Response {
+    if s.active.is_some() { return problem(7, "Transaction already active") }
+    let id = allocate(mut s)
+    s.active = .Some(Transaction { owner: owner.clone(), id: id.clone(), draft: s.current.clone() })
+    success(pair("id", string(id)))
+}
+
+priv fn finish(mut s: Session, cmd: Command) -> Response {
+    let .Some(tx) = s.active else { return invalid("No active transaction") }
+    let action = field(cmd.args, "action")
+    if tx.owner != cmd.client || field(cmd.args, "id") != tx.id {
+        return invalid("Wrong transaction id or client")
+    }
+    if action != "commit" && action != "rollback" { return invalid("Expected commit or rollback") }
+    if move std.mem.take(mut s.active) is .Some(done) {
+        if action == "commit" { publish(mut s, move done.draft) }
+    }
+    success(pair("action", string(action)))
+}
+
+priv fn history(mut s: Session, undo: bool) -> Response {
+    if s.active.is_some() { return problem(7, "Transaction active") }
+    if undo {
+        if s.undo.is_empty() { return invalid("Nothing to undo") }
+        let prev = s.undo.pop() ?? Document {}
+        s.redo.push(std.mem.replace(mut s.current, move prev))
+    } else {
+        if s.redo.is_empty() { return invalid("Nothing to redo") }
+        let next = s.redo.pop() ?? Document {}
+        s.undo.push(std.mem.replace(mut s.current, move next))
+    }
+    success(empty())
+}
+
+priv fn in_bounds(item: std.json.Value, box: std.json.Value) -> bool {
+    if box.is_null() { return true }
+    if !box.is_array() || box.len() != 4 { return false }
+    let .Some(x) = member(item, "x").as_f64() else { return false }
+    let .Some(y) = member(item, "y").as_f64() else { return false }
+    let lo_x = (box.at(0) ?? .Null).as_f64() ?? x
+    let lo_y = (box.at(1) ?? .Null).as_f64() ?? y
+    let hi_x = (box.at(2) ?? .Null).as_f64() ?? x
+    let hi_y = (box.at(3) ?? .Null).as_f64() ?? y
+    let end_x = member(item, "end_x").as_f64() ?? x
+    let end_y = member(item, "end_y").as_f64() ?? y
+    std.num.min(x, end_x) <= hi_x && std.num.max(x, end_x) >= lo_x &&
+        std.num.min(y, end_y) <= hi_y && std.num.max(y, end_y) >= lo_y
+}
+
+priv fn matches(item: std.json.Value, args: std.json.Value) -> bool {
+    for k in ["type", "net", "ref", "layer"] {
+        if has(args, k) && field(item, k) != field(args, k) {
+            if k != "layer" || field(item, "type") != "via" { return false }
+            let first = layer_number(field(item, "start_layer"))
+            let last = if has(item, "end_layer") { layer_number(field(item, "end_layer")) } else { 34u64 }
+            let layer = layer_number(field(args, k))
+            if layer < first || layer > last { return false }
+        }
+    }
+    if args.get_view("types") is .Some(types) {
+        if types.len() > 0 {
+            let found = false
+            for i in 0..types.len() {
+                if (types.at(i) ?? .Null) == member(item, "type") { found = true }
+            }
+            if !found { return false }
+        }
+    }
+    in_bounds(item, member(args, "bbox"))
+}
+
+priv fn nets(d: Document) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in d.items.values_view() {
+        let net = field(item, "net")
+        if !net.is_empty() && !result.contains(net) { result.push(net) }
+    }
+    result
+}
+
+priv fn inspect(d: Document, cmd: Command, path: str) -> Response {
+    match cmd.name {
+        "GetNets" => success(pair("nets", strings(nets(d)))),
+        "GetItems" | "GetSelection" => {
+            let items: Vec<std.json.Value> = []
+            for item in d.items.values_view() {
+                if cmd.name == "GetSelection" && !d.selection.contains(field(item, "id")) { continue }
+                if matches(item, cmd.args) { items.push(item.clone()) }
+            }
+            success(pair("items", list(items)))
+        },
+        "BoardSummary" => {
+            let o = std.json.object()
+            o.push("path", string(path))
+            o.push("items", uint(d.items.len()))
+            o.push("nets", uint(nets(d).len()))
+            o.push("selection", uint(d.selection.len()))
+            success(o.finish())
+        },
+        "GetBoardStackup" => success(pair("layers", strings(["F.Cu", "B.Cu"]))),
+        "RunDrc" | "RunErc" | "RefillZones" | "OptimizeTracks" | "Ratsnest" |
+        "SchematicSummary" | "ExportGerbers" | "ExportDrill" | "ExportIpc356" |
+        "ExportStep" | "ExportBom" | "ExportPos" | "RenderPng" | "RenderSvg" | "Autoroute" =>
+            problem(8, "${cmd.name} requires an engine backend"),
+        _ => problem(5, "Unknown command ${cmd.name}"),
+    }
+}
+
+priv fn edit(mut d: Document, cmd: Command, generated: Vec<str>) -> Response {
+    if cmd.name == "DeleteItems" || cmd.name == "SetSelection" {
+        let ids = member(cmd.args, "ids")
+        if !ids.is_array() { return invalid("Expected ids array") }
+        let selected: Vec<str> = []
+        for i in 0..ids.len() {
+            let id = (ids.at(i) ?? .Null).as_str() ?? ""
+            if !d.items.contains(id) || selected.contains(id) { return invalid("Unknown or repeated id") }
+            selected.push(move id)
+        }
+        if cmd.name == "SetSelection" {
+            d.selection = selected
+            return inspect(d, Command { name: "GetSelection" }, "")
+        } else {
+            for id in selected { let _ = d.items.remove(id) }
+            d.selection = [id.clone() for id in d.selection if d.items.contains(id)]
+        }
+        return success(pair("ids", ids))
+    }
+    let creating = cmd.name == "CreateItems"
+    let items = member(cmd.args, "items")
+    if !items.is_array() || items.len() == 0 { return invalid("Expected nonempty items array") }
+    let changed: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let item = items.at(i) ?? .Null
+        if !item.is_object() { return invalid("Expected item object") }
+        let id = field(item, "id")
+        if id.is_empty() && creating && !has(item, "id") { id = generated[i].clone() }
+        if id.is_empty() || !seen.insert(id.clone()) { return invalid("Missing or repeated item id") }
+        if creating {
+            if d.items.contains(id) || field(item, "type").is_empty() {
+                return invalid("Duplicate id or missing item type")
+            }
+            changed.push(overlay(item, pair("id", string(id))))
+        } else {
+            let .Some(old) = d.items.get_view(id) else { return invalid("Unknown item $id") }
+            if has(item, "type") && field(old, "type") != field(item, "type") {
+                return invalid("Item type cannot change")
+            }
+            let merged = overlay(old, item)
+            if field(old, "type") == "track" {
+                // A move of the start point translates the whole segment.
+                // Explicit endpoint coordinates still allow a reshape.
+                for key in ["x", "y"] {
+                    let end = "end_$key"
+                    if has(item, key) && !has(item, end) && has(old, end) {
+                        let origin = member(old, key).as_f64() ?? 0.0
+                        let target = member(item, key).as_f64() ?? origin
+                        let previous = member(old, end).as_f64() ?? origin
+                        let value = previous + (target - origin)
+                        if !(value >= -9.22e12 && value <= 9.22e12) { return invalid("Coordinate out of range") }
+                        merged = overlay(merged, pair(end, std.json.Value.from_f64(value)))
+                    }
+                }
+            }
+            changed.push(move merged)
+        }
+    }
+    // Validate the whole batch before modifying the draft.
+    for item in changed { d.items.insert(field(item, "id"), item.clone()) }
+    success(pair("items", list(changed)))
+}
+
+priv fn mutate(mut s: Session, cmd: Command) -> Response {
+    let generated: Vec<str> = []
+    if cmd.name == "CreateItems" {
+        if cmd.args.get_view("items") is .Some(items) {
+            for i in 0..items.len() { generated.push(allocate(mut s)) }
+        }
+    }
+    if s.active is .Some(tx) {
+        if tx.owner != cmd.client { return problem(7, "Another client owns the transaction") }
+        let .Some(open) = std.mem.take(mut s.active) else { return invalid("No transaction") }
+        let owned = open
+        let result = edit(mut owned.draft, cmd, generated)
+        s.active = .Some(owned)
+        return result
+    }
+    let doc = s.current.clone()
+    let result = edit(mut doc, cmd, generated)
+    if result.status == 1 { publish(mut s, move doc) }
+    result
+}
+
+pub fn Session.dispatch(mut s: Session, cmd: Command) -> Response {
+    match cmd.name {
+        "Ping" => success(empty()),
+        "GetVersion" => success(pair("version", string("10.0.0"))),
+        "GetOpenDocuments" => {
+            let docs: Vec<str> = []
+            if !s.path.is_empty() { docs.push(s.path.clone()) }
+            success(pair("documents", strings(docs)))
+        },
+        "OpenProject" => {
+            if s.active.is_some() { return problem(7, "Transaction active") }
+            let path = field(cmd.args, "path")
+            if path.is_empty() { return invalid("Expected path") }
+            if s.path != path { s = Session { path, seq: s.seq } }
+            success(pair("path", string(s.path)))
+        },
+        "SaveDocument" => {
+            if s.active.is_some() { return problem(7, "Transaction active") }
+            s.saved = .Some(s.current.clone())
+            success(pair("saved", string("memory")))
+        },
+        "RevertDocument" => {
+            if s.active.is_some() { return problem(7, "Transaction active") }
+            let .Some(snapshot) = s.saved else { return invalid("No saved snapshot") }
+            let restored = snapshot.clone()
+            publish(mut s, move restored)
+            success(empty())
+        },
+        "BeginCommit" => begin(mut s, cmd.client),
+        "EndCommit" => finish(mut s, cmd),
+        "Undo" => history(mut s, true),
+        "Redo" => history(mut s, false),
+        "CreateItems" | "UpdateItems" | "DeleteItems" | "SetSelection" => mutate(mut s, cmd),
+        _ => {
+            if s.active is .Some(tx) {
+                if tx.owner == cmd.client { return inspect(tx.draft, cmd, s.path) }
+            }
+            inspect(s.current, cmd, s.path)
+        },
+    }
+}

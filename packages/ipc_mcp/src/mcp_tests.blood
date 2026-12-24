@@ -1,0 +1,131 @@
+namespace ipc_mcp
+
+priv fn line(mut m: Mcp, mut s: Session, input: str) -> std.json.Value fails { std.json.Bad } {
+    let reply = m.handle(input) { c => s.dispatch(c) }
+    std.json.Value.parse(reply)?
+}
+
+priv fn result_of(mut m: Mcp, mut s: Session, input: str) -> std.json.Value fails { std.json.Bad } {
+    member(line(mut m, mut s, input)?, "result")
+}
+
+priv fn handshake(mut m: Mcp, mut s: Session, version: str) -> std.json.Value fails { std.json.Bad } {
+    let input = r#"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"VERSION","capabilities":{},"clientInfo":{"name":"client","version":"1"}}}"#
+    let result = result_of(mut m, mut s, input.replace("VERSION", version))?
+    let ack = m.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) { c => s.dispatch(c) }
+    assert ack.is_empty()
+    result
+}
+
+priv fn error_code(v: std.json.Value) -> i64 {
+    member(member(v, "error"), "code").as_i64() ?? 0
+}
+
+test "MCP lifecycle 2024 and 2025, negotiation and readiness" {
+    for version in ["2024-11-05", "2025-03-26", "2030-01-01"] {
+        let m = Mcp {}
+        let s = Session.new()
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+        assert error_code(line(mut m, mut s, list)?) == -32002
+        let response = handshake(mut m, mut s, version)?
+        let expected = if version == "2024-11-05" { "2024-11-05" } else { "2025-03-26" }
+        assert field(response, "protocolVersion") == expected
+        assert field(member(response, "serverInfo"), "name") == "kicad-blood"
+        assert has(member(response, "capabilities"), "tools")
+        let tools = member(result_of(mut m, mut s, list)?, "tools")
+        assert tools.len() == 24
+        let seen = Set.new<str>()
+        for i in 0..tools.len() {
+            let t = tools.at(i) ?? .Null
+            assert seen.insert(field(t, "name"))
+            let schema = member(t, "inputSchema")
+            assert field(schema, "type") == "object"
+            assert member(schema, "properties").is_object()
+            assert member(schema, "required").is_array()
+            assert !field(t, "description").is_empty()
+        }
+    }
+}
+
+test "MCP transcript handles tools, string IDs, errors, resources and batches" {
+    let m = Mcp {}
+    let s = Session.new()
+    let _ = handshake(mut m, mut s, "2025-03-26")?
+    let create = r#"{"jsonrpc":"2.0","id":"f-1","method":"tools/call","params":{"name":"kicad_place_footprint","arguments":{"footprint":"Lib:R","ref":"R1","x":1.5,"y":-2,"layer":"F.Cu"}}}"#
+    let first = line(mut m, mut s, create)?
+    assert field(first, "id") == "f-1"
+    assert member(member(first, "result"), "isError") == .Bool(false)
+    let query = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kicad_query_items","arguments":{"ref":"R1","layer":"F.Cu","bbox":[1,-3,2,-2]}}}"#
+    let result = result_of(mut m, mut s, query)?
+    let text = field(member(result, "content").at(0) ?? .Null, "text")
+    let items = member(std.json.Value.parse(text)?, "items")
+    assert items.len() == 1
+    assert field(items.at(0) ?? .Null, "ref") == "R1"
+    let resources = result_of(mut m, mut s, r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)?
+    assert member(resources, "resources").len() == 4
+    let read = r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"kicad://active/board"}}"#
+    let content = member(result_of(mut m, mut s, read)?, "contents").at(0) ?? .Null
+    assert member(std.json.Value.parse(field(content, "text"))?, "items") == uint(1)
+    let drc = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"kicad_run_drc"}}"#
+    assert member(result_of(mut m, mut s, drc)?, "isError") == .Bool(true)
+    let batch = r#"[{"jsonrpc":"2.0","method":"notifications/cancelled"},{"jsonrpc":"2.0","id":6,"method":"ping"},{"jsonrpc":"2.0","id":7,"method":"unknown"}]"#
+    let replies = line(mut m, mut s, batch)?
+    assert replies.len() == 2
+    assert member(replies.at(0) ?? .Null, "result") == empty()
+    assert error_code(replies.at(1) ?? .Null) == -32601
+}
+
+test "MCP parse errors, bad params, unknown tools and notification suppression" {
+    let m = Mcp {}
+    let s = Session.new()
+    assert error_code(line(mut m, mut s, "{")?) == -32700
+    assert error_code(line(mut m, mut s, "[]")?) == -32600
+    assert error_code(line(mut m, mut s, r#"{"jsonrpc":"2.0","method":"initialize","id":1}"#)?) == -32602
+    let _ = handshake(mut m, mut s, "2025-03-26")?
+    for input in [
+        r#"{"name":"no_such_tool"}"#,
+        r#"{"name":"kicad_add_track","arguments":{"net":"GND"}}"#,
+        r#"{"name":"kicad_query_items","arguments":{"bbox":[0,1,2]}}"#,
+        r#"{"name":"kicad_query_items","arguments":{"bbox":[1,1,0,0]}}"#,
+        r#"{"name":"kicad_delete_items","arguments":{"ids":["a","a"]}}"#,
+        r#"{"name":"kicad_commit_transaction","arguments":{"action":"commit"}}"#,
+        r#"{"name":"kicad_add_via","arguments":{"net":"a","x":1,"y":0,"diameter":1,"drill":2}}"#,
+        r#"{"name":"kicad_open_project","arguments":{"path":false}}"#,
+        r#"{"name":"kicad_board_summary","arguments":{"foo":"bar"}}"#,
+        "null",
+    ] {
+        let msg = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":8,\"params\":$input}"
+        assert error_code(line(mut m, mut s, msg)?) == -32602
+    }
+    let msg = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"kicad_run_drc"}}"#
+    let called = false
+    let ignored = m.handle(msg) { c => called = true; invalid(c.name) }
+    assert !called && ignored.is_empty()
+}
+
+test "injectable engine receives validated export options" {
+    let s = Session.new()
+    let m = Mcp { client: "agent" }
+    let _ = handshake(mut m, mut s, "2024-11-05")?
+    let msg = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kicad_export_gerbers","arguments":{"output":"fab","layers":["F.Cu"]}}}"#
+    let response = m.handle(msg) { c =>
+        assert c.client == "agent" && c.name == "ExportGerbers"
+        assert field(c.args, "output") == "fab"
+        success(pair("files", strings(["fab/board.gbr"])))
+    }
+    assert response.contains("fab/board.gbr")
+}
+test "backend may use filesystem service under caller authority" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("board", "demo")?
+        let s = Session.new()
+        let m = Mcp.new("agent")
+        let _ = handshake(mut m, mut s, "2024-11-05")?
+        let msg = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kicad_open_project","arguments":{"path":"board"}}}"#
+        let result = m.handle(msg) { cmd =>
+            let text = std.sys.Fs.read_text(field(cmd.args, "path")) ?? "missing"
+            success(string(text))
+        }
+        assert result.contains("demo")
+    }
+}

@@ -1,0 +1,192 @@
+namespace ipc_mcp
+
+// A trailing '?' marks an optional argument. Schema generation and call
+// validation share this catalog so clients see exactly what the server accepts.
+priv struct Tool {
+    name: str, command: str, help: str, fields: Vec<str>,
+}
+
+priv fn tool(name: str, command: str, help: str, fields: Vec<str>) -> Tool {
+    Tool { name: "kicad_$name", command: command.clone(), help: help.clone(), fields: fields.clone() }
+}
+
+priv fn catalog() -> Vec<Tool> {
+    [
+        tool("open_project", "OpenProject", "Open a KiCad project or board by path.", ["path"]),
+        tool("board_summary", "BoardSummary", "Inspect the active board, net and item counts.", []),
+        tool("schematic_summary", "SchematicSummary", "Inspect sheets, symbols and connections.", []),
+        tool("query_items", "GetItems", "Find items matching all supplied filters. Coordinates are in mm.",
+            ["type?", "net?", "ref?", "layer?", "bbox?"]),
+        tool("list_nets", "GetNets", "List nets in the active board.", []),
+        tool("ratsnest", "Ratsnest", "Show unrouted connections for a net or the whole board.", ["net?"]),
+        tool("place_footprint", "CreateItems", "Place a library footprint at an absolute position.",
+            ["footprint", "ref", "x", "y", "layer?", "rotation?"]),
+        tool("move_item", "UpdateItems", "Move an item by UUID to an absolute position.",
+            ["id", "x", "y", "rotation?", "layer?"]),
+        tool("add_track", "CreateItems", "Route a straight copper segment between two points.",
+            ["net", "layer", "x", "y", "end_x", "end_y", "width"]),
+        tool("add_via", "CreateItems", "Place a plated via. Drill must be smaller than diameter.",
+            ["net", "x", "y", "diameter", "drill", "start_layer?", "end_layer?"]),
+        tool("delete_items", "DeleteItems", "Delete an atomic batch of UUIDs.", ["ids"]),
+        tool("commit_transaction", "Transaction", "Begin a transaction or commit/rollback its returned id.",
+            ["action", "id?", "message?"]),
+        tool("run_drc", "RunDrc", "Check board design rules.", ["severity?"]),
+        tool("run_erc", "RunErc", "Check schematic electrical rules.", ["severity?"]),
+        tool("fill_zones", "RefillZones", "Refill all copper zones or the given UUIDs.", ["ids?"]),
+        tool("autoroute", "Autoroute", "Route pending connections on specified copper layers.",
+            ["net?", "layers?", "width?", "clearance?"]),
+        tool("export_gerbers", "ExportGerbers", "Plot fabrication Gerber files to a directory.", ["output", "layers?"]),
+        tool("export_drill", "ExportDrill", "Write Excellon drill files.", ["output"]),
+        tool("export_ipc356", "ExportIpc356", "Write the IPC-D-356 electrical test netlist.", ["output"]),
+        tool("export_step", "ExportStep", "Write a STEP assembly of board and components.", ["output"]),
+        tool("export_bom", "ExportBom", "Write a component bill of materials.", ["output"]),
+        tool("export_pos", "ExportPos", "Write pick-and-place positions.", ["output"]),
+        tool("render_png", "RenderPng", "Render the board to PNG at an optional resolution.", ["output", "dpi?", "layers?"]),
+        tool("render_svg", "RenderSvg", "Render selected board layers to SVG.", ["output", "layers?"]),
+    ]
+}
+
+priv fn key_name(spec: str) -> str {
+    if spec.ends_with("?") { return spec[0..spec.len() - 1].clone() }
+    spec.clone()
+}
+
+priv fn description(k: str) -> str {
+    match k {
+        "path" => "Path to a .kicad_pro or .kicad_pcb file",
+        "output" => "Destination file or directory path",
+        "id" => "Item or transaction UUID",
+        "footprint" => "Library nickname and footprint name, e.g. Resistor_SMD:R_0603_1608Metric",
+        "ref" => "Reference designator, e.g. R1",
+        "net" => "Exact net name, e.g. GND",
+        "layer" | "start_layer" | "end_layer" => "KiCad layer name, e.g. F.Cu",
+        "type" => "Item type, e.g. track, via, footprint",
+        "message" => "Undo history label",
+        _ => k.clone(),
+    }
+}
+
+priv fn property(k: str) -> std.json.Value {
+    let schema = match k {
+        "x" | "y" | "end_x" | "end_y" => r#"{"type":"number","description":"Absolute coordinate in mm"}"#,
+        "width" | "diameter" | "drill" | "clearance" =>
+            r#"{"type":"number","exclusiveMinimum":0,"description":"Distance in mm"}"#,
+        "rotation" => r#"{"type":"number","description":"Rotation in degrees"}"#,
+        "dpi" => r#"{"type":"integer","minimum":1,"description":"Dots per inch"}"#,
+        "bbox" => r#"{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"[minX,minY,maxX,maxY] in mm"}"#,
+        "ids" | "layers" => r#"{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"uniqueItems":true}"#,
+        "action" => r#"{"type":"string","enum":["begin","commit","rollback"]}"#,
+        "severity" => r#"{"type":"string","enum":["error","warning","all"]}"#,
+        _ => {
+            let o = std.json.object()
+            o.push("type", string("string"))
+            o.push("minLength", uint(1))
+            o.push("description", string(description(k)))
+            return o.finish()
+        },
+    }
+    std.json.Value.parse(schema) ?? .Null
+}
+
+priv fn schema(t: Tool) -> std.json.Value {
+    let props = std.json.object()
+    let required: Vec<str> = []
+    for spec in t.fields {
+        let k = key_name(spec)
+        props.push(k, property(k))
+        if !spec.ends_with("?") { required.push(move k) }
+    }
+    let input = std.json.object()
+    input.push("type", string("object"))
+    input.push("properties", props.finish())
+    input.push("required", strings(required))
+    input.push("additionalProperties", .Bool(false))
+    let o = std.json.object()
+    o.push("name", string(t.name))
+    o.push("description", string(t.help))
+    o.push("inputSchema", input.finish())
+    o.finish()
+}
+
+pub fn tools_list() -> std.json.Value {
+    pair("tools", list([schema(t) for t in catalog()]))
+}
+
+priv fn valid_bbox(v: std.json.Value) -> bool {
+    if !v.is_array() || v.len() != 4 { return false }
+    let coords: Vec<f64> = []
+    for i in 0u64..4 {
+        let .Some(n) = (v.at(i) ?? .Null).as_f64() else { return false }
+        coords.push(n)
+    }
+    coords[0] <= coords[2] && coords[1] <= coords[3]
+}
+
+priv fn valid_arg(k: str, v: std.json.Value) -> bool {
+    match k {
+        "x" | "y" | "end_x" | "end_y" | "rotation" => v.as_f64().is_some(),
+        "width" | "diameter" | "drill" | "clearance" => (v.as_f64() ?? 0.0) > 0.0,
+        "dpi" => (v.as_u64() ?? 0) > 0,
+        "action" => {
+            let a = v.as_str() ?? ""
+            a == "begin" || a == "commit" || a == "rollback"
+        },
+        "severity" => {
+            let a = v.as_str() ?? ""
+            a == "warning" || a == "error" || a == "all"
+        },
+        "bbox" => valid_bbox(v),
+        "ids" | "layers" => {
+            if !v.is_array() || v.len() == 0 { return false }
+            let seen = Set.new<str>()
+            for i in 0..v.len() {
+                let s = (v.at(i) ?? .Null).as_str() ?? ""
+                if s.is_empty() || !seen.insert(move s) { return false }
+            }
+            true
+        },
+        _ => !(v.as_str() ?? "").is_empty(),
+    }
+}
+
+priv fn validate(t: Tool, args: std.json.Value) -> str {
+    let .Object { keys, .. } = args else { return "Expected arguments object" }
+    let allowed: Vec<str> = []
+    for spec in t.fields {
+        let k = key_name(spec)
+        if args.get_view(k) is .Some(v) {
+            if !valid_arg(k, v) { return "Invalid argument $k" }
+        } else if !spec.ends_with("?") { return "Missing argument $k" }
+        allowed.push(move k)
+    }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !allowed.contains(k) || !seen.insert(k.clone()) { return "Unexpected argument $k" }
+    }
+    if t.command == "Transaction" && (field(args, "action") == "begin") == has(args, "id") {
+        return "Supply id only for commit or rollback"
+    }
+    if t.name == "kicad_add_via" && (member(args, "drill").as_f64() ?? 0.0) >= (member(args, "diameter").as_f64() ?? 0.0) {
+        return "Drill must be smaller than diameter"
+    }
+    ""
+}
+
+priv fn tool_command(t: Tool, args: std.json.Value, client: str) -> Command {
+    let name = t.command.clone()
+    let data = args.clone()
+    if name == "CreateItems" {
+        let kind = match t.name {
+            "kicad_add_track" => "track",
+            "kicad_add_via" => "via",
+            _ => "footprint",
+        }
+        data = pair("items", list([overlay(args, pair("type", string(kind)))]))
+    } else if name == "UpdateItems" {
+        data = pair("items", list([args.clone()]))
+    } else if name == "Transaction" {
+        name = if field(args, "action") == "begin" { "BeginCommit" } else { "EndCommit" }
+    }
+    Command { name, client: client.clone(), args: data }
+}

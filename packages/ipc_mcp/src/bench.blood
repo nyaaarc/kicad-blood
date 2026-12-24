@@ -1,0 +1,26 @@
+namespace ipc_mcp
+
+/// Includes allocating a fresh session, decoding the first envelope and
+/// serializing its reply. Excludes process creation and transport latency.
+pub fn bench_session_ping(mut b: std.perf.Bencher) -> u64 {
+    let input = encode_envelope(Envelope { type_url: "type.googleapis.com/kiapi.common.commands.Ping" }, false)
+    let total = 0u64
+    while b.step() {
+        let s = Session.new()
+        let reply = handle_binary(input, "bench") { c => s.dispatch(c) }
+        total = total.wrapping_add(reply.len())
+    }
+    total
+}
+
+pub fn bench_mcp_initialize(mut b: std.perf.Bencher) -> u64 {
+    let input = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"bench","version":"1"}}}"#
+    let total = 0u64
+    while b.step() {
+        let s = Session.new()
+        let m = Mcp.new("bench")
+        let reply = m.handle(input) { c => s.dispatch(c) }
+        total = total.wrapping_add(reply.len())
+    }
+    total
+}

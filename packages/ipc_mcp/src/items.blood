@@ -1,0 +1,203 @@
+namespace ipc_mcp
+
+priv fn type_name(code: u64) -> str {
+    match code {
+        1 => "footprint", 2 => "pad", 3 => "shape", 7 => "text",
+        11 => "track", 12 => "via", 13 => "arc", 16 => "zone",
+        _ => "unknown-$code",
+    }
+}
+
+priv fn item_class(kind: str) -> str {
+    match kind {
+        "footprint" => "FootprintInstance", "pad" => "Pad", "shape" => "BoardGraphicShape",
+        "text" => "BoardText", "track" => "Track", "via" => "Via", "arc" => "Arc", "zone" => "Zone",
+        _ => "",
+    }
+}
+
+priv fn layer_name(n: u64) -> str {
+    if n > 3 && n < 34 { return "In${n - 3}.Cu" }
+    match n {
+        3 => "F.Cu", 34 => "B.Cu", 39 => "B.SilkS", 40 => "F.SilkS",
+        41 => "B.Mask", 42 => "F.Mask", 47 => "Edge.Cuts", _ => "",
+    }
+}
+
+priv fn layer_number(name: str) -> u64 {
+    if name.is_empty() { return 3 }
+    for i in 3u64..48 { if layer_name(i) == name { return i } }
+    0
+}
+
+priv fn kiid(id: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    string_field(mut out, 1, id)
+    out
+}
+
+priv fn net_record(net: str, code: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let n = std.bytes.Bytes.new()
+    scalar(mut n, 1, code)
+    block(mut out, 1, n)
+    string_field(mut out, 2, net)
+    out
+}
+
+priv fn mm(n: u64) -> std.json.Value {
+    std.json.Value.from_f64(n.to_i64().to_f64() / 1000000.0)
+}
+
+priv fn nm(item: std.json.Value, k: str) -> u64 {
+    let n = (member(item, k).as_f64() ?? 0.0) * 1000000.0
+    let rounded = if n < 0.0 { n - 0.5 } else { n + 0.5 }
+    rounded.to_i64().to_u64()
+}
+
+priv fn point(x: u64, y: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    scalar(mut out, 1, x)
+    scalar(mut out, 2, y)
+    out
+}
+
+priv fn unpack_item(data: [u8]) -> std.json.Value fails { std.Malformed } {
+    let url = text_field(data, 1)?
+    let body = bytes_field(data, 2)?
+    let kind = ""
+    for code in [1u64, 2, 3, 7, 11, 12, 13, 16] {
+        let candidate = type_name(code)
+        if url.ends_with("/kiapi.board.types.${item_class(candidate)}") { kind = candidate }
+    }
+    if kind.is_empty() { fail std.Malformed { at: 0 } }
+    let o = std.json.object()
+    o.push("type", string(kind))
+    let id = text_field(bytes_field(body, if kind == "shape" { 4 } else { 1 })?, 1)?
+    if !id.is_empty() { o.push("id", string(id)) }
+    // Keep fields outside the normalized subset, including unknown fields.
+    o.push("_wire", string(std.enc.hex_str(body)))
+    let segment = kind == "track" || kind == "arc"
+    if segment || kind == "via" || kind == "footprint" || kind == "pad" {
+        let p = bytes_field(body, if kind == "pad" { 7 } else { 2 })?
+        o.push("x", mm(number(p, 1)?))
+        o.push("y", mm(number(p, 2)?))
+    }
+    if kind == "pad" {
+        o.push("net", string(text_field(bytes_field(body, 4)?, 2)?))
+    } else if kind == "shape" {
+        o.push("layer", string(layer_name(number(body, 2)?)))
+        o.push("net", string(text_field(bytes_field(body, 3)?, 2)?))
+    } else if kind == "text" {
+        o.push("layer", string(layer_name(number(body, 3)?)))
+    } else if segment {
+        let end_tag = if kind == "track" { 3u64 } else { 4u64 }
+        let p = bytes_field(body, end_tag)?
+        o.push("end_x", mm(number(p, 1)?))
+        o.push("end_y", mm(number(p, 2)?))
+        o.push("width", mm(number(bytes_field(body, end_tag + 1)?, 1)?))
+        o.push("layer", string(layer_name(number(body, end_tag + 3)?)))
+        o.push("net", string(text_field(bytes_field(body, end_tag + 4)?, 2)?))
+    } else if kind == "via" {
+        let stack = bytes_field(body, 3)?
+        let drill = bytes_field(stack, 3)?
+        o.push("start_layer", string(layer_name(number(drill, 1)?)))
+        o.push("end_layer", string(layer_name(number(drill, 2)?)))
+        o.push("drill", mm(number(bytes_field(drill, 3)?, 1)?))
+        o.push("diameter", mm(number(bytes_field(bytes_field(stack, 5)?, 3)?, 1)?))
+        o.push("net", string(text_field(bytes_field(body, 5)?, 2)?))
+    } else if kind == "footprint" {
+        o.push("layer", string(layer_name(number(body, 4)?)))
+        let board_text = bytes_field(bytes_field(body, 7)?, 3)?
+        o.push("ref", string(text_field(bytes_field(board_text, 2)?, 5)?))
+    }
+    o.finish()
+}
+
+priv fn via_stack(item: std.json.Value) -> std.bytes.Bytes {
+    let drill = std.bytes.Bytes.new()
+    let hole = nm(item, "drill")
+    scalar(mut drill, 1, layer_number(field(item, "start_layer")))
+    let end = field(item, "end_layer")
+    scalar(mut drill, 2, if end.is_empty() { 34 } else { layer_number(end) })
+    block(mut drill, 3, point(hole, hole))
+    scalar(mut drill, 4, 1)
+    let copper = std.bytes.Bytes.new()
+    let size = nm(item, "diameter")
+    scalar(mut copper, 1, 3)
+    scalar(mut copper, 2, 1)
+    block(mut copper, 3, point(size, size))
+    let stack = std.bytes.Bytes.new()
+    scalar(mut stack, 1, 1)
+    block(mut stack, 3, drill)
+    block(mut stack, 5, copper)
+    stack
+}
+
+priv fn footprint_fields(mut out: std.bytes.Bytes, item: std.json.Value) {
+    let parts = field(item, "footprint").split(":")
+    let lib = std.bytes.Bytes.new()
+    if parts.len() == 2 { string_field(mut lib, 1, parts[0]) }
+    if !parts.is_empty() { string_field(mut lib, 2, parts[parts.len() - 1]) }
+    let definition = std.bytes.Bytes.new()
+    block(mut definition, 1, lib)
+    block(mut out, 6, definition)
+    let text = std.bytes.Bytes.new()
+    string_field(mut text, 5, field(item, "ref"))
+    let board_text = std.bytes.Bytes.new()
+    block(mut board_text, 2, text)
+    let reference = std.bytes.Bytes.new()
+    block(mut reference, 3, board_text)
+    block(mut out, 7, reference)
+}
+
+priv fn pack_item(item: std.json.Value) -> std.bytes.Bytes fails { std.Malformed } {
+    let kind = field(item, "type")
+    let class = item_class(kind)
+    if class.is_empty() { fail std.Malformed { at: 0 } }
+    let out = std.bytes.Bytes.new()
+    let raw = std.enc.hex_decode_vec(field(item, "_wire"))?
+    // Replace id and normalized position, retaining the complete native
+    // payload for properties the in-memory model does not interpret.
+    let positioned = kind == "track" || kind == "via" || kind == "footprint" || kind == "arc"
+    let id_tag = if kind == "shape" { 4u64 } else { 1u64 }
+    block(mut out, id_tag, kiid(field(item, "id")))
+    if positioned { block(mut out, 2, point(nm(item, "x"), nm(item, "y"))) }
+    let track = kind == "track"
+    let footprint = kind == "footprint"
+    if track {
+        block(mut out, 3, point(nm(item, "end_x"), nm(item, "end_y")))
+        scalar(mut out, 6, layer_number(field(item, "layer")))
+    } else if footprint {
+        scalar(mut out, 4, layer_number(field(item, "layer")))
+        if has(item, "rotation") {
+            let angle = std.bytes.Bytes.new()
+            put_varint(mut angle, 9)
+            angle.push_u64_le((member(item, "rotation").as_f64() ?? 0.0).to_bits())
+            block(mut out, 3, angle)
+        }
+    }
+    if !raw.is_empty() {
+        let at = 0u64
+        while at < raw.len() {
+            let start = at
+            let f = next_field(raw, mut at)?
+            if f.tag == id_tag || (positioned && f.tag == 2) { continue }
+            if track && (f.tag == 3 || f.tag == 6) { continue }
+            if footprint && (f.tag == 4 || (f.tag == 3 && has(item, "rotation"))) { continue }
+            out.push_bytes(raw.view_of()[start..at])
+        }
+    } else if track {
+        let width = std.bytes.Bytes.new()
+        scalar(mut width, 1, nm(item, "width"))
+        block(mut out, 4, width)
+        block(mut out, 7, net_record(field(item, "net"), 0))
+    } else if kind == "via" {
+        block(mut out, 3, via_stack(item))
+        block(mut out, 5, net_record(field(item, "net"), 0))
+        scalar(mut out, 6, 1)
+    } else if footprint {
+        footprint_fields(mut out, item)
+    }
+    pack_any("type.googleapis.com/kiapi.board.types.$class", out)
+}

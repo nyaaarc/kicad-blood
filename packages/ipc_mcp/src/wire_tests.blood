@@ -1,0 +1,124 @@
+namespace ipc_mcp
+
+priv fn binary(mut s: Session, name: str, payload: Vec<u8>) -> Envelope fails { std.Malformed } {
+    let url = "type.googleapis.com/kiapi.common.commands.$name"
+    let req = encode_envelope(Envelope { client: "a", type_url: url, payload: payload.clone() }, false)
+    let result = handle_binary(req, "instance") { cmd => s.dispatch(cmd) }
+    decode_envelope(result, true)?
+}
+
+test "varints golden encoding and all 64 bit boundaries" {
+    let buf = std.bytes.Bytes.new()
+    put_varint(mut buf, 300)
+    assert std.enc.hex_str(buf) == "ac02"
+    for value in [0u64, 1, 127, 128, 16383, 16384, 4294967295, 9223372036854775808, 18446744073709551615] {
+        buf.clear()
+        put_varint(mut buf, value)
+        let at = 0u64
+        assert read_varint(buf, mut at)? == value
+        assert at == buf.len()
+    }
+}
+
+test "varints reject truncation, excess continuation and overflow" {
+    for hex in ["", "80", "ffffffffffffffffff02", "8080808080808080808000"] {
+        let at = 0u64
+        let data = std.enc.hex_decode_vec(hex)?
+        assert (try read_varint(data, mut at)).is_err()
+    }
+}
+
+test "request and response envelopes match independent golden bytes" {
+    let req = Envelope { token: "t", client: "c", type_url: "x", payload: [255, 0] }
+    let golden = "0a060a017412016312070a01781202ff00"
+    assert std.enc.hex_str(encode_envelope(req, false)) == golden
+    assert decode_envelope(std.enc.hex_decode_vec("08ff01${golden}1900000000000000002500000000")?, false)? == req
+    let r = Envelope { token: "t", status: 1, type_url: "x", payload: [255, 0] }
+    assert std.enc.hex_str(encode_envelope(r, true)) == "0a030a0174120208011a070a01781202ff00"
+    assert decode_envelope(encode_envelope(r, true), true)? == r
+    let err = Envelope { token: "t", status: 3, error: "Bad request" }
+    assert decode_envelope(encode_envelope(err, true), true)? == err
+}
+
+test "corrupt wire lengths and invalid UTF8 never dispatch" {
+    let called = false
+    for hex in ["", "00", "12030a01ff", "0a7f", "12ffffffffffffffffff01", "0f", "09ff"] {
+        let data = std.enc.hex_decode_vec(hex)?
+        let reply = handle_binary(data, "key") { c => called = true; invalid(c.name) }
+        assert decode_envelope(reply, true)?.status == 3
+    }
+    assert !called
+}
+
+test "binary Ping GetVersion token mismatch and unknown type" {
+    let s = Session.new()
+    let pong = binary(mut s, "Ping", [])?
+    assert pong.status == 1 && pong.token == "instance"
+    let version = binary(mut s, "GetVersion", [])?
+    assert version.type_url.ends_with("kiapi.common.commands.GetVersionResponse")
+    let record = bytes_field(version.payload, 1)?
+    assert number(record, 1)? == 10
+    assert text_field(record, 4)? == "10.0.0"
+    assert binary(mut s, "Unknown", [])?.status == 5
+    let bad = encode_envelope(Envelope { token: "stale", type_url: "x" }, false)
+    let reply = handle_binary(bad, "correct") { c => s.dispatch(c) }
+    assert decode_envelope(reply, true)?.status == 6
+}
+
+test "binary commit Kiid action codes and atomic rollback" {
+    let s = Session.new()
+    for action in [2u64, 1] {
+        let start = binary(mut s, "BeginCommit", [])?
+        let id = bytes_field(start.payload, 1)?
+        assert !text_field(id, 1)?.is_empty()
+        let input = std.json.Value.parse(r#"{"items":[{"id":"a","type":"via"}]}"#)?
+        assert s.dispatch(Command { name: "CreateItems", client: "a", args: input }).status == 1
+        let end = std.bytes.Bytes.new()
+        block(mut end, 1, id)
+        scalar(mut end, 2, action)
+        assert binary(mut s, "EndCommit", std.bytes.Bytes.into_vec(move end))?.status == 1
+        let items = binary(mut s, "GetItems", [])?
+        assert (bytes_field(items.payload, 3)?.len() > 0) == (action == 1)
+    }
+}
+
+test "native track create query packed types update and delete" {
+    let s = Session.new()
+    let track = std.json.Value.parse(r#"{"type":"track","id":"a","x":-1.2,"y":4,"end_x":3,"end_y":4,"width":0.25,"layer":"B.Cu","net":"GND"}"#)?
+    let input = std.bytes.Bytes.new()
+    block(mut input, 2, pack_item(track)?)
+    let data = std.bytes.Bytes.into_vec(move input)
+    assert binary(mut s, "CreateItems", data)?.status == 1
+    assert binary(mut s, "UpdateItems", data)?.status == 1
+    let empty_result = binary(mut s, "GetItems", [18, 1, 12])?
+    assert bytes_field(empty_result.payload, 3)?.len() == 0
+    let found = binary(mut s, "GetItems", [18, 2, 11, 12])?
+    let item = unpack_item(bytes_field(found.payload, 3)?)?
+    assert field(item, "net") == "GND" && field(item, "layer") == "B.Cu"
+    assert nm(item, "x").to_i64() == -1200000
+    assert nm(item, "width") == 250000
+    let del = binary(mut s, "DeleteItems", [18, 3, 10, 1, 97])?
+    assert number(bytes_field(del.payload, 3)?, 2)? == 1
+    assert bytes_field(binary(mut s, "GetItems", [])?.payload, 3)?.len() == 0
+}
+test "native engine override and lossless payload handoff" {
+    let req = Envelope { type_url: "type.googleapis.com/kiapi.board.commands.GetNets", payload: [18, 1, 65] }
+    let reply = handle_binary(encode_envelope(req, false), "t") { c =>
+        assert c.name == "GetNets"
+        assert c.protobuf == .Some([18, 1, 65])
+        let native = Envelope { type_url: "type.googleapis.com/kiapi.board.commands.NetsResponse", payload: [10, 0] }
+        Response { status: 1, native: .Some(native) }
+    }
+    let e = decode_envelope(reply, true)?
+    assert e.token == "t" && e.status == 1 && e.payload == [10, 0]
+}
+
+test "footprint reference and via dimensions survive native item adapter" {
+    let fp = std.json.Value.parse(r#"{"type":"footprint","footprint":"Lib:R","ref":"R42","id":"f","rotation":90,"x":1,"y":2}"#)?
+    let item = unpack_item(pack_item(fp)?)?
+    assert field(item, "ref") == "R42"
+    let via = std.json.Value.parse(r#"{"type":"via","net":"PWR","id":"v","diameter":0.6,"drill":0.3,"x":1,"y":2}"#)?
+    let result = unpack_item(pack_item(via)?)?
+    assert nm(result, "drill") == 300000 && nm(result, "diameter") == 600000
+    assert field(result, "net") == "PWR" && field(result, "end_layer") == "B.Cu"
+}

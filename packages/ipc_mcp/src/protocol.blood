@@ -1,0 +1,104 @@
+namespace ipc_mcp
+
+/// Shared request passed to the backend by MCP, debug JSON and binary IPC.
+/// Names are unqualified (e.g. GetItems). Coordinates use millimetres.
+pub struct Command {
+    pub name: str,
+    pub client: str = "",
+    pub args: std.json.Value = .Null,
+    // Original Any.value for native backends that need field masks or
+    // properties outside the normalized in-memory model.
+    pub protobuf: Option<Vec<u8>> = .None,
+}
+
+pub struct Response {
+    pub status: u64,
+    pub message: str = "",
+    pub body: std.json.Value = .Null,
+    pub native: Option<Envelope> = .None,
+}
+
+pub fn success(body: std.json.Value) -> Response {
+    Response { status: 1, body: body.clone() }
+}
+
+pub fn problem(status: u64, message: str) -> Response {
+    Response { status, message: message.clone() }
+}
+
+priv fn empty() -> std.json.Value { std.json.object().finish() }
+priv fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+priv fn uint(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn pair(key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(key, value)
+    o.finish()
+}
+
+priv fn field(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+priv fn has(obj: std.json.Value, key: str) -> bool {
+    obj.get_view(key).is_some()
+}
+
+priv fn overlay(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !has(patch, keys.get(i)) { o.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if patch is .Object { keys, values } {
+        for i in 0..keys.len() { o.push(keys.get(i), values.get(i)) }
+    }
+    o.finish()
+}
+
+priv fn member(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? .Null
+}
+
+priv fn list(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in values { items.push(v.clone()) }
+    .List { items }
+}
+
+priv fn strings(names: Vec<str>) -> std.json.Value {
+    list([string(s) for s in names])
+}
+
+priv fn invalid(message: str) -> Response { problem(3, message) }
+
+priv fn debug_command(frame: str, token: str, dispatch: Command -> Response) -> Response {
+    let v = std.json.Value.parse(frame) ?? .Null
+    let h = member(v, "header")
+    if (has(h, "kicadToken") && !member(h, "kicadToken").is_str()) ||
+        (has(h, "clientName") && !member(h, "clientName").is_str()) {
+        return invalid("Expected string header fields")
+    }
+    let supplied = field(h, "kicadToken")
+    if !supplied.is_empty() && supplied != token { return problem(6, "Token mismatch") }
+    let name = field(v, "command")
+    let args = v.get("args") ?? empty()
+    if name.is_empty() || !args.is_object() || (has(v, "header") && !h.is_object()) {
+        return invalid("Expected command, optional header and object args")
+    }
+    dispatch(Command { name, client: field(h, "clientName"), args })
+}
+
+/// Debug frame example
+/// {"header":{"clientName":"bench"},"command":"GetItems","args":{"net":"GND"}}
+pub fn handle_json(frame: str, token: str, dispatch: Command -> Response) -> str {
+    let result = debug_command(frame, token, dispatch)
+    let out = std.json.object()
+    out.push("header", pair("kicadToken", string(token)))
+    out.push("status", uint(result.status))
+    out.push("error", string(result.message))
+    out.push("response", result.body)
+    out.finish().encode()
+}

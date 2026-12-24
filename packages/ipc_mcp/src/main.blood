@@ -1,0 +1,90 @@
+namespace ipc_mcp
+
+priv fn emit(mut m: Mcp, line: std.bytes.Bytes, overflow: bool, debug: bool, token: str, dispatch: Command -> Response)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let response = if debug {
+        handle_json(if overflow { "" } else { line.to_str() ?? "" }, token, dispatch)
+    } else if overflow {
+        rpc_error(.Null, -32600, "Request exceeds 16 MiB")
+    } else {
+        m.handle(line.to_str() ?? "", dispatch)
+    }
+    if !response.is_empty() {
+        std.sys.Stdio.write_out(std.bytes.of_str("$response\n"))?
+    }
+}
+
+/// Chunk boundaries need not coincide with a line or even a UTF-8 codepoint.
+pub fn serve_stdio(dispatch: Command -> Response) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    serve_lines(false, "", dispatch)?
+}
+
+priv fn serve_lines(debug: bool, token: str, dispatch: Command -> Response)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = Mcp.new("stdio")
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let overflow = false
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for b in chunk.view_of() {
+            if b == 10 {
+                emit(mut m, line, overflow, debug, token, dispatch)?
+                line.clear()
+                overflow = false
+            } else if line.len() < 16777216 {
+                line.push_byte(b)
+            } else {
+                overflow = true
+            }
+        }
+        chunk.clear()
+    }
+    if !line.is_empty() { emit(mut m, line, overflow, debug, token, dispatch)? }
+}
+
+// Stream adapter for hosts without message boundaries. Only this adapter
+// adds the varint length prefix. NNG users call handle_binary directly.
+pub fn serve_binary(token: str, dispatch: Command -> Response)
+    needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let chunk = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.new()
+    let remaining = 0u64
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for b in chunk.view_of() {
+            frame.push_byte(b)
+            if remaining == 0 {
+                if b >= 128 && frame.len() < 10 { continue }
+                let at = 0u64
+                remaining = read_varint(frame, mut at)?
+                if remaining > 16777216 { fail std.Malformed { at } }
+                frame.clear()
+            } else {
+                remaining = remaining - 1
+            }
+            if remaining == 0 {
+                let reply = handle_binary(frame, token, dispatch)
+                frame.clear()
+                put_varint(mut frame, reply.len())
+                frame.push_bytes(reply)
+                std.sys.Stdio.write_out(frame)?
+                frame.clear()
+            }
+        }
+        chunk.clear()
+    }
+    if remaining != 0 || !frame.is_empty() { fail std.Malformed { at: frame.len() } }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let s = Session.new()
+        let args = std.os.args()
+        if args.contains("--ipc-binary") {
+            serve_binary(std.sys.Env.var("KICAD_API_TOKEN") ?? "") { cmd => s.dispatch(cmd) }?
+        } else if args.contains("--ipc-json") {
+            serve_lines(true, std.sys.Env.var("KICAD_API_TOKEN") ?? "") { cmd => s.dispatch(cmd) }?
+        } else {
+            serve_stdio { cmd => s.dispatch(cmd) }?
+        }
+    }
+}

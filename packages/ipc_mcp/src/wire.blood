@@ -1,0 +1,143 @@
+namespace ipc_mcp
+
+// KiCad 9/10 common/envelope.proto. One transport message is one ApiRequest
+// or ApiResponse. The inner Any.value is binary, even when it is not UTF-8.
+@derive(Eq)
+pub struct Envelope {
+    pub token: str = "",
+    pub client: str = "",
+    pub type_url: str = "",
+    pub payload: Vec<u8> = [],
+    pub status: u64 = 0,
+    pub error: str = "",
+}
+
+pub fn put_varint(mut out: std.bytes.Bytes, value: u64) {
+    let n = value
+    while n >= 128 {
+        out.push_byte((n.to_u8() & 127) | 128)
+        n = n >> 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+pub fn read_varint(data: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let n = 0u64
+    for i in 0u64..10 {
+        if at >= data.len() { fail std.Malformed { at } }
+        let b = data[at]
+        if i == 9 && b > 1 { fail std.Malformed { at } }
+        at = at + 1
+        n = n | ((b.to_u64() & 127) << (7 * i))
+        if b < 128 { return n }
+    }
+    fail std.Malformed { at }
+}
+
+priv fn scalar(mut out: std.bytes.Bytes, field: u64, n: u64) {
+    put_varint(mut out, field << 3)
+    put_varint(mut out, n)
+}
+
+priv fn block(mut out: std.bytes.Bytes, field: u64, data: [u8]) {
+    put_varint(mut out, (field << 3) | 2)
+    put_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn string_field(mut out: std.bytes.Bytes, field: u64, s: str) {
+    if !s.is_empty() { block(mut out, field, std.bytes.of_str(s)) }
+}
+
+// Retain offsets instead of copying unknown fields. Check the remaining
+// length before adding it to the cursor, including for fixed-width fields.
+@derive(Copy)
+priv struct Field {
+    tag: u64, wire: u64, num: u64, start: u64, end: u64,
+}
+
+priv fn next_field(data: [u8], mut at: u64) -> Field fails { std.Malformed } {
+    let key = read_varint(data, mut at)?
+    let tag = key >> 3
+    let wire = key & 7
+    if tag == 0 || tag > 536870911 { fail std.Malformed { at } }
+    let num = if wire == 0 { read_varint(data, mut at)? } else { 0 }
+    let size: u64 = match wire {
+        0 => 0,
+        1 => 8,
+        2 => read_varint(data, mut at)?,
+        5 => 4,
+        _ => fail std.Malformed { at },
+    }
+    if size > data.len() - at { fail std.Malformed { at } }
+    let start = at
+    at = at + size
+    Field { tag, wire, num, start, end: at }
+}
+
+priv fn number(data: [u8], tag: u64) -> u64 fails { std.Malformed } {
+    let at = 0u64
+    let value = 0u64
+    while at < data.len() {
+        let f = next_field(data, mut at)?
+        if f.tag == tag && f.wire == 0 { value = f.num }
+    }
+    value
+}
+
+priv fn bytes_field(data: [u8], tag: u64) -> [u8] fails { std.Malformed } {
+    let at = 0u64
+    let start = 0u64
+    let end = 0u64
+    while at < data.len() {
+        let f = next_field(data, mut at)?
+        if f.tag == tag && f.wire == 2 { start = f.start; end = f.end }
+    }
+    data[start..end]
+}
+
+priv fn text_field(data: [u8], tag: u64) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(bytes_field(data, tag)?)?
+}
+
+priv fn pack_any(url: str, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    string_field(mut out, 1, url)
+    if payload.len() > 0 { block(mut out, 2, payload) }
+    out
+}
+
+pub fn encode_envelope(e: Envelope, response: bool) -> Vec<u8> {
+    let header = std.bytes.Bytes.new()
+    string_field(mut header, 1, e.token)
+    if !response { string_field(mut header, 2, e.client) }
+    let out = std.bytes.Bytes.new()
+    block(mut out, 1, header)
+    if response {
+        let status = std.bytes.Bytes.new()
+        scalar(mut status, 1, e.status)
+        string_field(mut status, 2, e.error)
+        block(mut out, 2, status)
+    }
+    if !e.type_url.is_empty() {
+        block(mut out, if response { 3 } else { 2 }, pack_any(e.type_url, e.payload))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_envelope(data: [u8], response: bool) -> Envelope fails { std.Malformed } {
+    let header = bytes_field(data, 1)?
+    let body = bytes_field(data, if response { 3 } else { 2 })?
+    let type_url = text_field(body, 1)?
+    if !response && type_url.is_empty() { fail std.Malformed { at: 0 } }
+    let payload: Vec<u8> = [b for b in bytes_field(body, 2)?]
+    let e = Envelope { token: text_field(header, 1)?, type_url, payload }
+    if response {
+        let status = bytes_field(data, 2)?
+        e.status = number(status, 1)?
+        e.error = text_field(status, 2)?
+    } else {
+        e.client = text_field(header, 2)?
+    }
+    e
+}
