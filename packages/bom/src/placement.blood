@@ -1,0 +1,149 @@
+namespace bom
+
+@derive(Copy, Eq)
+pub enum Side { Top, Bottom }
+@derive(Copy, Eq)
+pub enum Layers { Top, Bottom, Both }
+@derive(Copy, Eq)
+pub enum Mount { Smd, Tht, Other }
+@derive(Copy, Eq)
+pub enum MountFilter { Smd, Tht, All }
+@derive(Copy, Eq)
+pub enum Units { Mm, Inch }
+
+/// Board coordinates increase right and down. Angle is counterclockwise
+/// in thousandths of a degree as viewed from the front of the board.
+pub struct Placement {
+    pub reference: str,
+    pub value: str,
+    pub footprint: str,
+    pub x_nm: i64,
+    pub y_nm: i64,
+    pub angle_mdeg: i64 = 0,
+    pub side: Side = .Top,
+    pub mount: Mount = .Smd,
+    pub dnp: bool = false,
+    pub exclude_from_pos: bool = false,
+}
+
+/// Match a case-sensitive substring of the footprint identifier. First
+/// match wins, so place specific package rules before family rules.
+pub struct RotationRule {
+    pub pattern: str,
+    pub offset_mdeg: i64,
+}
+
+pub struct PlacementOptions {
+    pub layers: Layers = .Both,
+    pub units: Units = .Mm,
+    pub mount: MountFilter = .All,
+    pub origin_x_nm: i64 = 0,
+    pub origin_y_nm: i64 = 0,
+    pub include_dnp: bool = false,
+    pub mirror_bottom_x: bool = false,
+    pub reverse_bottom_angle: bool = false,
+    pub corrections: Vec<RotationRule> = [],
+}
+
+priv fn selected(p: Placement, options: PlacementOptions) -> bool {
+    if p.exclude_from_pos || (p.dnp && !options.include_dnp) { return false }
+    if options.layers == .Top && p.side != .Top { return false }
+    if options.layers == .Bottom && p.side != .Bottom { return false }
+    match options.mount {
+        .Smd => p.mount == .Smd,
+        .Tht => p.mount == .Tht,
+        .All => true,
+    }
+}
+
+priv fn decimal(whole: u64, fraction: u64, digits: u64, negative: bool) -> str {
+    let out = if negative && (whole > 0 || fraction > 0) { "-" } else { "" }
+    out.push("$whole.")
+    let tail = "$fraction"
+    for _ in tail.len()..digits { out.push("0") }
+    out.push(tail)
+    out
+}
+
+// Bias signed values into monotonically ordered unsigned integers before
+// subtraction. Even opposite ends of the i64 domain have an exact distance.
+priv fn coordinate(position: i64, origin: i64, invert: bool, units: Units) -> str {
+    let a = position.to_u64() ^ 0x8000000000000000u64
+    let b = origin.to_u64() ^ 0x8000000000000000u64
+    let nm = if a >= b { a - b } else { b - a }
+    let negative = (a < b) != invert
+    if units == .Mm { return decimal(nm / 1000000, nm % 1000000, 6, negative) }
+    // Round only the remainder to 10^-8 inch (0.254 nm).
+    let fraction = ((nm % 25400000) * 100000000 + 12700000) / 25400000
+    decimal(nm / 25400000, fraction, 8, negative)
+}
+
+priv fn rotation(p: Placement, options: PlacementOptions, cpl: bool) -> str {
+    let angle = p.angle_mdeg % 360000
+    if p.side == .Bottom && options.reverse_bottom_angle { angle = -angle }
+    if cpl {
+        for rule in options.corrections {
+            if !rule.pattern.is_empty() && p.footprint.contains(rule.pattern) {
+                angle = angle + rule.offset_mdeg % 360000
+                break
+            }
+        }
+    }
+    let positive = ((angle % 360000 + 360000) % 360000).to_u64()
+    decimal(positive / 1000, positive % 1000, 3, false)
+}
+
+@derive(Copy, Eq)
+priv enum PositionFormat { Ascii, Csv, Cpl }
+
+priv fn token(value: str) -> str {
+    if value.is_empty() { return "~" }
+    value.replace(" ", "_").replace("\t", "_").replace("\n", "_").replace("\r", "_")
+}
+
+priv fn positions(parts: Vec<Placement>, options: PlacementOptions, format: PositionFormat) -> str {
+    let cpl = format == .Cpl
+    let units = if cpl { Units.Mm } else { options.units }
+    let label = if units == .Mm { "mm" } else { "inches" }
+    let side = match options.layers { .Top => "top", .Bottom => "bottom", .Both => "top and bottom" }
+    let out = match format {
+        .Ascii => "### Footprint positions\n## Unit = $label, Angle = deg.\n## Side : $side\n# Ref Val Package PosX PosY Rot Side\n",
+        .Csv => "Ref,Val,Package,PosX,PosY,Rot,Side\r\n",
+        .Cpl => "Designator,Mid X,Mid Y,Layer,Rotation\r\n",
+    }
+    let order = Vec.new<u64>()
+    for i in 0..parts.len() {
+        if selected(parts[i], options) { order.push(i) }
+    }
+    order.sort_by { a, b => compare_refs(parts[a].reference, parts[b].reference) }
+    for i in order {
+        let p: view Placement = parts[i]
+        let bottom = p.side == .Bottom
+        let x = coordinate(p.x_nm, options.origin_x_nm, bottom && options.mirror_bottom_x, units)
+        let y = coordinate(p.y_nm, options.origin_y_nm, true, units)
+        let angle = rotation(p, options, cpl)
+        let layer = if bottom { "bottom" } else { "top" }
+        match format {
+            .Ascii => out.push("${token(p.reference)} ${token(p.value)} ${token(p.footprint)} $x $y $angle $layer\n"),
+            .Csv => csv_line(mut out, [p.reference.clone(), p.value.clone(), p.footprint.clone(), move x, move y, move angle, move layer]),
+            .Cpl => csv_line(mut out, [p.reference.clone(), "${x}mm", "${y}mm", if bottom { "Bottom" } else { "Top" }, move angle]),
+        }
+    }
+    if format == .Ascii { out.push("## End\n") }
+    out
+}
+
+pub fn pos_ascii(parts: Vec<Placement>, options: PlacementOptions) -> str {
+    positions(parts, options, .Ascii)
+}
+
+pub fn pos_csv(parts: Vec<Placement>, options: PlacementOptions) -> str {
+    positions(parts, options, .Csv)
+}
+
+/// JLCPCB always receives millimeters. To normalize a bottom placement,
+/// mirror X around the auxiliary origin and reverse the angle before adding
+/// the footprint correction, using the two independent options.
+pub fn jlcpcb_cpl(parts: Vec<Placement>, options: PlacementOptions) -> str {
+    positions(parts, options, .Cpl)
+}

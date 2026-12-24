@@ -1,0 +1,226 @@
+namespace bom
+
+/// Netlists retain DNP and BOM-excluded components for connectivity.
+pub struct Component {
+    pub item: BomItem,
+    pub library: str,
+    pub part: str,
+    pub sheet_names: str = "/",
+    pub sheet_tstamps: str = "/",
+    pub tstamps: str = "",
+}
+
+pub struct Pin {
+    pub number: str,
+    pub name: str,
+    pub kind: str = "passive",
+}
+
+pub struct LibPart {
+    pub library: str,
+    pub part: str,
+    pub description: str = "",
+    pub docs: str = "",
+    pub fields: Map<str, str> = Map.new<str, str>(),
+    pub footprints: Vec<str> = [],
+    pub pins: Vec<Pin> = [],
+}
+
+pub struct Library {
+    pub logical: str,
+    pub uri: str,
+}
+
+pub struct NetNode {
+    pub reference: str,
+    pub pin: str,
+    pub pin_function: str = "",
+    pub pin_type: str = "",
+}
+
+pub struct Net {
+    pub code: u64,
+    pub name: str,
+    pub nodes: Vec<NetNode> = [],
+}
+
+pub struct Netlist {
+    pub source: str,
+    pub date: str = "",
+    pub tool: str = "kicad-blood",
+    pub components: Vec<Component> = [],
+    pub libparts: Vec<LibPart> = [],
+    pub libraries: Vec<Library> = [],
+    pub nets: Vec<Net> = [],
+}
+
+// Both serializations walk the same design. XML attributes become child
+// expressions, while element text becomes a positional atom in .net files.
+priv struct Writer {
+    out: str = "",
+    xml: bool,
+    depth: u64 = 0,
+}
+
+priv fn Writer.start(mut w: Writer, tag: str) {
+    for _ in 0..w.depth { w.out.push("  ") }
+    w.out.push(if w.xml { "<$tag" } else { "($tag" })
+}
+
+priv fn Writer.attr(mut w: Writer, key: str, value: str) {
+    if w.xml {
+        let text = escape_xml(value).replace("\n", "&#10;").replace("\r", "&#13;").replace("\t", "&#9;")
+        w.out.push(" $key=\"$text\"")
+    } else {
+        w.out.push(" ($key ${std.json.encode(value)})")
+    }
+}
+
+priv fn Writer.children(mut w: Writer) {
+    w.out.push(if w.xml { ">\n" } else { "\n" })
+    w.depth = w.depth + 1
+}
+
+priv fn Writer.open(mut w: Writer, tag: str) {
+    w.start(tag)
+    w.children()
+}
+
+priv fn Writer.close(mut w: Writer, tag: str) {
+    w.depth = w.depth - 1
+    for _ in 0..w.depth { w.out.push("  ") }
+    w.out.push(if w.xml { "</$tag>\n" } else { ")\n" })
+}
+
+priv fn Writer.empty(mut w: Writer) {
+    w.out.push(if w.xml { "/>\n" } else { ")\n" })
+}
+
+priv fn Writer.text(mut w: Writer, tag: str, value: str) {
+    if w.xml {
+        w.out.push(">${escape_xml(value)}</$tag>\n")
+    } else {
+        w.out.push(" ${std.json.encode(value)})\n")
+    }
+}
+
+priv fn Writer.leaf(mut w: Writer, tag: str, value: str) {
+    w.start(tag)
+    w.text(tag, value)
+}
+
+priv fn Writer.fields(mut w: Writer, fields: Map<str, str>) {
+    w.open("fields")
+    for key in fields.keys_view() {
+        if fields.get_view(key) is .Some(value) {
+            w.start("field")
+            w.attr("name", key)
+            w.text("field", value)
+        }
+    }
+    w.close("fields")
+}
+
+priv fn Writer.flag(mut w: Writer, name: str) {
+    w.start("property")
+    w.attr("name", name)
+    w.empty()
+}
+
+priv fn Writer.component(mut w: Writer, c: Component) {
+    w.start("comp")
+    w.attr("ref", c.item.reference)
+    w.children()
+    w.leaf("value", c.item.value)
+    w.leaf("footprint", c.item.footprint)
+    w.leaf("datasheet", c.item.datasheet)
+    w.fields(c.item.fields)
+    w.start("libsource")
+    w.attr("lib", c.library)
+    w.attr("part", c.part)
+    w.attr("description", c.item.field("Description"))
+    w.empty()
+    if c.item.dnp { w.flag("dnp") }
+    if c.item.exclude_from_bom { w.flag("exclude_from_bom") }
+    w.start("sheetpath")
+    w.attr("names", c.sheet_names)
+    w.attr("tstamps", c.sheet_tstamps)
+    w.empty()
+    w.leaf("tstamps", c.tstamps)
+    w.close("comp")
+}
+
+priv fn Writer.libpart(mut w: Writer, part: LibPart) {
+    w.start("libpart")
+    w.attr("lib", part.library)
+    w.attr("part", part.part)
+    w.children()
+    w.leaf("description", part.description)
+    w.leaf("docs", part.docs)
+    w.open("footprints")
+    for pattern in part.footprints { w.leaf("fp", pattern) }
+    w.close("footprints")
+    w.fields(part.fields)
+    w.open("pins")
+    for pin in part.pins {
+        w.start("pin")
+        w.attr("num", pin.number)
+        w.attr("name", pin.name)
+        w.attr("type", pin.kind)
+        w.empty()
+    }
+    w.close("pins")
+    w.close("libpart")
+}
+
+priv fn Writer.net(mut w: Writer, net: Net) {
+    w.start("net")
+    if w.xml { w.attr("code", "${net.code}") } else { w.out.push(" (code ${net.code})") }
+    w.attr("name", net.name)
+    w.children()
+    for node in net.nodes {
+        w.start("node")
+        w.attr("ref", node.reference)
+        w.attr("pin", node.pin)
+        if !node.pin_function.is_empty() { w.attr("pinfunction", node.pin_function) }
+        if !node.pin_type.is_empty() { w.attr("pintype", node.pin_type) }
+        w.empty()
+    }
+    w.close("net")
+}
+
+priv fn serialize(design: Netlist, xml: bool) -> str {
+    let w = Writer { xml }
+    if xml { w.out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n") }
+    w.start("export")
+    w.attr("version", "E")
+    w.children()
+    w.open("design")
+    w.leaf("source", design.source)
+    w.leaf("date", design.date)
+    w.leaf("tool", design.tool)
+    w.close("design")
+    w.open("components")
+    for part in design.components { w.component(part) }
+    w.close("components")
+    w.open("libparts")
+    for part in design.libparts { w.libpart(part) }
+    w.close("libparts")
+    w.open("libraries")
+    for lib in design.libraries {
+        w.start("library")
+        w.attr("logical", lib.logical)
+        w.children()
+        w.leaf("uri", lib.uri)
+        w.close("library")
+    }
+    w.close("libraries")
+    w.open("nets")
+    for net in design.nets { w.net(net) }
+    w.close("nets")
+    w.close("export")
+    w.out
+}
+
+pub fn netlist_sexpr(design: Netlist) -> str { serialize(design, false) }
+pub fn netlist_xml(design: Netlist) -> str { serialize(design, true) }

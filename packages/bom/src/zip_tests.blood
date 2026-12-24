@@ -1,0 +1,83 @@
+namespace bom
+
+priv fn le16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256
+}
+
+priv fn le32(data: [u8], at: u64) -> u64 {
+    le16(data, at) + le16(data, at + 2) * 65536
+}
+
+test "IEEE CRC-32 known answers including every byte" {
+    assert crc32(std.bytes.of_str("")) == 0
+    assert crc32(std.bytes.of_str("123456789")) == 0xcbf43926
+    let bytes = Vec.new<u8>()
+    for i in 0u64..256 { bytes.push(i.to_u8()) }
+    assert crc32(bytes) == 0x29058c73
+}
+
+test "ZIP empty archive consists of EOCD with no entries" {
+    let bytes = fab_zip([])?
+    assert bytes.len() == 22
+    assert le32(bytes, 0) == 0x06054b50
+    for i in 4..22 { assert bytes[i] == 0 }
+}
+
+test "ZIP local records link to central directory with exact sizes CRC and UTF-8 names" {
+    let files: Vec<FabFile> = [
+        FabFile.from_text("board.gbr", "123456789"),
+        FabFile { name: "drill/穴.drl", data: [0, 255, 128, 0] },
+        FabFile.from_text("empty", ""),
+        FabFile.from_text("BOM.csv", jlcpcb_bom(group([resistor("R2")], BomOptions {}))),
+        FabFile.from_text("CPL.csv", jlcpcb_cpl(samples(), PlacementOptions {})),
+    ]
+    let data = fab_zip(files)?
+    let end = data.len() - 22
+    assert le32(data, end) == 0x06054b50
+    assert le32(data, end + 4) == 0
+    assert le16(data, end + 8) == files.len() && le16(data, end + 10) == files.len()
+    assert le16(data, end + 20) == 0
+    let start = le32(data, end + 16)
+    assert start + le32(data, end + 12) == end
+    let local = 0u64
+    let central = start
+    for file in files {
+        assert le32(data, local) == 0x04034b50
+        assert le16(data, local + 4) == 20
+        assert le16(data, local + 6) == 0x800
+        assert le16(data, local + 8) == 0
+        assert le16(data, local + 12) == 33
+        assert le32(data, local + 14) == crc32(file.data).to_u64()
+        assert le32(data, local + 18) == file.data.len()
+        assert le32(data, local + 22) == file.data.len()
+        assert le16(data, local + 26) == file.name.len()
+        assert le16(data, local + 28) == 0
+        assert le32(data, central) == 0x02014b50
+        for j in 0..26 { assert data[central + 6 + j] == data[local + 4 + j] }
+        assert le32(data, central + 42) == local
+        for j in 0..file.name.len() {
+            assert data[local + 30 + j] == file.name.byte(j)
+            assert data[central + 46 + j] == file.name.byte(j)
+        }
+        let payload = local + 30 + file.name.len()
+        for j in 0..file.data.len() { assert data[payload + j] == file.data[j] }
+        local = payload + file.data.len()
+        central = central + 46 + file.name.len()
+    }
+    assert local == start && central == end
+    assert data == fab_zip(files)?
+}
+
+test "ZIP rejects nonrelative, ambiguous, duplicate and oversized names" {
+    for name in ["", "bad\nname", "/abs", "C:/bad", "x\\y", "../a", "a/../b", "./a", "a//b", "a/"] {
+        let result = try fab_zip([FabFile.from_text(name, "")])
+        assert result.is_err()
+    }
+    let dup = try fab_zip([FabFile.from_text("a", "1"), FabFile.from_text("a", "2")])
+    assert dup.is_err()
+    let long_name = "a"
+    for _ in 0..16 { long_name = "$long_name$long_name" }
+    assert long_name.len() == 65536
+    let too_long = try fab_zip([FabFile.from_text(long_name, "")])
+    assert too_long.is_err()
+}

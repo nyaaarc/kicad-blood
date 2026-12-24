@@ -1,0 +1,54 @@
+namespace bom
+
+priv fn samples() -> Vec<Placement> {
+    [Placement { reference: "U10", value: "A, B", footprint: "Package:SOIC-8", side: .Bottom,
+        x_nm: 35400000, y_nm: 32700000, angle_mdeg: 30250 },
+     Placement { reference: "U2", value: "test IC", footprint: "QFN-16", x_nm: 9999999,
+        y_nm: 20000000, angle_mdeg: -90000 },
+     Placement { reference: "J1", value: "USB", footprint: "PTH", x_nm: 0, y_nm: 0, mount: .Tht },
+     Placement { reference: "JP1", value: "", footprint: "Jumper", x_nm: 0, y_nm: 0, mount: .Other, dnp: true },
+     Placement { reference: "X1", value: "", footprint: "omit", x_nm: 0, y_nm: 0, exclude_from_pos: true }]
+}
+
+test "KiCad CSV filters SMD, orders references, applies origin and flips board Y" {
+    let options = PlacementOptions { mount: .Smd, origin_x_nm: 10000000, origin_y_nm: 20000000 }
+    assert pos_csv(samples(), options) == "Ref,Val,Package,PosX,PosY,Rot,Side\r\nU2,test IC,QFN-16,-0.000001,0.000000,270.000,top\r\nU10,\"A, B\",Package:SOIC-8,25.400000,-12.700000,30.250,bottom\r\n"
+}
+
+test "ASCII bottom inches and THT top only" {
+    let options = PlacementOptions { layers: .Bottom, units: .Inch, origin_x_nm: 10000000, origin_y_nm: 20000000 }
+    let pos = pos_ascii(samples(), options)
+    assert pos.contains("## Unit = inches, Angle = deg.")
+    assert pos.ends_with("U10 A,_B Package:SOIC-8 1.00000000 -0.50000000 30.250 bottom\n## End\n")
+    assert !pos.contains("U2")
+    let tht = pos_csv(samples(), PlacementOptions { layers: .Top, mount: .Tht })
+    assert tht == "Ref,Val,Package,PosX,PosY,Rot,Side\r\nJ1,USB,PTH,0.000000,0.000000,0.000,top\r\n"
+}
+
+test "CPL corrections use first matching rule after bottom normalization in mm" {
+    let options = PlacementOptions { units: .Inch, mount: .Smd, origin_x_nm: 10000000, origin_y_nm: 20000000,
+        mirror_bottom_x: true, reverse_bottom_angle: true, corrections: [
+            RotationRule { pattern: "SOIC-8", offset_mdeg: 90000 },
+            RotationRule { pattern: "SOIC", offset_mdeg: 180000 },
+            RotationRule { pattern: "QFN", offset_mdeg: -360000 },
+        ] }
+    assert jlcpcb_cpl(samples(), options) == "Designator,Mid X,Mid Y,Layer,Rotation\r\nU2,-0.000001mm,0.000000mm,Top,270.000\r\nU10,-25.400000mm,-12.700000mm,Bottom,59.750\r\n"
+    assert pos_csv(samples(), options).contains("-1.00000000,-0.50000000,329.750,bottom")
+}
+
+test "all placements respect explicit exclusions and optional DNP inclusion" {
+    assert !pos_csv(samples(), PlacementOptions {}).contains("JP1")
+    let all = pos_ascii(samples(), PlacementOptions { include_dnp: true })
+    assert all.contains("JP1 ~ Jumper")
+    assert all.contains("U2 test_IC")
+    assert !all.contains("omit")
+}
+
+test "coordinate precision survives opposite i64 extremes and inch rounding" {
+    let high = 9223372036854775807i64
+    let low = -high - 1
+    assert coordinate(high, low, false, .Mm) == "18446744073709.551615"
+    assert coordinate(low, high, false, .Mm) == "-18446744073709.551615"
+    assert coordinate(1, 0, false, .Inch) == "0.00000004"
+    assert coordinate(0, 0, true, .Inch) == "0.00000000"
+}

@@ -1,0 +1,64 @@
+namespace bom
+
+priv fn circuit() -> Netlist {
+    let item = resistor("R1")
+    item.dnp = true
+    item.exclude_from_bom = true
+    item.fields.insert("A\"B", "5 < 6 & 7 > 4")
+    Netlist {
+        source: "C:\\board \"α\".kicad_sch",
+        date: "2026-12-24",
+        components: [Component { item: move item, library: "Device", part: "R",
+            sheet_names: "/Analog/", sheet_tstamps: "/a/", tstamps: "1234" }],
+        libparts: [LibPart { library: "Device", part: "R", description: "Resistor",
+            footprints: ["R_*"], pins: [Pin { number: "1", name: "~" }] }],
+        libraries: [Library { logical: "Device", uri: "Device.kicad_sym" }],
+        nets: [Net { code: 7, name: "A&B", nodes: [
+            NetNode { reference: "R1", pin: "1", pin_type: "passive", pin_function: "~" },
+        ] }],
+    }
+}
+
+test "S-expression version E includes fields, hierarchy, library definitions and nets" {
+    let out = netlist_sexpr(circuit())
+    assert out.starts_with("(export (version \"E\")\n  (design\n")
+    assert out.contains("(source \"C:\\\\board \\\"α\\\".kicad_sch\")")
+    assert out.contains("(comp (ref \"R1\")")
+    assert out.contains("(field (name \"A\\\"B\") \"5 < 6 & 7 > 4\")")
+    assert out.contains("(property (name \"dnp\"))")
+    assert out.contains("(sheetpath (names \"/Analog/\") (tstamps \"/a/\"))")
+    assert out.contains("(libpart (lib \"Device\") (part \"R\")")
+    assert out.contains("(pin (num \"1\") (name \"~\") (type \"passive\"))")
+    assert out.contains("(library (logical \"Device\")")
+    assert out.contains("(net (code 7) (name \"A&B\")")
+    assert out.contains("(node (ref \"R1\") (pin \"1\") (pinfunction \"~\") (pintype \"passive\"))")
+    assert out.split("(").len() == out.split(")").len()
+}
+
+test "XML provides BOM script components, properties and escaped names" {
+    let out = netlist_xml(circuit())
+    assert out.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<export version=\"E\">")
+    assert out.contains("<comp ref=\"R1\">\n      <value>10k</value>")
+    assert out.contains("<field name=\"A&quot;B\">5 &lt; 6 &amp; 7 &gt; 4</field>")
+    assert out.contains("<field name=\"MPN\">A-1</field>")
+    assert out.contains("<property name=\"exclude_from_bom\"/>")
+    assert out.contains("<libsource lib=\"Device\" part=\"R\" description=\"\"/>")
+    assert out.contains("<libpart lib=\"Device\" part=\"R\">")
+    assert out.contains("<fp>R_*</fp>")
+    assert out.contains("<uri>Device.kicad_sym</uri>")
+    assert out.contains("<net code=\"7\" name=\"A&amp;B\">")
+    assert out.contains("<node ref=\"R1\" pin=\"1\" pinfunction=\"~\" pintype=\"passive\"/>")
+    assert out.ends_with("  </nets>\n</export>\n")
+}
+
+test "empty design preserves all sections" {
+    let out = netlist_sexpr(Netlist { source: "" })
+    assert out == "(export (version \"E\")\n  (design\n    (source \"\")\n    (date \"\")\n    (tool \"kicad-blood\")\n  )\n  (components\n  )\n  (libparts\n  )\n  (libraries\n  )\n  (nets\n  )\n)\n"
+}
+
+test "XML preserves Unicode and replaces disallowed controls" {
+    let bytes: Vec<u8> = [0, 65, 12]
+    let invalid = std.text.from_utf8(bytes)?
+    let design = Netlist { source: "Ω${invalid}β" }
+    assert netlist_xml(design).contains("<source>Ω�A�β</source>")
+}

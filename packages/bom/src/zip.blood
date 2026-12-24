@@ -1,0 +1,121 @@
+namespace bom
+
+/// Binary contents are stored verbatim. Nested folders use forward slashes.
+pub struct FabFile {
+    pub name: str,
+    pub data: Vec<u8>,
+}
+
+pub fn FabFile.from_text(name: str, contents: str) -> FabFile {
+    FabFile { name: name.clone(), data: std.bytes.of_str(contents) }
+}
+
+@derive(Copy, Eq)
+pub enum ZipError { InvalidName { index: u64 }, DuplicateName { index: u64 }, TooLarge }
+
+priv fn crc_table() -> Vec<u32> {
+    let table = Vec.with_capacity<u32>(256)
+    for i in 0u32..256 {
+        let x = i
+        for _ in 0..8 {
+            x = if (x & 1) == 1 { (x >> 1) ^ 0xedb88320 } else { x >> 1 }
+        }
+        table.push(x)
+    }
+    table
+}
+
+priv fn checksum(data: [u8], table: Vec<u32>) -> u32 {
+    let crc = 0xffffffffu32
+    for byte in data {
+        let slot = (crc ^ byte.to_u32()) & 255
+        crc = (crc >> 8) ^ table[slot.to_u64()]
+    }
+    crc ^ 0xffffffff
+}
+
+/// Reflected CRC-32/ISO-HDLC with initial and final XOR of all ones.
+pub fn crc32(data: [u8]) -> u32 { checksum(data, crc_table()) }
+
+priv fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.contains("\\") || name.contains(":") { return false }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 { return false }
+    }
+    for segment in name.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+// ZIP32 reserves all-ones values as ZIP64 sentinels. Bound the entire
+// archive before allocating or narrowing offsets, lengths and counts.
+priv fn archive_size(files: Vec<FabFile>) -> u64 fails { ZipError } {
+    if files.len() >= 65535 { fail .TooLarge }
+    let size = 22u64
+    let names = Set.new<str>()
+    for i in 0..files.len() {
+        let file: view FabFile = files[i]
+        if file.name.len() > 65535 || file.data.len() >= 0xffffffff { fail .TooLarge }
+        if !safe_name(file.name) { fail .InvalidName { index: i } }
+        if !names.insert(file.name.clone()) { fail .DuplicateName { index: i } }
+        size = size + 30 + 46 + 2 * file.name.len() + file.data.len()
+        if size >= 0xffffffff { fail .TooLarge }
+    }
+    size
+}
+
+priv fn header(mut out: std.bytes.Bytes, file: FabFile, crc: u32) {
+    out.push_u16_le(20)
+    out.push_u16_le(0x0800) // UTF-8 names, no data descriptor
+    out.push_u16_le(0) // STORE
+    out.push_u16_le(0)
+    out.push_u16_le(0x0021) // deterministic DOS date, 1980-01-01
+    out.push_u32_le(crc)
+    out.push_u32_le(file.data.len().to_u32())
+    out.push_u32_le(file.data.len().to_u32())
+    out.push_u16_le(file.name.len().to_u16())
+    out.push_u16_le(0)
+}
+
+@derive(Copy)
+priv struct ZipEntry { offset: u32, crc: u32 }
+
+/// Build a deterministic, single-disk ZIP32 archive in input order.
+/// Pass Gerber/drill bytes and FabFile.from_text BOM/CPL exports together.
+pub fn fab_zip(files: Vec<FabFile>) -> Vec<u8> fails { ZipError } {
+    let size = archive_size(files)?
+    let out = std.bytes.Bytes.with_capacity(size)
+    let table = crc_table()
+    let entries = Vec.with_capacity<ZipEntry>(files.len())
+    for file in files {
+        let crc = checksum(file.data, table)
+        entries.push(ZipEntry { offset: out.len().to_u32(), crc })
+        out.push_u32_le(0x04034b50)
+        header(mut out, file, crc)
+        out.push_str(file.name)
+        out.push_bytes(file.data)
+    }
+    let start = out.len()
+    for i in 0..files.len() {
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(20)
+        header(mut out, files[i], entries[i].crc)
+        out.push_u16_le(0) // comment
+        out.push_u16_le(0) // start disk
+        out.push_u16_le(0) // internal attributes
+        out.push_u32_le(0) // external attributes
+        out.push_u32_le(entries[i].offset)
+        out.push_str(files[i].name)
+    }
+    let directory_size = out.len() - start
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(files.len().to_u16())
+    out.push_u32_le(directory_size.to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}

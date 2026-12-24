@@ -1,0 +1,74 @@
+namespace bom
+
+priv fn resistor(reference: str) -> BomItem {
+    let part = BomItem { reference: reference.clone(), value: "10k", footprint: "R_0603" }
+    part.fields.insert("LCSC", "C123")
+    part.fields.insert("MPN", "A-1")
+    part
+}
+
+test "reference ordering handles huge numbers, zeroes, suffixes and multiple runs" {
+    let refs: Vec<str> = ["R10", "R2", "R1", "R01", "R1A3", "R1A12", "R0", "R",
+        "R99999999999999999999999999", "C3", "R00"]
+    refs.sort_by { a, b => compare_refs(a, b) }
+    assert std.text.join(refs, ",") == "C3,R,R0,R00,R1,R1A3,R1A12,R01,R2,R10,R99999999999999999999999999"
+}
+
+test "grouping filters excludes, separates marked DNP and keeps custom fields" {
+    let parts: Vec<BomItem> = [resistor("R10"), resistor("R2"), resistor("R1"), resistor("R3"), resistor("R4"), resistor("R5")]
+    parts[3].dnp = true
+    parts[4].exclude_from_bom = true
+    parts[5].fields.insert("MPN", "other")
+    let rows = group(parts, BomOptions {})
+    assert rows.len() == 2
+    assert rows[0].quantity == 3
+    assert std.text.join(rows[0].references, ",") == "R1,R2,R10"
+    assert rows[1].item.reference == "R5"
+    let marked = group(parts, BomOptions { group_by: ["value", "footprint"], dnp: .Mark })
+    assert marked.len() == 2 && marked[0].quantity == 4 && marked[1].item.dnp
+    assert kicad_csv(marked).contains("R3,10k,R_0603,1,DNP,")
+    assert jlcpcb_bom(marked) == "Comment,Designator,Footprint,LCSC Part #\r\n10k,\"R1,R2,R5,R10\",R_0603,C123\r\n"
+    assert group(parts, BomOptions { group_by: [] }).len() == 4
+}
+
+test "grouping handles arbitrary keys and separator collisions" {
+    let parts: Vec<BomItem> = [resistor("R1"), resistor("R2")]
+    parts[0].fields.insert("bin", "x|y")
+    parts[1].fields.insert("bin", "x")
+    parts[0].value = "z"
+    parts[1].value = "y|z"
+    assert group(parts, BomOptions { group_by: ["bin", "value"] }).len() == 2
+    assert group(parts, BomOptions { group_by: ["mpn"] }).len() == 1
+}
+
+test "CSV escapes multiline UTF-8 data and embedded quotes" {
+    assert csv_field("bare") == "bare"
+    assert csv_field("a\rb") == "\"a\rb\""
+    assert csv_field("5Ω, \"X\"\n") == "\"5Ω, \"\"X\"\"\n\""
+    let parts: Vec<BomItem> = [resistor("R2")]
+    parts[0].fields.insert("Description", "A, B")
+    assert kicad_csv(group(parts, BomOptions {})).ends_with(",C123,\"A, B\"\r\n")
+}
+
+test "tables escape markup and JSON round trips custom fields" {
+    let part = resistor("R1")
+    part.fields.insert("Description", "<b>|&\nA")
+    part.fields.insert("custom", "a\"b")
+    let rows = group([move part], BomOptions {})
+    assert html(rows).contains("<td>&lt;b&gt;|&amp;<br>A</td>")
+    assert markdown(rows).contains("&lt;b&gt;\\|&amp;<br>A")
+    let decoded = std.json.decode<Vec<BomRow>>(json(rows))?
+    assert decoded[0].item.field("custom") == "a\"b"
+    assert json([]) == "[]"
+}
+
+test "aliases accept LCSC Part number and lowercase field names" {
+    let part = BomItem { reference: "X1", value: "", footprint: "" }
+    part.fields.insert("LCSC Part #", "C9876")
+    part.fields.insert("mpn", "B9")
+    part.fields.insert("manufacturer", "ACME")
+    part.fields.insert("description", "Example")
+    let rows = group([move part], BomOptions {})
+    assert kicad_csv(rows).contains(",ACME,B9,C9876,Example")
+    assert jlcpcb_bom(rows).ends_with(",X1,,C9876\r\n")
+}
