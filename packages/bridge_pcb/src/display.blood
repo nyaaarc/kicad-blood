@@ -1,0 +1,166 @@
+namespace bridge_pcb
+
+pub struct RenderOptions {
+    style: svg.Options = svg.Options {}
+    width: u64 = 1600
+    height: u64 = 1200
+    // Select an inner copper layer in place of the top face.
+    front: str = "F.Cu"
+}
+fn vp(p: geom.Pt) -> svg.Point { svg.point(p.x,p.y) }
+fn art_layer(name: str) -> Option<svg.Layer> {
+    match name {
+        "F.SilkS" => .Some(.FSilk), "B.SilkS" => .Some(.BSilk),
+        "F.CrtYd" => .Some(.FCourtyard), "B.CrtYd" => .Some(.BCourtyard),
+        "F.Cu" => .Some(.FCu), "B.Cu" => .Some(.BCu), _ => .None,
+    }
+}
+fn svg_art(mut s: svg.Scene, graphics: Vec<pcb.Graphic>, t: pcb.Placement) {
+    for g in graphics {
+        let .Some(layer) = art_layer(g.layer) else { continue }
+        if g.kind == .Text {
+            let l = label(world(t,g.at),g.rotation,g.text,g.extra)
+            s.text(layer,vp(l.t.at),g.text,l.height,-g.rotation)
+            continue
+        }
+        let points = [vp(v) for v in path(g,t)]
+        if points.len() > 2 && (g.fill == "solid" || g.fill == "yes") {
+            s.add(layer,.Polygon { rings: [move points] })
+        } else { s.polyline(layer,points,g.width ?? 100000,false) }
+    }
+}
+pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.Overflow } {
+    let s = svg.Scene {}
+    let rings: Vec<Vec<svg.Point>> = []
+    for l in pcb.outline_loops(b)? { rings.push([vp(v) for v in loop_points(l)]) }
+    if !rings.is_empty() { s.outline(move rings,50000) }
+    for z in b.zones {
+        for p in z.filled_polygons {
+            if p.layer != opts.front && p.layer != "B.Cu" { continue }
+            s.zone(if p.layer == "B.Cu" { .Bottom } else { .Top },[[vp(v) for v in p.points.vertices]])
+        }
+    }
+    for line in b.segments {
+        if line.layer == opts.front || line.layer == "B.Cu" {
+            s.track(if line.layer == "B.Cu" { .Bottom } else { .Top },vp(line.start),vp(line.end),line.width)
+        }
+    }
+    for a in b.arcs {
+        if a.layer != opts.front && a.layer != "B.Cu" { continue }
+        if curve(a.start,a.mid,a.end) is .Some(c) {
+            s.arc(if a.layer == "B.Cu" { .BCu } else { .FCu },svg.Arc { center: vp(c.center),
+                radius: c.radius.round().to_i64(), start: c.start*180.0/std.f64.PI,
+                sweep: c.sweep*180.0/std.f64.PI, width: a.width })
+        }
+    }
+    for v in b.vias { s.via(vp(v.at),v.size,v.drill) }
+    for f in b.footprints {
+        svg_art(mut s,f.graphics,pose(f))
+        for prop in f.properties {
+            if !prop.hide && art_layer(prop.layer) is .Some(layer) {
+                let l = label(world(pose(f),prop.at),prop.rotation,prop.value,prop.extra)
+                s.text(layer,vp(l.t.at),prop.value,l.height,-prop.rotation)
+            }
+        }
+        for p in f.pads {
+            let origin = pcb.pad_world(f,p)?
+            let t = land(origin,p)
+            if p.kind != .NpThruHole && (on(p.layers,opts.front) || on(p.layers,"B.Cu")) {
+                let layer = if drill(p) > 0 { svg.Layer.Through } else if on(p.layers,opts.front) { svg.Layer.FPad } else { svg.Layer.BPad }
+                s.rect(layer,svg.BoxShape { center: vp(t.at), width: p.size.x, height: p.size.y, radius: radius(p), rotation: -t.rotation })
+            }
+            if slot(origin,p) is .Some(h) {
+                if h.a == h.b { s.circle(.Drill,vp(h.a),drill(p)/2,0) }
+                else { s.line(.Drill,vp(h.a),vp(h.b),drill(p)) }
+            }
+        }
+    }
+    svg_art(mut s,b.graphics,identity())
+    move s
+}
+pub fn render_svg(b: pcb.Board, opts: RenderOptions) -> str fails { std.Overflow } {
+    svg.render_svg(to_svg_scene(b,opts)?,opts.style)
+}
+pub fn render_png(b: pcb.Board, opts: RenderOptions) -> Vec<u8> fails { std.Overflow, svg.InvalidSize } {
+    svg.render_png(to_svg_scene(b,opts)?,opts.style,opts.width,opts.height)?
+}
+
+fn gui_layer(names: Vec<str>, name: str) -> u64 {
+    match name {
+        "B.Cu" => gui.BACK, "F.SilkS" => gui.F_SILK, "B.SilkS" => gui.B_SILK,
+        "F.CrtYd" => gui.F_COURTYARD, "B.CrtYd" => gui.B_COURTYARD, "Edge.Cuts" => gui.EDGE,
+        _ => index(names,name),
+    }
+}
+fn gui_art(mut s: gui.Scene, names: Vec<str>, graphics: Vec<pcb.Graphic>, t: pcb.Placement, group: u64) {
+    for g in graphics {
+        if g.layer != "Edge.Cuts" && art_layer(g.layer).is_none() { continue }
+        let layer = gui_layer(names,g.layer)
+        if g.kind == .Text {
+            gui_label(mut s,label(world(t,g.at),g.rotation,g.text,g.extra),g.text,layer,group)
+            continue
+        }
+        let kind = if layer == gui.EDGE { gui.Kind.Outline } else if g.layer.ends_with(".CrtYd") { gui.Kind.Courtyard } else { gui.Kind.Silk }
+        let points = path(g,t)
+        if points.len() >= 3 && (g.fill == "solid" || g.fill == "yes") {
+            let first = s.items.len()
+            gui_fill(mut s,points,layer,"")
+            for j in first..s.items.len() { s.items[j].group = group }
+        }
+        if (g.width ?? 100000) <= 0 { continue }
+        for i in 1..points.len() {
+            s.items.push(gui.Item { kind, group, layer, a: points[i-1], b: points[i], width: g.width ?? 100000 })
+        }
+    }
+}
+pub fn to_gui_scene(b: pcb.Board) -> gui.Scene fails { std.Overflow } {
+    let s = gui.Scene {}
+    let names = stack(b)
+    for z in b.zones {
+        let net = net_name(b,z.net)
+        for poly in z.filled_polygons {
+            gui_fill(mut s,poly.points.vertices,gui_layer(names,poly.layer),net)
+        }
+    }
+    for line in b.segments {
+        s.items.push(gui.Item { kind: .Track, a: line.start, b: line.end, width: line.width,
+            layer: gui_layer(names,line.layer), net: net_name(b,line.net) })
+    }
+    for a in b.arcs {
+        s.items.push(gui.Item { kind: .Arc, a: a.start, b: a.end, mid: a.mid, width: a.width,
+            layer: gui_layer(names,a.layer), net: net_name(b,a.net) })
+    }
+    for v in b.vias {
+        s.items.push(gui.Item { kind: .Via, a: v.at, width: v.size, drill: v.drill, net: net_name(b,v.net) })
+    }
+    let group = 0u64
+    for f in b.footprints {
+        group += 1
+        let reference = field(f,"Reference")
+        let value = field(f,"Value")
+        let back = f.layer == "B.Cu"
+        let envelope = geom.Poly { vertices: body(f,if back { "B.CrtYd" } else { "F.CrtYd" }) }
+        let bounds = envelope.bounds() ?? geom.BBox.new(f.at,f.at)
+        s.items.push(gui.Item { kind: .Footprint, group, reference: reference.clone(), value: value.clone(),
+            layer: if back { gui.B_COURTYARD } else { gui.F_COURTYARD },
+            a: pt((bounds.min.x+bounds.max.x)/2,(bounds.min.y+bounds.max.y)/2),
+            width: std.num.max(1,bounds.max.x-bounds.min.x), height: std.num.max(1,bounds.max.y-bounds.min.y) })
+        for p in f.pads {
+            let t = land(pcb.pad_world(f,p)?,p)
+            let shape: gui.PadShape = match p.shape { .Circle => .Circle, .Oval => .Oval, .RoundRect => .RoundRect, _ => .Rect }
+            s.items.push(gui.Item { kind: .Pad, group, reference: reference.clone(), value: value.clone(),
+                a: t.at, width: p.size.x, height: p.size.y, shape, radius: radius(p), drill: drill(p),
+                layer: if on(p.layers,"F.Cu") { gui.FRONT } else { gui.BACK }, degrees: -t.rotation, net: net_name(b,p.net) })
+        }
+        for prop in f.properties {
+            if !prop.hide && prop.layer.ends_with(".SilkS") {
+                gui_label(mut s,label(world(pose(f),prop.at),prop.rotation,prop.value,prop.extra),prop.value,gui_layer(names,prop.layer),group)
+            }
+        }
+        gui_art(mut s,names,f.graphics,pose(f),group)
+    }
+    gui_art(mut s,names,b.graphics,identity(),0)
+    move s
+}
+
+

@@ -1,0 +1,88 @@
+namespace bridge_pcb
+
+fn fixture() -> pcb.Board fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (version 20241229) (net 7 "DATA") (net 17 "GND"))"#)?
+    b.graphics = [pcb.Graphic { kind: .Rect, layer: "Edge.Cuts", start: pcb.ORIGIN, end: pt(10000000,8000000) }]
+    b.index_nets()
+    for x in [2000000i64,8000000i64] {
+        b.footprints.push(pcb.Footprint { library_link: "Demo", layer: "F.Cu", at: pt(x,4000000),
+            properties: [pcb.Property { name: "Reference",value: "U$x" }],
+            pads: [pcb.Pad { number: "1", kind: .Smd, shape: .Rect, at: pcb.ORIGIN,
+                size: pt(600000,600000), layers: ["F.Cu","F.Mask","F.Paste"], net: 7 }] })
+    }
+    move b
+}
+test "bridge MST and audited PathFinder route close a real airwire" {
+    let b = fixture()?
+    let before = compute_ratsnest(b)?
+    assert before.wires.len() == 1 && before.manhattan_nm == 6000000
+    let .Some(result) = autoroute_board(mut b,router.Rules {})? else { assert false; return }
+    assert result.audit.clean() && !b.segments.is_empty()
+    assert compute_ratsnest(b)?.wires.is_empty()
+    assert run_drc(b,.None,.None)?.summary.unconnected == 0
+}
+test "bridge zone refill preserves drilled clearance and connectivity" {
+    let b = fixture()?
+    b.vias.push(pcb.Via { at: pt(5000000,4000000), size: 600000, drill: 300000, net: 17 })
+    b.zones.push(pcb.Zone { layers: ["F.Cu"], net: 7, clearance: .Some(200000), connect_pads: "yes",
+        polygons: [pcb.Polygon { points: pcb.Points { vertices: corners(identity(),pt(500000,500000),pt(9500000,7500000)) } }] })
+    assert refill_zones(mut b)? == 1
+    let ring = zr(b.zones[0].filled_polygons[0].points.vertices,identity())
+    assert ring.locate(zone.pt(5000000,4000000)) == .Outside
+    assert ring.locate(zone.pt(2000000,4000000)) == .Inside
+    assert compute_ratsnest(b)?.wires.is_empty()
+    assert refill_zones(mut b)? == 1
+    assert b.zones[0].filled_polygons.len() == 1
+    let scene = to_gui_scene(b)?
+    let frame = gui.GuiFrame {}
+    for i in 0..scene.items.len() { frame.tessellate(scene.items[i],i,gui.Camera {},0xffffffff) }
+    assert frame.rejected_zones == 0 && !frame.triangles.is_empty()
+}
+test "bridge DSN and SES use world coordinates and transactional updates" {
+    let b = fixture()?
+    let dsn = sexpr.parse(export_dsn(b)?)?
+    assert dsn.has_head(0,"pcb") && dsn.find_all(0,"pin").len() == 2
+    let bad: Option<u64> = try apply_ses(mut b,"(session d (routes (resolution um 1) (network_out (net DATA (wire (path F.Cu 200 2000 -4000 8000 -4000))) (net missing (wire (path B.Cu 200 1 2 3 4))))))")
+    assert bad.is_none() && b.segments.is_empty()
+    let count = apply_ses(mut b,"(session d (routes (resolution um 1) (network_out (net DATA (wire (path F.Cu 200 2000 -4000 8000 -4000)) (via Via[0-1]_600:300_um 8000 -4000)))))")?
+    assert count == 2 && b.segments[0].net == 7 && b.vias[0].drill == 300000
+    assert b.segments[0].end == pt(8000000,4000000)
+}
+test "bridge custom rules project netclasses arcs rotated pads and slots" {
+    let b = fixture()?
+    b.footprints[0].rotation = 90.0
+    b.footprints[0].pads[0].at = pt(1000000,0)
+    b.footprints[0].pads[0].kind = .ThruHole
+    b.footprints[0].pads[0].drill = .Some(pcb.Drill { oval: true, size: pt(400000,200000) })
+    b.arcs.push(pcb.Arc { start: pt(2000000,3000000), mid: pt(5000000,0), end: pt(8000000,3000000),
+        layer: "F.Cu", width: 100000, net: 7 })
+    let pro = kicad_pro.parse(r#"{"net_settings":{"classes":[{"name":"Signal","nets":["DATA"],"clearance":0.2}]}}"#)?
+    let set = kicad_pro.parse_dru(r#"(version 1) (rule "width" (constraint track_width (min 0.25mm)))
+        (rule "sep" (layer "F.Cu") (condition "A.NetName == 'DATA' && B.NetName == 'GND'") (constraint clearance (min 0.3mm)))"#)?
+    let input = to_drc(b,.Some(move pro),.Some(move set))?
+    assert input.board.items[0].netclass == "Signal" && input.rules.track_width == 250000
+    assert input.rules.overrides.len() == 1 && input.rules.overrides[0].clearance == 300000
+    let fab = to_fab(b)?
+    assert fab.layers[0].arcs.len() == 1 && fab.layers[0].arcs[0].center.y == 3000000
+    assert fab.drills[0].start.x == 2000000 && fab.drills[0].start.y == 3100000
+    assert to_step(b,step.StepOptions {})?.cutouts.len() == 1
+    assert export_step(b,step.StepOptions {})?.contains("CYLINDRICAL_SURFACE")
+    assert export_pos(b,bom.PlacementOptions {}).contains("U2000000")
+}
+
+
+test "bridge embedded keepouts stay in board space and a single silk rectangle has no self collisions" {
+    let b = fixture()?
+    b.footprints[0].rotation = 90.0
+    for f in mut b.footprints {
+        f.graphics.push(pcb.Graphic { kind: .Rect, layer: "F.CrtYd", start: pt(-400000,-400000), end: pt(400000,400000) })
+    }
+    b.footprints[0].zones.push(pcb.Zone { layers: ["F.Cu"], keepout: .Some(pcb.Keepout { tracks: "not_allowed" }),
+        polygons: [pcb.Polygon { points: pcb.Points { vertices: corners(identity(),pt(4000000,3000000),pt(6000000,5000000)) } }] })
+    b.graphics.push(pcb.Graphic { kind: .Rect, layer: "F.SilkS", uuid: "one", start: pt(1000000,1000000), end: pt(2000000,2000000) })
+    b.segments.push(pcb.Segment { net: 7, width: 150000, layer: "F.Cu", start: pt(2000000,4000000), end: pt(8000000,4000000) })
+    let r = run_drc(b,.None,.None)?
+    assert r.violations.len() == 1 && r.violations[0].code == "zone_keepout"
+    assert r.summary.errors == 1 && r.summary.warnings == 0
+}
+

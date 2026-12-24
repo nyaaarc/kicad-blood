@@ -1,0 +1,294 @@
+namespace bridge_pcb
+
+pub struct DrcInput { board: drc.DrcBoard, rules: drc.DrcRules }
+
+fn bit(i: u64) -> u64 { 1u64 << i }
+fn mask(names: Vec<str>, layers: Vec<str>) -> u64 {
+    let bits = 0u64
+    for i in 0..names.len() { if on(layers,names[i]) { bits |= bit(i) } }
+    bits
+}
+fn severity(s: kicad_pro.Severity) -> drc.Severity {
+    match s {
+        .Ignore => .Ignore, .Exclusion => .Exclusion, .Error => .Error, _ => .Warning,
+    }
+}
+fn project_rules(b: pcb.Board, project: Option<kicad_pro.Project>, mut classes: Map<i64,str>) -> drc.DrcRules {
+    let rules = drc.DrcRules { solder_mask_bridge: b.setup.solder_mask_min_width ?? 0 }
+    let .Some(p) = project else { return move rules }
+    let ds: view kicad_pro.DesignSettings = p.board.design_settings
+    let r = p.resolve("").rules
+    rules.clearance = r.min_clearance ?? 0
+    rules.track_width = r.min_track_width ?? 0
+    rules.via_diameter = r.min_via_diameter ?? 0
+    rules.via_drill = r.min_via_drill ?? 0
+    rules.microvia_diameter = r.min_microvia_diameter ?? 0
+    rules.microvia_drill = r.min_microvia_drill ?? 0
+    rules.annular_width = r.min_annular_width ?? 0
+    rules.hole_clearance = r.min_hole_to_hole ?? 0
+    rules.hole_to_copper = r.min_hole_clearance ?? 0
+    rules.copper_edge_clearance = r.min_copper_edge_clearance ?? 0
+    rules.silk_clearance = r.min_silk_clearance ?? 0
+    rules.solder_mask_bridge = r.min_solder_mask_bridge ?? r.solder_mask_min_width ?? ds.solder_mask_min_width ?? rules.solder_mask_bridge
+    for x in ds.drc_exclusions { rules.exclusions.push(x.marker.clone()) }
+    for key in ds.rule_severities.keys_view() {
+        if ds.rule_severities.lookup(key) is .Some(s) {
+            rules.levels.push(drc.Level { code: key.clone(), severity: severity(s) })
+        }
+    }
+    let seen = Set.new<str>()
+    for n in b.nets {
+        let c = p.resolve(n.name).netclass
+        classes.insert(n.id,c.name.clone())
+        if seen.insert(c.name.clone()) {
+            rules.netclasses.push(drc.NetClass { name: c.name.clone(), clearance: c.clearance ?? rules.clearance })
+        }
+    }
+    move rules
+}
+
+fn custom_rules(mut rules: drc.DrcRules, b: pcb.Board, names: Vec<str>, classes: Map<i64,str>, set: kicad_pro.RuleSet) {
+    for r in set.rules {
+        if r.condition.is_some() || r.layer.is_some() || r.severity == .Ignore { continue }
+        for c in r.constraints {
+            let .Some(m) = c.min else { continue }
+            match c.kind {
+                .TrackWidth => rules.track_width = m, .ViaDiameter => rules.via_diameter = m,
+                .AnnularWidth => rules.annular_width = m, .HoleSize => rules.via_drill = m,
+                .HoleClearance => rules.hole_to_copper = m, .HoleToHole => rules.hole_clearance = m,
+                .EdgeClearance => rules.copper_edge_clearance = m, .SilkClearance => rules.silk_clearance = m,
+                _ => {},
+            }
+        }
+    }
+    for i in 0..b.nets.len() {
+        let a = kicad_pro.Item { net: b.nets[i].name.clone(), netclass: classes.lookup(b.nets[i].id) ?? "" }
+        if set.query(.Length,a) is .Some(hit) && hit.severity != .Ignore {
+            rules.lengths.push(drc.LengthRule { net: b.nets[i].id, minimum: hit.constraint.min ?? 0,
+                maximum: hit.constraint.max ?? std.i64.MAX })
+        }
+        for j in i..b.nets.len() {
+            let other = kicad_pro.Item { net: b.nets[j].name.clone(), netclass: classes.lookup(b.nets[j].id) ?? "" }
+            for k in 0..names.len() {
+                a.layer = names[k].clone()
+                other.layer = names[k].clone()
+                if set.query_pair(.Clearance,a,other) is .Some(hit) && hit.severity != .Ignore && hit.constraint.min is .Some(m) {
+                    rules.overrides.push(drc.ClearanceRule { net_a: b.nets[i].id, net_b: b.nets[j].id, layers: bit(k), clearance: m })
+                }
+            }
+        }
+    }
+}
+fn pad_item(b: pcb.Board, names: Vec<str>, f: pcb.Footprint, p: pcb.Pad) -> drc.Item fails { std.Overflow } {
+    let origin = pcb.pad_world(f,p)?
+    let t = land(origin,p)
+    let masks = if on(p.layers,"F.Mask") { 1u64 } else { 0u64 }
+    if on(p.layers,"B.Mask") { masks |= bit(names.len()-1) }
+    let item = drc.Item { uuid: p.uuid.clone(), description: "${field(f,"Reference")}.${p.number}",
+        kind: if p.kind == .NpThruHole { .Npth } else { .Pad }, shape: .Point(t.at), net: p.net,
+        layers: mask(names,p.layers), mask_layers: masks, drill: drill(p), slot: slot(origin,p),
+        mask_expansion: p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0 }
+    let r = radius(p)
+    let x = p.size.x/2-r
+    let y = p.size.y/2-r
+    item.width = 2*r
+    if x > 0 && y > 0 {
+        item.shape = .Area(geom.Poly { vertices: corners(t,pt(-x,-y),pt(x,y)) })
+    } else if x > 0 || y > 0 { item.shape = .Line(axis(t,p.size)) }
+    move item
+}
+fn surfaces(mut out: drc.DrcBoard, names: Vec<str>, graphics: Vec<pcb.Graphic>, t: pcb.Placement, owner: u64) {
+    for g in graphics {
+        let edge = g.layer == "Edge.Cuts"
+        if !edge && !g.layer.ends_with(".SilkS") { continue }
+        let kind = if edge { drc.Kind.Edge } else { drc.Kind.Silk }
+        let layers = if edge { std.u64.MAX } else if g.layer == "F.SilkS" { 1u64 } else { bit(names.len()-1) }
+        if g.kind == .Text {
+            if !edge { silk_label(mut out,label(world(t,g.at),g.rotation,g.text,g.extra),g.uuid,layers) }
+            continue
+        }
+        let width = if edge { 0i64 } else { g.width ?? 100000 }
+        if g.kind == .Arc {
+            out.items.push(drc.Item { uuid: g.uuid.clone(), kind, width, layers, owner,
+                shape: .Bend(geom.Arc { start: world(t,g.start), mid: world(t,g.mid), end: world(t,g.end) }) })
+            continue
+        }
+        let points = path(g,t)
+        if !edge && points.len() >= 3 && (g.fill == "solid" || g.fill == "yes") {
+            out.items.push(drc.Item { uuid: g.uuid.clone(), kind, width, layers, owner,
+                shape: .Area(geom.Poly { vertices: move points }) })
+            continue
+        }
+        for i in 1..points.len() {
+            out.items.push(drc.Item { uuid: g.uuid.clone(), kind, width, layers, owner,
+                shape: .Line(geom.Seg { a: points[i-1], b: points[i] }) })
+        }
+    }
+}
+fn zone_items(mut out: drc.DrcBoard, names: Vec<str>, zones: Vec<pcb.Zone>, owner: u64) {
+    for z in zones {
+        if z.keepout is .Some(k) {
+            let bans = 0u64
+            if k.tracks == "not_allowed" { bans |= drc.BAN_TRACKS }
+            if k.vias == "not_allowed" { bans |= drc.BAN_VIAS }
+            if k.pads == "not_allowed" { bans |= drc.BAN_PADS }
+            if k.footprints == "not_allowed" { bans |= drc.BAN_FOOTPRINTS }
+            for p in z.polygons {
+                let vertices = p.points.vertices.clone()
+                out.items.push(drc.Item { uuid: z.uuid.clone(), kind: .Keepout, owner, layers: mask(names,z.layers),
+                    bans, shape: .Area(geom.Poly { vertices: move vertices }) })
+            }
+            continue
+        }
+        for p in z.filled_polygons {
+            let vertices = p.points.vertices.clone()
+            let layers = if p.layer.is_empty() { mask(names,z.layers) } else { bit(index(names,p.layer)) }
+            out.items.push(drc.Item { uuid: z.uuid.clone(), kind: .Zone, net: z.net, layers,
+                shape: .Area(geom.Poly { vertices: move vertices }) })
+        }
+    }
+}
+// The PCB parser retains optional padstack fields as raw s-expressions.
+fn flag(extra: Vec<str>, key: str) -> bool {
+    for raw in extra {
+        if !raw.starts_with("($key") { continue }
+        let doc: Option<sexpr.Document> = try sexpr.parse(raw.clone())
+        if doc is .Some(d) && d.has_head(0,key) {
+            if d.child(0,1) is .Some(id) { return d.raw(id) == "yes" }
+            return true
+        }
+    }
+    false
+}
+
+fn annuli(v: pcb.Via, names: Vec<str>, layers: u64) -> u64 {
+    if !flag(v.extra,"remove_unused_layers") { return layers }
+    let rings = 0u64
+    if flag(v.extra,"keep_end_layers") {
+        let first = true
+        let last = 0u64
+        for i in 0..names.len() {
+            if (layers & bit(i)) == 0 { continue }
+            if first { rings |= bit(i); first = false }
+            last = bit(i)
+        }
+        rings |= last
+    }
+    for raw in v.extra {
+        if !raw.starts_with("(zone_layer_connections") { continue }
+        let doc: Option<sexpr.Document> = try sexpr.parse(raw.clone())
+        let .Some(d) = doc else { continue }
+        let i = 1u64
+        while d.child(0,i) is .Some(id) {
+            let layer: Option<str> = try d.value(id)
+            if layer is .Some(name) {
+                let k = index(names,name)
+                if k < names.len() { rings |= bit(k) }
+            }
+            i += 1
+        }
+    }
+    rings & layers
+}
+
+// Join unordered strokes at either endpoint. Preserve concavities and
+// disconnected contours instead of filling the space between them.
+fn courtyard_loops(f: pcb.Footprint, layer: str) -> Vec<geom.Poly> {
+    let segments: Vec<geom.Seg> = []
+    for g in f.graphics {
+        if g.layer != layer { continue }
+        let p = path(g,pose(f))
+        for i in 1..p.len() {
+            if p[i-1] != p[i] { segments.push(geom.Seg { a: p[i-1], b: p[i] }) }
+        }
+    }
+    let loops: Vec<geom.Poly> = []
+    while !segments.is_empty() {
+        let seed = segments.pop() ?? break
+        let points: Vec<geom.Pt> = [seed.a]
+        let tip = seed.b
+        while tip != seed.a {
+            let found = false
+            for i in 0..segments.len() {
+                let s = segments[i]
+                if s.a != tip && s.b != tip { continue }
+                points.push(tip)
+                tip = if s.a == tip { s.b } else { s.a }
+                let _ = segments.swap_remove(i) ?? break
+                found = true
+                break
+            }
+            if !found { break }
+        }
+        if tip == seed.a && points.len() >= 3 { loops.push(geom.Poly { vertices: move points }) }
+    }
+    move loops
+}
+
+pub fn to_drc(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kicad_pro.RuleSet>) -> DrcInput fails { std.Overflow } {
+    let names = stack(b)
+    let classes = Map.new<i64,str>()
+    let rules = project_rules(b,project,mut classes)
+    let out = drc.DrcBoard {}
+    let bridges = flag(b.setup.extra,"allow_soldermask_bridges_in_footprints")
+    let owner = 0u64
+    for f in b.footprints {
+        owner += 1
+        let allow = bridges || f.attr.extra.contains("allow_soldermask_bridges")
+        for p in f.pads {
+            let pad = pad_item(b,names,f,p)?
+            pad.owner = owner
+            pad.allow_mask_bridges = allow
+            out.items.push(move pad)
+            if p.clearance is .Some(m) && m > 0 && !p.uuid.is_empty() {
+                rules.overrides.push(drc.ClearanceRule { uuid_a: p.uuid.clone(), clearance: m })
+            }
+        }
+        let found = false
+        for side in ["F.CrtYd","B.CrtYd"] {
+            for contour in courtyard_loops(f,side) {
+                found = true
+                out.items.push(drc.Item { kind: .Footprint, owner, uuid: f.uuid.clone(), description: field(f,"Reference"),
+                    layers: if side == "F.CrtYd" { 1 } else { bit(names.len()-1) },
+                    shape: .Area(contour.clone()) })
+            }
+        }
+        if !found {
+            out.items.push(drc.Item { kind: .Footprint, owner, uuid: f.uuid.clone(), description: field(f,"Reference"),
+                layers: bit(index(names,f.layer)), shape: .Point(f.at), courtyard: false })
+        }
+        for prop in f.properties {
+            if !prop.hide && prop.layer.ends_with(".SilkS") {
+                let layers = if prop.layer == "F.SilkS" { 1u64 } else { bit(names.len()-1) }
+                silk_label(mut out,label(world(pose(f),prop.at),prop.rotation,prop.value,prop.extra),prop.uuid,layers)
+            }
+        }
+        surfaces(mut out,names,f.graphics,pose(f),owner)
+        // KiCad stores embedded rule-area vertices in board coordinates.
+        zone_items(mut out,names,f.zones,owner)
+    }
+    for s in b.segments {
+        out.items.push(drc.Item { kind: .Track, uuid: s.uuid.clone(), width: s.width, net: s.net,
+            layers: bit(index(names,s.layer)), shape: .Line(geom.Seg { a: s.start, b: s.end }) })
+    }
+    for a in b.arcs {
+        out.items.push(drc.Item { kind: .Track, uuid: a.uuid.clone(), width: a.width, net: a.net,
+            layers: bit(index(names,a.layer)), shape: .Bend(geom.Arc { start: a.start, mid: a.mid, end: a.end }) })
+    }
+    for v in b.vias {
+        let layers = 0u64
+        for i in 0..names.len() { if spans(v,names,i) { layers |= bit(i) } }
+        out.items.push(drc.Item { kind: .Via, uuid: v.uuid.clone(), width: v.size, net: v.net, drill: v.drill,
+            layers, ring_layers: annuli(v,names,layers), microvia: v.kind == .Micro, shape: .Point(v.at) })
+    }
+    surfaces(mut out,names,b.graphics,identity(),owner+1)
+    zone_items(mut out,names,b.zones,0)
+    for item in mut out.items { item.netclass = classes.lookup(item.net) ?? "" }
+    if dru is .Some(set) { custom_rules(mut rules,b,names,classes,set) }
+    DrcInput { board: move out, rules: move rules }
+}
+
+pub fn run_drc(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kicad_pro.RuleSet>) -> drc.Report fails { std.Overflow } {
+    let input = to_drc(b,project,dru)?
+    drc.check(input.board,input.rules)
+}

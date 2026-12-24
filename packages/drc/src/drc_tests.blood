@@ -377,3 +377,92 @@ test "inscribed diamond shares four boundary points with enclosing box" {
     let diamond = geom.Poly { vertices: [pt(0,1),pt(1,0),pt(0,-1),pt(-1,0)] }
     assert overlap(diamond,square(-1,-1,2))
 }
+
+test "optional annuli keep barrel clearance and restore copper at routed layers" {
+    let via = disk(.Via,0,0,1,50)
+    via.layers = 7
+    via.drill = 30
+    via.ring_layers = 5
+    let b = DrcBoard { items: [move via,
+        Item { uuid: "plane", kind: .Zone, net: 2, layers: 2, shape: .Area(square(35,-40,80)) }] }
+    let r = DrcRules { clearance: 13, hole_to_copper: 20 }
+    assert check(b,r).summary.errors == 0
+    b.items[1].shape = .Area(square(34,-40,80))
+    assert count(check(b,r),"hole_to_copper") == 1
+    b.items[1].shape = .Area(square(27,-40,80))
+    assert count(check(b,r),"clearance") == 1
+    b.items[1].shape = .Area(square(35,-40,80))
+    b.items[1].layers = 1
+    assert count(check(b,r),"clearance") == 1
+    b.items[1].layers = 2
+    let branch = trace(-60,0,0,1)
+    branch.layers = 2
+    b.items.push(move branch)
+    let connected = check(b,r)
+    assert connected.summary.unconnected == 0 && count(connected,"clearance") == 1
+}
+
+test "layer clearance overrides apply to the correct via diameter" {
+    let via = disk(.Via,0,0,1,50)
+    via.layers = 3
+    via.drill = 30
+    via.ring_layers = 1
+    let pad = disk(.Pad,45,0,2,20)
+    pad.layers = 3
+    let b = DrcBoard { items: [move via,move pad] }
+    let r = DrcRules { clearance: 10, overrides: [ClearanceRule { layers: 2, clearance: 20 }] }
+    assert check(b,r).summary.errors == 0
+    r.overrides[0].clearance += 1
+    assert count(check(b,r),"clearance") == 1
+}
+
+test "compound artwork and keepout exemptions do not cross footprint boundaries" {
+    let b = DrcBoard { items: [disk(.Silk,0,0,0,20),disk(.Silk,10,0,0,20),
+        Item { uuid: "K", kind: .Keepout, shape: .Area(square(0,0,80)), owner: 1 },
+        Item { uuid: "F", kind: .Footprint, shape: .Area(square(30,30,10)), owner: 1 }] }
+    b.items[0].owner = 1
+    b.items[1].owner = 1
+    assert check(b,DrcRules {}).violations.is_empty()
+    b.items[1].owner = 2
+    b.items[3].owner = 2
+    let report = check(b,DrcRules {})
+    assert count(report,"silk_overlap") == 1 && count(report,"zone_keepout") == 1
+}
+
+test "mask bridge exceptions require a shared net or explicitly allowed footprint" {
+    let b = DrcBoard { items: [disk(.Pad,0,0,1,10),disk(.Pad,12,0,1,10)] }
+    for pad in mut b.items { pad.mask_layers = 1; pad.owner = 1; pad.mask_expansion = 2 }
+    assert check(b,DrcRules {}).violations.is_empty()
+    b.items[1].net = 2
+    assert count(check(b,DrcRules {}),"solder_mask_bridge") == 1
+    for pad in mut b.items { pad.allow_mask_bridges = true }
+    assert check(b,DrcRules {}).violations.is_empty()
+    b.items[1].owner = 2
+    assert count(check(b,DrcRules {}),"solder_mask_bridge") == 1
+}
+
+test "indexed contour agrees with exhaustive predicates across cutouts and tangencies" {
+    let vertices: Vec<geom.Pt> = []
+    for i in 0i64..40 { vertices.push(pt(i*5,if i%2 == 0 { 0 } else { 8 })) }
+    vertices.push(pt(200,0))
+    vertices.push(pt(200,100))
+    vertices.push(pt(0,100))
+    let area = Item { uuid: "plane", kind: .Zone, shape: .Area(geom.Poly { vertices: move vertices }),
+                      holes: [square(50,30,40)] }
+    let b = DrcBoard { items: [move area] }
+    let trees = edge_trees(b)
+    assert !trees[0].nodes.is_empty()
+    let a: view Item = b.items[0]
+    let probes: Vec<Shape> = [line(-30,40,250,40),line(-30,-7,250,-7),line(54,34,86,34),
+        .Area(square(55,35,30)),.Area(square(201,3,11)),semicircle(100,-20,20),.Point(pt(0,100))]
+    for i in 0i64..80 { probes.push(.Point(pt(i*3-10,(i*27)%123-12))) }
+    for p in probes {
+        for gap in [0i64,1i64,8i64,14i64] {
+            for inclusive in [true,false] {
+                let expected = near(a.shape,a.holes,p,[],gap,inclusive)
+                assert indexed_near(a.shape,a.holes,trees[0],p,[],EdgeTree {},gap,inclusive) == expected
+                assert indexed_near(p,[],EdgeTree {},a.shape,a.holes,trees[0],gap,inclusive) == expected
+            }
+        }
+    }
+}

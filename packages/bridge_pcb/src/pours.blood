@@ -1,0 +1,150 @@
+namespace bridge_pcb
+
+fn zp(v: geom.Pt) -> zone.ZPt { zone.pt(v.x,v.y) }
+fn zr(v: Vec<geom.Pt>, t: pcb.Placement) -> zone.ZRing {
+    zone.ZRing { points: [zp(world(t,p)) for p in v] }
+}
+fn outline(z: pcb.Zone, t: pcb.Placement) -> zone.ZMultiPoly {
+    if z.polygons.is_empty() { return zone.ZMultiPoly {} }
+    let p = zone.ZPolyWithHoles { outer: zr(z.polygons[0].points.vertices,t) }
+    for i in 1..z.polygons.len() { p.holes.push(zr(z.polygons[i].points.vertices,t)) }
+    zone.ZMultiPoly { polys: [p.normalized()] }
+}
+fn keepouts(mut obstacles: Vec<zone.Obstacle>, zones: Vec<pcb.Zone>, t: pcb.Placement, names: Vec<str>) {
+    for z in zones {
+        if z.keepout is .Some(k) && k.copperpour == "not_allowed" {
+            for i in 0..names.len() {
+                if on(z.layers,names[i]) {
+                    obstacles.push(zone.Obstacle { feature: .Keepout(outline(z,t)), layer: i.to_i64() })
+                }
+            }
+        }
+    }
+}
+fn obstacles_for(b: pcb.Board, names: Vec<str>) -> Vec<zone.Obstacle> fails { std.Overflow } {
+    let out: Vec<zone.Obstacle> = []
+    let loops = pcb.outline_loops(b)?
+    if !loops.is_empty() {
+        let outer = perimeter(loops)
+        let board = zone.ZPolyWithHoles { outer: zr(loop_points(loops[outer]),identity()) }
+        for i in 0..loops.len() { if i != outer { board.holes.push(zr(loop_points(loops[i]),identity())) } }
+        out.push(zone.Obstacle { feature: .Board(zone.ZMultiPoly { polys: [board.normalized()] }) })
+    }
+    keepouts(mut out,b.zones,identity(),names)
+    for f in b.footprints {
+        keepouts(mut out,f.zones,identity(),names)
+        for p in f.pads {
+            let t = land(pcb.pad_world(f,p)?,p)
+            for i in 0..names.len() {
+                if !on(p.layers,names[i]) { continue }
+                let shape: zone.PadShape = match p.shape {
+                    .Circle => .Circle, .Oval => .Oval, .RoundRect => .RoundRect { radius: radius(p) }, _ => .Rect,
+                }
+                out.push(zone.Obstacle { layer: i.to_i64(), net: p.net, clearance: p.clearance ?? 0,
+                    feature: .Land(zone.Pad { center: zp(t.at), width: p.size.x, height: p.size.y, shape, degrees: -t.rotation }) })
+            }
+        }
+    }
+    for s in b.segments {
+        out.push(zone.Obstacle { layer: index(names,s.layer).to_i64(), net: s.net,
+            feature: .Track { a: zp(s.start), b: zp(s.end), width: s.width } })
+    }
+    for a in b.arcs {
+        let v = arc_path(a)
+        for i in 1..v.len() {
+            out.push(zone.Obstacle { layer: index(names,a.layer).to_i64(), net: a.net,
+                feature: .Track { a: zp(v[i-1]), b: zp(v[i]), width: a.width } })
+        }
+    }
+    for v in b.vias {
+        for i in 0..names.len() {
+            if spans(v,names,i) {
+                out.push(zone.Obstacle { layer: i.to_i64(), net: v.net, feature: .Via { center: zp(v.at), diameter: v.size } })
+            }
+        }
+    }
+    move out
+}
+
+fn leftmost(h: zone.ZRing) -> u64 {
+    let j = 0u64
+    for i in 1..h.points.len() { if h.points[i].x < h.points[j].x { j = i } }
+    j
+}
+// KiCad filled_polygon has one contour. Join each clockwise hole to the
+// nearest preceding edge with a retraced zero-area horizontal bridge.
+fn fracture(p: zone.ZPolyWithHoles) -> Vec<geom.Pt> {
+    let v = [pt(q.x,q.y) for q in p.outer.points]
+    let order = [i for i in 0..p.holes.len() if p.holes[i].points.len() >= 3]
+    order.sort_by { i,j => p.holes[i].points[leftmost(p.holes[i])].x.cmp(p.holes[j].points[leftmost(p.holes[j])].x) }
+    for id in order {
+        let h: view zone.ZRing = p.holes[id]
+        let start = leftmost(h)
+        let anchor = h.points[start]
+        let edge = 0u64
+        let hit = std.i64.MIN
+        for i in 0..v.len() {
+            let a = v[i]
+            let b = v[(i+1)%v.len()]
+            if (a.y > anchor.y) == (b.y > anchor.y) { continue }
+            let x = a.x+((anchor.y-a.y).to_f64()*(b.x-a.x).to_f64()/(b.y-a.y).to_f64()).round().to_i64()
+            if x <= anchor.x && x > hit { hit = x; edge = i }
+        }
+        if hit == std.i64.MIN { continue }
+        let next = Vec.with_capacity<geom.Pt>(v.len()+h.points.len()+3)
+        for i in 0..v.len() {
+            next.push(v[i])
+            if i == edge {
+                let join = pt(hit,anchor.y)
+                if join != v[i] { next.push(join) }
+                for j in 0..=h.points.len() {
+                    let q = h.points[(start+j)%h.points.len()]
+                    next.push(pt(q.x,q.y))
+                }
+                if join != v[(i+1)%v.len()] { next.push(join) }
+            }
+        }
+        v = move next
+    }
+    move v
+}
+
+pub fn refill_zones(mut b: pcb.Board) -> u64 fails { std.Overflow } {
+    let names = stack(b)
+    let obstacles = obstacles_for(b,names)?
+    let zones: Vec<zone.Zone> = []
+    let owners: Vec<u64> = []
+    for id in 0..b.zones.len() {
+        let z: view pcb.Zone = b.zones[id]
+        if z.keepout.is_some() { continue }
+        for i in 0..names.len() {
+            if !on(z.layers,names[i]) { continue }
+            let item = zone.Zone { outline: outline(z,identity()), net: z.net, layer: i.to_i64(),
+                priority: z.priority ?? 0, clearance: z.clearance ?? 0, min_thickness: z.min_thickness ?? 0,
+                connection: if z.connect_pads == "no" { .None } else { .Solid } }
+            if z.fill is .Some(fill) {
+                item.thermal_gap = fill.thermal_gap ?? 0
+                item.spoke_width = fill.thermal_bridge_width ?? 0
+                if z.connect_pads != "yes" && z.connect_pads != "no" && item.spoke_width > 0 {
+                    item.connection = .Thermal
+                }
+                if fill.island_removal_mode == .Some(0) { item.islands = .Always }
+            }
+            owners.push(id)
+            zones.push(move item)
+        }
+    }
+    let results = zone.fill_zones(zones,obstacles)
+    for id in owners { b.zones[id].filled_polygons.clear() }
+    let count = 0u64
+    for i in 0..results.len() {
+        let layer = names[zones[i].layer.to_u64()]
+        for p in results[i].polys {
+            b.zones[owners[i]].filled_polygons.push(pcb.Polygon { layer: layer.clone(),
+                points: pcb.Points { vertices: fracture(p.normalized()) } })
+            count += 1
+        }
+    }
+    count
+}
+

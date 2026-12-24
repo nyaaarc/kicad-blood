@@ -1,0 +1,133 @@
+namespace bridge_pcb
+
+fn fixture_base() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(dir) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return .None }
+    let base = std.path.join(dir,"custom-kvm")
+    if !std.sys.Fs.exists("$base.kicad_pcb")? { return .None }
+    .Some(move base)
+}
+
+test "custom-kvm real board and project DRC" {
+    let small = fixture()?
+    assert run_drc(small,.None,.None)?.summary.unconnected == 1
+    provide { std.sys.Host } {
+        let .Some(base) = fixture_base()? else { return }
+        if !std.sys.Fs.exists("$base.kicad_pro")? { return }
+        let parse_timer = std.time.Timer.start()
+        let b = pcb.parse_pcb(std.sys.Fs.read_text("$base.kicad_pcb")?)?
+        let p = kicad_pro.parse(std.sys.Fs.read_text("$base.kicad_pro")?)?
+        std.sys.Stdio.eprintln("Board and project parse ${parse_timer.elapsed_ns()} ns")
+        assert b.footprints.len() == 262 && b.zones.len() == 43
+        assert p.board.design_settings.rules.min_track_width == .Some(127000)
+        let timer = std.time.Timer.start()
+        let report = run_drc(b,.Some(move p),.None)?
+        std.sys.Stdio.eprintln("DRC ${report.violations.len()} violations ${report.summary.unconnected} unconnected ${report.summary.errors} errors ${report.summary.warnings} warnings ${report.candidates} candidates ${timer.elapsed_ns()} ns")
+        let counts = Map.new<str,u64>()
+        for v in report.violations { counts.insert(v.code.clone(),(counts.lookup(v.code) ?? 0)+1) }
+        for code in counts.keys_view() { std.sys.Stdio.eprintln("$code ${counts.lookup(code) ?? 0}") }
+        assert report.violations.is_empty() && report.unconnected_items.is_empty()
+        assert report.candidates > b.segments.len()
+        assert report.violations.len()+report.unconnected_items.len() == report.summary.errors+report.summary.warnings+report.summary.exclusions
+    }
+}
+
+test "custom-kvm fabrication and assembly" {
+    assert to_placements(fixture()?).len() == 2
+    provide { std.sys.Host } {
+        let .Some(base) = fixture_base()? else { return }
+        let b = pcb.parse_pcb(std.sys.Fs.read_text("$base.kicad_pcb")?)?
+        let timer = std.time.Timer.start()
+        let files = export_gerbers(b,[])?
+        assert files.len() == 11
+        let regions = 0u64
+        for file in files {
+            let stats = gerber.validate_gerber(file.text)?
+            assert stats.flashes == file.stats.flashes && stats.strokes == file.stats.strokes
+            regions += stats.regions
+        }
+        assert regions >= 100
+        let drills = export_drill(b)?
+        assert drills.len() == 2
+        let count = 0u64
+        for file in drills {
+            let stats = gerber.validate_excellon(file.text)?
+            assert stats.hits == file.stats.hits && stats.slots == file.stats.slots
+            count += stats.hits+stats.slots
+        }
+        assert count > 513
+        let ipc = export_ipc356(b)?
+        assert ipc.contains("999") && ipc.contains("GND") && ipc.contains("U_CORE_MAIN1")
+        let cpl = export_jlcpcb_cpl(b,bom.PlacementOptions {})
+        assert cpl.contains("R713") && to_placements(b).len() == 262
+        let dsn = export_dsn(b)?
+        assert dsn.contains("(network") && dsn.contains("R713-1")
+        let zip = export_fab_zip(b,[bom.BomItem { reference: field(f,"Reference"), value: field(f,"Value"),
+            footprint: f.library_link.clone(), dnp: f.attr.dnp, exclude_from_bom: f.attr.exclude_from_bom } for f in b.footprints])?
+        assert zip.len() > 1000000 && zip[0] == 80 && zip[1] == 75
+        std.sys.Stdio.eprintln("Fab ${files.len()} layers ${regions} regions $count drills ${ipc.len()} IPC bytes ${cpl.len()} CPL bytes ${zip.len()} ZIP bytes ${timer.elapsed_ns()} ns")
+        let start = std.time.Timer.start()
+        let model = export_step(b,step.StepOptions { thickness: b.general.thickness })?
+        assert model.starts_with("ISO-10303-21;") && model.contains("MANIFOLD_SOLID_BREP") && model.contains("R713")
+        std.sys.Stdio.eprintln("STEP ${model.len()} bytes ${start.elapsed_ns()} ns")
+    }
+}
+
+
+test "custom-kvm vector raster and full GUI mesh" {
+    assert render_svg(fixture()?,RenderOptions {})?.contains("<svg")
+    provide { std.sys.Host } {
+        let .Some(base) = fixture_base()? else { return }
+        let b = pcb.parse_pcb(std.sys.Fs.read_text("$base.kicad_pcb")?)?
+        let timer = std.time.Timer.start()
+        let options = RenderOptions { width: 1024, height: 960 }
+        let vector = render_svg(b,options)?
+        let png = render_png(b,options)?
+        assert vector.contains("<svg") && vector.contains("</svg>") && vector.len() > 200000
+        assert png.len() > 10000 && png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71
+        std.sys.Stdio.eprintln("SVG ${vector.len()} PNG ${png.len()} bytes ${timer.elapsed_ns()} ns")
+        let start = std.time.Timer.start()
+        let editor = gui.Editor.new(to_gui_scene(b)?,2)
+        editor.camera.fit(pcb.outline_bounds(b)? ?? geom.BBox.new(pcb.ORIGIN,pcb.ORIGIN),120.0)
+        let frame = gui.GuiFrame {}
+        editor.render(mut frame)
+        std.sys.Stdio.eprintln("GUI ${editor.scene.items.len()} items ${frame.vertices.len()} vertices ${frame.triangles.len()} triangles ${frame.rejected_zones} rejected ${start.elapsed_ns()} ns")
+        assert frame.rejected_zones == 0 && frame.triangles.len() > 100000
+        assert frame.batches.len() == editor.scene.items.len()
+        for tri in frame.triangles {
+            assert tri.a.to_u64() < frame.vertices.len() && tri.b.to_u64() < frame.vertices.len() && tri.c.to_u64() < frame.vertices.len()
+        }
+    }
+}
+
+test "bridge via flash settings preserve end layers and parsed zone connections" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" power) (6 "In2.Cu" power) (2 "B.Cu" signal))
+        (via (at 1 2) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu")
+            (remove_unused_layers yes) (keep_end_layers yes) (zone_layer_connections "In2.Cu"))
+        (via (at 2 2) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu")
+            (remove_unused_layers yes) (keep_end_layers no) (zone_layer_connections))
+        (via (at 3 2) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers no)))"#)?
+    let input = to_drc(b,.None,.None)?
+    assert input.board.items[0].layers == 15 && input.board.items[0].ring_layers == 13
+    assert input.board.items[1].layers == 15 && input.board.items[1].ring_layers == 0
+    assert input.board.items[2].ring_layers == 15
+}
+
+test "bridge preserves a concave courtyard assembled from unordered strokes" {
+    let b = fixture()?
+    let p = [pt(0,0),pt(8000000,0),pt(8000000,1000000),pt(1000000,1000000),
+             pt(1000000,8000000),pt(0,8000000)]
+    for i in [1u64,4u64,0u64,3u64,2u64,5u64] {
+        let a = p[i]
+        let z = p[(i+1)%6]
+        b.footprints[0].graphics.push(pcb.Graphic { kind: .Line, layer: "F.CrtYd",
+            start: if i%2 == 0 { a } else { z }, end: if i%2 == 0 { z } else { a } })
+    }
+    b.footprints[1].graphics.push(pcb.Graphic { kind: .Rect, layer: "F.CrtYd",
+        start: pt(0,0), end: pt(500000,500000) })
+    b.footprints[1].at = pt(4000000,6000000)
+    assert run_drc(b,.None,.None)?.violations.is_empty()
+    b.footprints[1].at = pt(4000000,4800000)
+    let report = run_drc(b,.None,.None)?
+    assert report.violations.len() == 1 && report.violations[0].code == "courtyards_overlap"
+}

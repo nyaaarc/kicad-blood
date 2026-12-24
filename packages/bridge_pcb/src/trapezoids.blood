@@ -1,0 +1,85 @@
+namespace bridge_pcb
+
+// KiCad represents holes by retracing a bridge in the outer ring. GUI ear
+// clipping requires simple rings. Sweep x events, pairing intersections by
+// parity and keeping each trapezoid open while both bounding edges survive.
+@derive(Copy)
+struct SweepEdge { a: geom.Pt, b: geom.Pt }
+fn ordinate(e: SweepEdge, x: f64) -> f64 {
+    e.a.y.to_f64()+(x-e.a.x.to_f64())*(e.b.y-e.a.y).to_f64()/(e.b.x-e.a.x).to_f64()
+}
+fn trapezoid(mut s: gui.Scene, top: SweepEdge, bottom: SweepEdge, left: i64, right: i64, layer: u64, net: str) {
+    let a = pt(left,ordinate(top,left.to_f64()).round().to_i64())
+    let b = pt(right,ordinate(top,right.to_f64()).round().to_i64())
+    let c = pt(right,ordinate(bottom,right.to_f64()).round().to_i64())
+    let d = pt(left,ordinate(bottom,left.to_f64()).round().to_i64())
+    if a == d && b == c { return }
+    let polygon: Vec<geom.Pt> = [a,b]
+    if c != b { polygon.push(c) }
+    if d != a { polygon.push(d) }
+    s.items.push(gui.Item { kind: .Zone, a, layer, net: net.clone(), polygon: move polygon })
+}
+fn gui_fill(mut s: gui.Scene, v: Vec<geom.Pt>, layer: u64, net: str) {
+    let edges: Vec<SweepEdge> = []
+    let events: Vec<i64> = []
+    for i in 0..v.len() {
+        let a = v[i]
+        let b = v[(i+1)%v.len()]
+        if a.x == b.x { continue }
+        edges.push(if a.x < b.x { SweepEdge { a,b } } else { SweepEdge { a: b,b: a } })
+        events.push(a.x)
+        events.push(b.x)
+    }
+    edges.sort_by { a,b => a.a.x.cmp(b.a.x) }
+    events.sort_by { a,b => a.cmp(b) }
+    let none = edges.len()
+    let peer = [none for _ in edges]
+    let begin = [0i64 for _ in edges]
+    let heights: Vec<f64> = [0.0 for _ in edges]
+    let active: Vec<u64> = []
+    let cursor = 0u64
+    for i in 0..events.len() {
+        let x = events[i]
+        if i+1 < events.len() && x == events[i+1] { continue }
+        let mid = if i+1 == events.len() { x.to_f64() } else { (x.to_f64()+events[i+1].to_f64())*0.5 }
+        let kept = 0u64
+        for j in 0..active.len() {
+            let id = active[j]
+            if edges[id].b.x > x {
+                active[kept] = id
+                kept += 1
+            } else if peer[id] != none {
+                trapezoid(mut s,edges[id],edges[peer[id]],begin[id],x,layer,net)
+            }
+        }
+        active.truncate(kept)
+        while cursor < edges.len() && edges[cursor].a.x == x {
+            active.push(cursor)
+            cursor += 1
+        }
+        // Existing edges stay in order except at a crossing. Insert new
+        // edges in place so the sweep allocates nothing per event.
+        for j in 0..active.len() {
+            let id = active[j]
+            let y = ordinate(edges[id],mid)
+            heights[id] = y
+            let pos = j
+            while pos > 0 && heights[active[pos-1]] > y {
+                let prev = active[pos-1]
+                active[pos] = prev
+                pos -= 1
+            }
+            active[pos] = id
+        }
+        for j in 0..active.len() {
+            let id = active[j]
+            let next = if j%2 == 0 && j+1 < active.len() { active[j+1] } else { none }
+            if peer[id] != next {
+                if peer[id] != none { trapezoid(mut s,edges[id],edges[peer[id]],begin[id],x,layer,net) }
+                peer[id] = next
+                begin[id] = x
+            }
+        }
+    }
+}
+

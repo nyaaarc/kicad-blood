@@ -1,0 +1,18 @@
+Package {
+    name: "bridge_pcb"
+    deps: [
+        Dep { name: "pcb" },
+        Dep { name: "geom" },
+        Dep { name: "kicad_pro" },
+        Dep { name: "drc" },
+        Dep { name: "gerber" },
+        Dep { name: "step" },
+        Dep { name: "svg" },
+        Dep { name: "zone" },
+        Dep { name: "router" },
+        Dep { name: "bom" },
+        Dep { name: "importers" },
+        Dep { name: "gui" },
+        Dep { name: "sexpr" }
+    ]
+}

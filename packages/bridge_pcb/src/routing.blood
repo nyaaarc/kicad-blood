@@ -1,0 +1,160 @@
+namespace bridge_pcb
+
+fn rp(p: geom.Pt, layer: u64) -> router.Point { router.Point { x: p.x, y: p.y, layer } }
+fn xy(p: router.Point) -> geom.Pt { pt(p.x,p.y) }
+
+// Mark points attached to each filled island. Via barrels and plated pads
+// join the layers through their own copper or shared terminal island.
+fn connect_fill(mut n: router.Net, ring: zone.ZRing, layer: u64, island: u64) {
+    let .Some(box) = ring.bbox() else { return }
+    let joined = Set.new<u64>()
+    for terminal in mut n.pads {
+        if terminal.at.layer != layer { continue }
+        let p = zone.pt(terminal.at.x,terminal.at.y)
+        if box.contains(p) && ring.locate(p) != .Outside {
+            if terminal.island != 0 { let _ = joined.insert(terminal.island) }
+            terminal.island = island
+        }
+    }
+    for terminal in mut n.pads { if joined.contains(terminal.island) { terminal.island = island } }
+    for edge in n.copper {
+        for q in [edge.a,edge.b] {
+            if q.layer != layer { continue }
+            let p = zone.pt(q.x,q.y)
+            if box.contains(p) && ring.locate(p) != .Outside {
+                n.pads.push(router.Terminal { at: q, island, diameter: n.rules.width })
+            }
+        }
+    }
+}
+fn nets(b: pcb.Board, names: Vec<str>, rules: router.Rules) -> Vec<router.Net> fails { std.Overflow } {
+    let result: Vec<router.Net> = []
+    let ids = Map.new<i64,u64>()
+    for n in b.nets {
+        if n.id <= 0 { continue }
+        ids.insert(n.id,result.len())
+        result.push(router.Net { id: n.id.to_u64(), rules, pads: [] })
+    }
+    let island = 0u64
+    for f in b.footprints {
+        for p in f.pads {
+            let .Some(id) = ids.lookup(p.net) else { continue }
+            let t = land(pcb.pad_world(f,p)?,p)
+            island += 1
+            for layer in 0..names.len() {
+                if on(p.layers,names[layer]) {
+                    result[id].pads.push(router.Terminal { at: rp(t.at,layer), island, diameter: std.num.min(p.size.x,p.size.y) })
+                }
+            }
+        }
+    }
+    for s in b.segments {
+        if ids.lookup(s.net) is .Some(id) {
+            let layer = index(names,s.layer)
+            result[id].copper.push(router.Copper { a: rp(s.start,layer), b: rp(s.end,layer) })
+        }
+    }
+    for a in b.arcs {
+        if ids.lookup(a.net) is .Some(id) {
+            let layer = index(names,a.layer)
+            let v = arc_path(a)
+            for j in 1..v.len() { result[id].copper.push(router.Copper { a: rp(v[j-1],layer), b: rp(v[j],layer) }) }
+        }
+    }
+    for v in b.vias {
+        if ids.lookup(v.net) is .Some(id) {
+            island += 1
+            for layer in 0..names.len() {
+                if spans(v,names,layer) {
+                    result[id].pads.push(router.Terminal { at: rp(v.at,layer), island, diameter: v.size })
+                }
+            }
+        }
+    }
+    for z in b.zones {
+        let .Some(id) = ids.lookup(z.net) else { continue }
+        for p in z.filled_polygons {
+            island += 1
+            connect_fill(mut result[id],zr(p.points.vertices,identity()),index(names,p.layer),island)
+        }
+    }
+    move result
+}
+pub fn compute_ratsnest(b: pcb.Board) -> router.Ratsnest fails { std.Overflow } {
+    let out = router.Ratsnest {}
+    for n in nets(b,stack(b),router.Rules {})? {
+        let tree = router.net_ratsnest(n,.Euclidean)
+        out.manhattan_nm += tree.manhattan_nm
+        out.euclidean_nm += tree.euclidean_nm
+        for wire in tree.wires { out.wires.push(wire) }
+    }
+    move out
+}
+fn gcd(a: i64, b: i64) -> i64 {
+    let x = a
+    let y = b
+    while y != 0 { let r = x%y; x = y; y = r }
+    x.abs()
+}
+fn board_blocks(mut grid: router.Board, b: pcb.Board, names: Vec<str>) fails { std.Overflow } {
+    for f in b.footprints {
+        for p in f.pads {
+            let t = land(pcb.pad_world(f,p)?,p)
+            let x = p.size.x/2
+            let y = p.size.y/2
+            let poly = geom.Poly { vertices: corners(t,pt(-x,-y),pt(x,y)) }
+            let .Some(box) = poly.bounds() else { continue }
+            for layer in 0..names.len() {
+                if on(p.layers,names[layer]) {
+                    grid.blocks.push(router.Block { lo: rp(box.min,layer), hi: rp(box.max,layer),
+                        owner: if p.net > 0 { .Some(p.net.to_u64()) } else { .None }, clearance: p.clearance ?? 0 })
+                }
+            }
+        }
+    }
+    for z in b.zones {
+        if z.keepout is .Some(k) && (k.tracks == "not_allowed" || k.vias == "not_allowed") {
+            for p in z.polygons {
+                let poly = geom.Poly { vertices: p.points.vertices.clone() }
+                let .Some(box) = poly.bounds() else { continue }
+                for layer in 0..names.len() {
+                    if on(z.layers,names[layer]) { grid.blocks.push(router.Block { lo: rp(box.min,layer), hi: rp(box.max,layer) }) }
+                }
+            }
+        }
+    }
+}
+/// Return None for invalid grids. Incomplete PathFinder results are returned
+/// for inspection. Only an audited, complete solution mutates the board.
+pub fn autoroute_board(mut b: pcb.Board, rules: router.Rules) -> Option<router.Solution> fails { std.Overflow } {
+    let .Some(box) = pcb.outline_bounds(b)? else { return .None }
+    let names = stack(b)
+    let connections = nets(b,names,rules)?
+    let pitch = 250000i64
+    for n in connections {
+        for p in n.pads { pitch = gcd(gcd(pitch,p.at.x-box.min.x),p.at.y-box.min.y) }
+        for edge in n.copper {
+            for q in [edge.a,edge.b] { pitch = gcd(gcd(pitch,q.x-box.min.x),q.y-box.min.y) }
+        }
+    }
+    let grid = router.Board { origin_x: box.min.x, origin_y: box.min.y, pitch, layers: names.len(),
+        cols: ((box.max.x-box.min.x)/pitch+1).to_u64(), rows: ((box.max.y-box.min.y)/pitch+1).to_u64(),
+        nets: move connections }
+    board_blocks(mut grid,b,names)?
+    let .Some(solution) = router.route(grid) else { return .None }
+    if solution.audit.clean() {
+        for route in solution.routes {
+            let net = route.wire.net.to_i64()
+            for i in 1..route.points.len() {
+                let a = route.points[i-1]
+                let q = route.points[i]
+                if a.layer == q.layer {
+                    pcb.add_segment(mut b,pcb.Segment { start: xy(a), end: xy(q), width: rules.width, layer: names[a.layer].clone(), net })
+                } else {
+                    pcb.add_via(mut b,pcb.Via { at: xy(a), size: rules.via_diameter, drill: rules.drill, net })
+                }
+            }
+        }
+    }
+    .Some(move solution)
+}

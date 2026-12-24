@@ -1,0 +1,81 @@
+namespace bridge_pcb
+
+fn arc_path(a: pcb.Arc) -> Vec<geom.Pt> {
+    let v: Vec<geom.Pt> = [a.start]
+    if curve(a.start,a.mid,a.end) is .Some(c) { sample(mut v,c) }
+    v.push(a.end)
+    move v
+}
+pub fn export_dsn(b: pcb.Board) -> str fails { std.Overflow, std.Malformed } {
+    let out = importers.ImportedBoard {}
+    for layer in b.layers {
+        if layer.name.ends_with(".Cu") {
+            out.layers.push(importers.Layer { id: layer.id, name: layer.name.clone(), copper: layer.name.clone() })
+        }
+    }
+    for n in b.nets { if n.id > 0 && !n.name.is_empty() { out.nets.push(n.name.clone()) } }
+    for edge in pcb.outline_edges(b)? {
+        let v: Vec<geom.Pt> = []
+        edge_points(mut v,edge)
+        v.push(edge.end)
+        for i in 1..v.len() { out.outline.push(geom.Seg { a: v[i-1], b: v[i] }) }
+    }
+    for f in b.footprints {
+        let c = importers.Component { reference: field(f,"Reference"), package_name: f.library_link.clone(),
+            at: f.at, value: field(f,"Value"), back: f.layer == "B.Cu" }
+        for p in f.pads {
+            let t = land(pcb.pad_world(f,p)?,p)
+            c.pads.push(importers.Pad { number: p.number.clone(), at: t.at, size: p.size,
+                layer: if on(p.layers,"F.Cu") { "F.Cu" } else { "B.Cu" },
+                shape: match p.shape { .Circle => "circle", .Oval => "oval", _ => "rect" },
+                drill: drill(p), angle: t.rotation.round().to_i64(), net: net_name(b,p.net) })
+        }
+        out.components.push(move c)
+    }
+    for t in b.segments {
+        out.tracks.push(importers.Track { segment: geom.Seg { a: t.start,b: t.end },
+            width: t.width, layer: t.layer.clone(), net: net_name(b,t.net) })
+    }
+    for a in b.arcs {
+        let v = arc_path(a)
+        for i in 1..v.len() {
+            out.tracks.push(importers.Track { segment: geom.Seg { a: v[i-1],b: v[i] },
+                width: a.width, layer: a.layer.clone(), net: net_name(b,a.net) })
+        }
+    }
+    for v in b.vias {
+        if v.kind != .Through { fail std.Malformed { at: 0 } }
+        out.vias.push(importers.Via { at: v.at, diameter: v.size, drill: v.drill, net: net_name(b,v.net) })
+    }
+    importers.export_dsn(out,title(b),importers.RoutingRules {})?
+}
+
+// The DSN writer protects existing routes. Validate the entire response
+// before appending new copper, preserving locked items and board metadata.
+pub fn apply_ses(mut b: pcb.Board, ses_text: str) -> u64 fails { std.Overflow, std.Malformed, sexpr.SyntaxError } {
+    let session = importers.import_ses(ses_text)?
+    let ids = Map.new<str,i64>()
+    for n in b.nets { ids.insert(n.name.clone(),n.id) }
+    let names = stack(b)
+    let tracks: Vec<pcb.Segment> = []
+    let vias: Vec<pcb.Via> = []
+    for t in session.tracks {
+        let .Some(net) = ids.lookup(t.net) else { fail std.Malformed { at: 0 } }
+        if net <= 0 || t.width <= 0 || !names.contains(t.layer) || t.segment.a == t.segment.b {
+            fail std.Malformed { at: 0 }
+        }
+        tracks.push(pcb.Segment { start: t.segment.a, end: t.segment.b, layer: t.layer.clone(), width: t.width, net })
+    }
+    for v in session.vias {
+        let .Some(net) = ids.lookup(v.net) else { fail std.Malformed { at: 0 } }
+        if net <= 0 || v.drill <= 0 || v.diameter <= v.drill || !names.contains(v.from_layer) ||
+           !names.contains(v.to_layer) || v.from_layer == v.to_layer { fail std.Malformed { at: 0 } }
+        vias.push(pcb.Via { at: v.at, size: v.diameter, drill: v.drill, net,
+            kind: if v.from_layer == "F.Cu" && v.to_layer == "B.Cu" { .Through } else { .Blind },
+            layers: [v.from_layer.clone(),v.to_layer.clone()] })
+    }
+    let count = tracks.len()+vias.len()
+    for s in move tracks { pcb.add_segment(mut b,move s) }
+    for v in move vias { pcb.add_via(mut b,move v) }
+    count
+}

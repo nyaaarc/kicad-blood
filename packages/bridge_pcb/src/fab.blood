@@ -1,0 +1,219 @@
+namespace bridge_pcb
+
+pub fn to_placements(b: pcb.Board) -> Vec<bom.Placement> {
+    let parts = Vec.with_capacity<bom.Placement>(b.footprints.len())
+    for f in b.footprints {
+        parts.push(bom.Placement { reference: field(f,"Reference"), value: field(f,"Value"),
+            footprint: f.library_link.clone(), x_nm: f.at.x, y_nm: f.at.y,
+            angle_mdeg: (f.rotation*1000.0).round().to_i64(), side: if f.layer == "B.Cu" { .Bottom } else { .Top },
+            mount: if f.attr.smd { .Smd } else if f.attr.through_hole { .Tht } else { .Other },
+            dnp: f.attr.dnp, exclude_from_pos: f.attr.exclude_from_pos_files })
+    }
+    move parts
+}
+pub fn export_pos(b: pcb.Board, opts: bom.PlacementOptions) -> str { bom.pos_ascii(to_placements(b),opts) }
+pub fn export_jlcpcb_cpl(b: pcb.Board, opts: bom.PlacementOptions) -> str { bom.jlcpcb_cpl(to_placements(b),opts) }
+
+fn gp(p: geom.Pt) -> gerber.Point { gerber.Point { x: p.x, y: p.y } }
+fn layer_names(b: pcb.Board) -> Vec<str> {
+    let names = stack(b)
+    for name in ["F.Mask","B.Mask","F.Paste","B.Paste","F.SilkS","B.SilkS","Edge.Cuts"] {
+        names.push(name.clone())
+    }
+    move names
+}
+fn function(name: str, i: u64) -> gerber.FileFunction {
+    let side = if name.starts_with("B.") { gerber.Side.Bot } else if name.starts_with("F.") { gerber.Side.Top } else { gerber.Side.Inr }
+    if name.ends_with(".Cu") { return .Copper { number: i+1, side } }
+    if name.ends_with(".Mask") { return .Soldermask(side) }
+    if name.ends_with(".Paste") { return .Paste(side) }
+    if name.ends_with(".SilkS") { return .Legend(side) }
+    .Profile { plated: false }
+}
+fn fab_art(mut out: gerber.FabBoard, names: Vec<str>, graphics: Vec<pcb.Graphic>, t: pcb.Placement) {
+    for g in graphics {
+        let i = index(names,g.layer)
+        if i == names.len() { continue }
+        if g.kind == .Text {
+            fab_label(mut out.layers[i],label(world(t,g.at),g.rotation,g.text,g.extra),g.text)
+            continue
+        }
+        let width = std.num.max(g.width ?? 100000,1000)
+        if g.kind == .Arc && curve(g.start,g.mid,g.end) is .Some(c) {
+            out.layers[i].graphics.push(gerber.FabGraphic { shape: .Arc(gerber.FabArc {
+                start: gp(world(t,g.start)), end: gp(world(t,g.end)), center: gp(world(t,c.center)), clockwise: c.sweep > 0.0, width }) })
+            continue
+        }
+        if g.kind == .Circle && g.fill != "solid" && g.fill != "yes" {
+            let start = gp(world(t,g.end))
+            out.layers[i].graphics.push(gerber.FabGraphic { shape: .Arc(gerber.FabArc {
+                start, end: start, center: gp(world(t,g.center)), clockwise: true, width }) })
+            continue
+        }
+        let points = path(g,t)
+        if (g.fill == "solid" || g.fill == "yes") && points.len() >= 3 {
+            out.layers[i].graphics.push(gerber.FabGraphic { shape: .Region(gerber.FabZonePoly {
+                outer: [gp(v) for v in points] }) })
+            if (g.width ?? 0) == 0 { continue }
+        }
+        for j in 1..points.len() {
+            out.layers[i].graphics.push(gerber.FabGraphic { shape: .Line(gerber.FabTrack {
+                start: gp(points[j-1]), end: gp(points[j]), width }) })
+        }
+    }
+}
+fn flash(mut layer: gerber.FabLayer, b: pcb.Board, name: str, p: pcb.Pad, t: pcb.Placement) {
+    let margin = 0i64
+    let ratio = 0.0
+    if name.ends_with(".Mask") { margin = p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0 }
+    if name.ends_with(".Paste") {
+        margin = p.solder_paste_margin ?? 0
+        ratio = p.solder_paste_margin_ratio ?? 0.0
+    }
+    let width = p.size.x+2*(margin+(ratio*p.size.x.to_f64()).round().to_i64())
+    let height = p.size.y+2*(margin+(ratio*p.size.y.to_f64()).round().to_i64())
+    if width <= 0 || height <= 0 { return }
+    let r = std.num.min(std.num.min(width,height)/2,radius(p)+margin)
+    let shape: gerber.PadShape = match p.shape {
+        .Circle => .Circle, .Oval => .Obround,
+        .RoundRect => if r > 0 { .RoundRect(r) } else { .Rectangle }, _ => .Rectangle,
+    }
+    layer.pads.push(gerber.FabPad { at: gp(t.at), shape: move shape, width, height,
+        rotation_mdeg: (t.rotation*1000.0).round().to_i64(), through: p.kind == .ThruHole,
+        mask_defined: (p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0) < 0 })
+}
+fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { std.Overflow } {
+    let count = names.len()-7
+    for f in b.footprints {
+        for p in f.pads {
+            let origin = pcb.pad_world(f,p)?
+            let t = land(origin,p)
+            let plated = p.kind != .NpThruHole
+            if slot(origin,p) is .Some(s) {
+                out.drills.push(gerber.FabDrillHole { start: gp(s.a), diameter: drill(p), plated,
+                    slot_end: if s.a == s.b { .None } else { .Some(gp(s.b)) } })
+            }
+            if plated {
+                let mask_bits = if on(p.layers,"F.Mask") { 0u64 } else { 1u64 }
+                if !on(p.layers,"B.Mask") { mask_bits += 2 }
+                out.tests.push(gerber.FabTestPoint { net: net_name(b,p.net), reference: field(f,"Reference"),
+                    pin: p.number.clone(), at: gp(t.at), width: p.size.x, height: if p.shape == .Circle { 0 } else { p.size.y },
+                    drill: drill(p), kind: if drill(p) > 0 { .Through } else { .Smd },
+                    access: if drill(p) > 0 { 0 } else if on(p.layers,"B.Cu") { count } else { 1 },
+                    rotation_deg: t.rotation.round().to_i64()%360, mask: mask_bits })
+            }
+            for i in 0..names.len() {
+                if on(p.layers,names[i]) && (plated || i >= count) { flash(mut out.layers[i],b,names[i],p,t) }
+            }
+        }
+        for prop in f.properties {
+            let i = index(names,prop.layer)
+            if !prop.hide && i < names.len() {
+                fab_label(mut out.layers[i],label(world(pose(f),prop.at),prop.rotation,prop.value,prop.extra),prop.value)
+            }
+        }
+        fab_art(mut out,names,f.graphics,pose(f))
+    }
+    for v in b.vias {
+        out.drills.push(gerber.FabDrillHole { start: gp(v.at), diameter: v.drill, plated: true })
+        out.tests.push(gerber.FabTestPoint { net: net_name(b,v.net), kind: .Via, at: gp(v.at), width: v.size, drill: v.drill, mask: 3 })
+        for i in 0..count {
+            if spans(v,names,i) { out.layers[i].vias.push(gerber.FabVia { at: gp(v.at), diameter: v.size }) }
+        }
+    }
+}
+pub fn to_fab(b: pcb.Board) -> gerber.FabBoard fails { std.Overflow } {
+    let names = layer_names(b)
+    let out = gerber.FabBoard { name: title(b) }
+    for i in 0..names.len() { out.layers.push(gerber.FabLayer { function: function(names[i],i) }) }
+    fab_holes(b,names,mut out)?
+    for s in b.segments {
+        let i = index(names,s.layer)
+        if i < names.len() { out.layers[i].tracks.push(gerber.FabTrack { start: gp(s.start), end: gp(s.end), width: s.width }) }
+    }
+    for a in b.arcs {
+        let i = index(names,a.layer)
+        if i < names.len() && curve(a.start,a.mid,a.end) is .Some(c) {
+            out.layers[i].arcs.push(gerber.FabArc { start: gp(a.start), end: gp(a.end), center: gp(c.center),
+                clockwise: c.sweep > 0.0, width: a.width })
+        }
+    }
+    for z in b.zones {
+        if z.keepout.is_some() { continue }
+        for p in z.filled_polygons {
+            for i in 0..names.len()-7 {
+                if names[i] == p.layer || (p.layer.is_empty() && on(z.layers,names[i])) {
+                    out.layers[i].zones.push(gerber.FabZonePoly { outer: [gp(v) for v in p.points.vertices] })
+                }
+            }
+        }
+    }
+    fab_art(mut out,names,b.graphics,identity())
+    move out
+}
+pub struct Plot { layer: str, name: str, text: str, stats: gerber.GerberStats }
+
+fn plots(b: pcb.Board, fab: gerber.FabBoard, layers: Vec<str>) -> Vec<Plot> fails { gerber.Invalid } {
+    let names = layer_names(b)
+    let out: Vec<Plot> = []
+    let date = if b.title_block.date.len() == 10 { b.title_block.date.clone() } else { "1970-01-01" }
+    let opts = gerber.GerberOptions { created: "${date}T00:00:00Z" }
+    for name in layers { if !names.contains(name) { fail gerber.Invalid { reason: "Unknown plot layer $name" } } }
+    for i in 0..names.len() {
+        if !layers.is_empty() && !layers.contains(names[i]) { continue }
+        let file = gerber.generate_gerber(fab.layers[i],opts)?
+        out.push(Plot { layer: names[i].clone(), name: "${fab.name}-${names[i]}.gbr", text: move file.text, stats: file.stats })
+    }
+    move out
+}
+/// An empty layer list plots the complete copper stack, mask, paste, legend and profile.
+pub fn export_gerbers(b: pcb.Board, layers: Vec<str>) -> Vec<Plot> fails { std.Overflow, gerber.Invalid } {
+    plots(b,to_fab(b)?,layers)?
+}
+pub fn export_drill(b: pcb.Board) -> Vec<gerber.DrillFile> fails { std.Overflow, gerber.Invalid } {
+    gerber.generate_excellon(to_fab(b)?,.Mm,.Separate)?
+}
+// IPC-D-356 has a six-column reference. Keep a reversible alias table in
+// compliant 80-column comment records instead of truncating designators.
+fn ipc_text(fab: gerber.FabBoard) -> str fails { gerber.Invalid } {
+    let board = gerber.FabBoard { name: fab.name.clone(), tests: fab.tests.clone() }
+    let used = Set.new<str>()
+    for p in board.tests { let _ = used.insert(p.reference.clone()) }
+    let aliases = Map.new<str,str>()
+    let comments = ""
+    let next = 1u64
+    for p in mut board.tests {
+        if p.reference.len() <= 6 { continue }
+        if aliases.lookup(p.reference) is .Some(alias) { p.reference = alias.clone(); continue }
+        while used.contains("X$next") { next += 1 }
+        if next > 99999 || p.reference.len() > 66 { fail gerber.Invalid { reason: "IPC designator too long" } }
+        let alias = "X$next"
+        next += 1
+        let line = "C  REF $alias ${p.reference}"
+        while line.len() < 80 { line.push(" ") }
+        comments.push("$line\n")
+        aliases.insert(p.reference.clone(),alias.clone())
+        p.reference = alias.clone()
+    }
+    comments.push(gerber.generate_ipc356(board,.Mm)?)
+    move comments
+}
+pub fn export_ipc356(b: pcb.Board) -> str fails { std.Overflow, gerber.Invalid } {
+    ipc_text(to_fab(b)?)?
+}
+pub fn fab_files(b: pcb.Board, items: Vec<bom.BomItem>) -> Vec<bom.FabFile> fails { std.Overflow, gerber.Invalid } {
+    let fab = to_fab(b)?
+    let files: Vec<bom.FabFile> = []
+    for file in plots(b,fab,[])? { files.push(bom.FabFile.from_text(file.name,file.text)) }
+    for file in gerber.generate_excellon(fab,.Mm,.Separate)? { files.push(bom.FabFile.from_text(file.name,file.text)) }
+    files.push(bom.FabFile.from_text("netlist.d356",ipc_text(fab)?))
+    let origin = b.setup.aux_axis_origin ?? pcb.ORIGIN
+    files.push(bom.FabFile.from_text("CPL.csv",export_jlcpcb_cpl(b,bom.PlacementOptions { origin_x_nm: origin.x, origin_y_nm: origin.y })))
+    files.push(bom.FabFile.from_text("BOM.csv",bom.jlcpcb_bom(bom.group(items,bom.BomOptions {}))))
+    move files
+}
+pub fn export_fab_zip(b: pcb.Board, items: Vec<bom.BomItem>) -> Vec<u8> fails { std.Overflow, gerber.Invalid, bom.ZipError } {
+    bom.fab_zip(fab_files(b,items)?)?
+}
+
+

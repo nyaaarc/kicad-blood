@@ -1,0 +1,87 @@
+namespace bridge_pcb
+
+fn sp(p: geom.Pt) -> step.StepPoint { step.StepPoint { x: p.x, y: -p.y } }
+fn profile(l: pcb.OutlineLoop) -> Vec<step.StepOutlineEdge> fails { step.StepError } {
+    let edges: Vec<step.StepOutlineEdge> = []
+    for e in l.edges {
+        let start = sp(e.start)
+        let end = sp(e.end)
+        match e.kind {
+            .Line => edges.push(.Line { start,end }),
+            .Arc => {
+                let .Some(c) = curve(e.start,e.mid,e.end) else { fail step.StepError.InvalidArc }
+                edges.push(.Arc { start,end,center: sp(c.center),clockwise: c.sweep > 0.0 })
+            },
+            .Circle => {
+                let center = sp(e.center)
+                let far = sp(pt(2*e.center.x-e.start.x,2*e.center.y-e.start.y))
+                edges.push(.Arc { start, end: far, center, clockwise: true })
+                edges.push(.Arc { start: far, end, center, clockwise: true })
+            },
+        }
+    }
+    move edges
+}
+fn perimeter(loops: Vec<pcb.OutlineLoop>) -> u64 {
+    let largest = 0.0
+    let outer = 0u64
+    for i in 0..loops.len() {
+        let v = loop_points(loops[i])
+        let area = 0.0
+        for j in 0..v.len() {
+            let a = v[j]
+            let b = v[(j+1)%v.len()]
+            area += a.x.to_f64()*b.y.to_f64()-b.x.to_f64()*a.y.to_f64()
+        }
+        if area.abs() > largest { largest = area.abs(); outer = i }
+    }
+    outer
+}
+fn slot_cut(s: geom.Seg, width: i64) -> step.StepCutout {
+    let dx = (s.b.x-s.a.x).to_f64()
+    let dy = (s.b.y-s.a.y).to_f64()
+    let factor = width.to_f64()*0.5/(dx*dx+dy*dy).sqrt()
+    let x = (dy*factor).round().to_i64()
+    let y = (-dx*factor).round().to_i64()
+    let a = sp(pt(s.a.x+x,s.a.y+y))
+    let b = sp(pt(s.b.x+x,s.b.y+y))
+    let c = sp(pt(s.b.x-x,s.b.y-y))
+    let d = sp(pt(s.a.x-x,s.a.y-y))
+    step.StepCutout { edges: [.Line { start: a,end: b },.Arc { start: b,end: c,center: sp(s.b),clockwise: true },
+        .Line { start: c,end: d },.Arc { start: d,end: a,center: sp(s.a),clockwise: true }] }
+}
+/// Courtyards supply an assembly envelope. KiCad's linked model files are
+/// external to Board, so use a nominal 1 mm extrusion, with Fab as fallback.
+pub fn to_step(b: pcb.Board, opts: step.StepOptions) -> step.StepBoard fails { std.Overflow, step.StepError } {
+    let loops = pcb.outline_loops(b)?
+    if loops.is_empty() { fail step.StepError.OpenLoop }
+    let outer = perimeter(loops)
+    let out = step.StepBoard { name: title(b), outline: profile(loops[outer])? }
+    for i in 0..loops.len() {
+        if i != outer { out.cutouts.push(step.StepCutout { edges: profile(loops[i])? }) }
+    }
+    for v in b.vias { if v.kind == .Through { out.holes.push(step.StepHole { center: sp(v.at), diameter: v.drill }) } }
+    for f in b.footprints {
+        for p in f.pads {
+            if p.drill.is_none() { continue }
+            if slot(pcb.pad_world(f,p)?,p) is .Some(s) {
+                if s.a == s.b {
+                    out.holes.push(step.StepHole { center: sp(s.a), diameter: drill(p), plated: p.kind != .NpThruHole })
+                } else { out.cutouts.push(slot_cut(s,drill(p))) }
+            }
+        }
+        if opts.board_only || f.attr.dnp { continue }
+        let back = f.layer == "B.Cu"
+        let v = body(f,if back { "B.CrtYd" } else { "F.CrtYd" })
+        if v.len() < 3 { v = body(f,if back { "B.Fab" } else { "F.Fab" }) }
+        if v.len() < 3 { continue }
+        let points = [sp(pt(q.x-f.at.x,q.y-f.at.y)) for q in v]
+        out.components.push(step.StepComponentBody { name: field(f,"Reference"),
+            position: step.StepPosition { x: f.at.x, y: -f.at.y, z: if back { -1000000 } else { opts.thickness } },
+            geometry: .Polygon { points: move points, height: 1000000 } })
+    }
+    move out
+}
+pub fn export_step(b: pcb.Board, opts: step.StepOptions) -> str fails { std.Overflow, step.StepError } {
+    step.write_step(to_step(b,opts)?,opts)?
+}

@@ -22,6 +22,17 @@ fn projected(p: geom.Pt, l: geom.Seg, limit: std.bigint.BigInt, inclusive: bool)
 // their half-nm radii. The common path uses geom's fixed-size predicates.
 fn lines_near(a: geom.Seg, b: geom.Seg, gap: i64, inclusive: bool) -> bool {
     if gap == 0 { return inclusive && a.intersects(b) }
+    // The box distance is exact for points and axis-aligned strokes and a
+    // lower bound otherwise. Only square deltas bounded by 1e9 nm here.
+    if gap <= 2000000000 && small(a.a) && small(a.b) && small(b.a) && small(b.b) {
+        let x = a.bounds()
+        let y = b.bounds()
+        let dx = std.num.max(0i64,std.num.max(x.min.x-y.max.x,y.min.x-x.max.x))
+        let dy = std.num.max(0i64,std.num.max(x.min.y-y.max.y,y.min.y-x.max.y))
+        if dx > gap/2 || dy > gap/2 { return false }
+        if !within(4*(dx*dx+dy*dy)-gap*gap,inclusive) { return false }
+        if (a.a.x == a.b.x || a.a.y == a.b.y) && (b.a.x == b.b.x || b.a.y == b.b.y) { return true }
+    }
     if gap % 2 != 0 {
         if can_double(a.a) && can_double(a.b) && can_double(b.a) && can_double(b.b) {
             let x = geom.Seg { a: double_point(a.a), b: double_point(a.b) }
@@ -49,7 +60,16 @@ fn edge(p: geom.Poly, i: u64) -> geom.Seg {
     geom.Seg { a: p.vertices[i], b: p.vertices[(i+1)%p.vertices.len()] }
 }
 
+// With coordinates in +/- 1 m, the determinant is at most 8e18.
+fn small(p: geom.Pt) -> bool {
+    p.x >= -1000000000 && p.x <= 1000000000 && p.y >= -1000000000 && p.y <= 1000000000
+}
+
 fn side(l: geom.Seg, p: geom.Pt) -> i64 {
+    if small(l.a) && small(l.b) && small(p) {
+        let k = (l.b.x-l.a.x)*(p.y-l.a.y)-(l.b.y-l.a.y)*(p.x-l.a.x)
+        return if k > 0 { 1 } else if k < 0 { -1 } else { 0 }
+    }
     sign(vec(l.b).minus(vec(l.a)).cross(vec(p).minus(vec(l.a))))
 }
 
@@ -66,9 +86,9 @@ fn location(poly: geom.Poly, p: geom.Pt) -> i64 {
     if inside { 1 } else { -1 }
 }
 
-fn filled(s: Shape, holes: Vec<geom.Poly>, p: geom.Pt) -> bool {
+fn filled(tree: EdgeTree, s: Shape, holes: Vec<geom.Poly>, p: geom.Pt) -> bool {
     let .Area(poly) = s else { return false }
-    if location(poly,p) < 0 { return false }
+    if !tree.contains(poly,p) { return false }
     for h in holes { if location(h,p) > 0 { return false } }
     true
 }
@@ -102,15 +122,26 @@ fn ring_near(poly: geom.Poly, s: Shape, gap: i64, inclusive: bool) -> bool {
 }
 
 fn near(a: Shape, ah: Vec<geom.Poly>, b: Shape, bh: Vec<geom.Poly>, gap: i64, inclusive: bool) -> bool {
+    indexed_near(a,ah,EdgeTree {},b,bh,EdgeTree {},gap,inclusive)
+}
+
+fn hole_near(h: geom.Poly, s: Shape, tree: EdgeTree, gap: i64, inclusive: bool) -> bool {
+    if s is .Area(p) && !tree.nodes.is_empty() { return tree.ring_intersects(p,h,gap,inclusive) }
+    ring_near(h,s,gap,inclusive)
+}
+
+fn indexed_near(a: Shape, ah: Vec<geom.Poly>, ta: EdgeTree,
+                b: Shape, bh: Vec<geom.Poly>, tb: EdgeTree, gap: i64, inclusive: bool) -> bool {
     if gap < 0 || (gap == 0 && !inclusive) { return false }
-    if filled(a,ah,b.anchor()) || filled(b,bh,a.anchor()) { return true }
+    if filled(ta,a,ah,b.anchor()) || filled(tb,b,bh,a.anchor()) { return true }
     for h in ah {
-        if ring_near(h,b,gap,inclusive) { return true }
+        if hole_near(h,b,tb,gap,inclusive) { return true }
         for k in bh { if ring_near(h,.Area(k.clone()),gap,inclusive) { return true } }
     }
-    for h in bh { if ring_near(h,a,gap,inclusive) { return true } }
-    if a is .Area(p) { return ring_near(p,b,gap,inclusive) }
-    if b is .Area(p) { return ring_near(p,a,gap,inclusive) }
+    for h in bh { if hole_near(h,a,ta,gap,inclusive) { return true } }
+    if b is .Area(p) && tb.nodes.len() > ta.nodes.len() { return boundary_near(p,tb,a,gap,inclusive) }
+    if a is .Area(p) { return boundary_near(p,ta,b,gap,inclusive) }
+    if b is .Area(p) { return boundary_near(p,tb,a,gap,inclusive) }
     if bend(a) is .Some(x) {
         if bend(b) is .Some(y) { return arcs_near(x,y,gap,inclusive) }
         return arc_line(x,simple_line(b),gap,inclusive)

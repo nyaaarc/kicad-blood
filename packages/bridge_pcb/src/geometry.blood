@@ -1,0 +1,146 @@
+namespace bridge_pcb
+
+fn pt(x: i64, y: i64) -> geom.Pt { geom.Pt { x, y } }
+fn net_name(b: pcb.Board, id: i64) -> str {
+    if b.net_name(id) is .Some(n) { return n.to_owned() }
+    for n in b.nets { if n.id == id { return n.name.clone() } }
+    ""
+}
+fn field(f: pcb.Footprint, key: str) -> str {
+    if f.property(key) is .Some(v) { return v.to_owned() }
+    ""
+}
+fn title(b: pcb.Board) -> str {
+    if b.title_block.title.is_empty() { "board" } else { b.title_block.title.clone() }
+}
+
+fn stack(b: pcb.Board) -> Vec<str> {
+    let names: Vec<str> = ["F.Cu"]
+    for l in b.layers {
+        if l.name.starts_with("In") && l.name.ends_with(".Cu") { names.push(l.name.clone()) }
+    }
+    names.push("B.Cu")
+    move names
+}
+fn index(names: Vec<str>, name: str) -> u64 {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    names.len()
+}
+fn on(layers: Vec<str>, name: str) -> bool {
+    if layers.contains(name) { return true }
+    if name.ends_with(".Cu") {
+        return layers.contains("*.Cu") || (layers.contains("F&B.Cu") && !name.starts_with("In"))
+    }
+    (name.ends_with(".Mask") && layers.contains("*.Mask")) ||
+    (name.ends_with(".Paste") && layers.contains("*.Paste"))
+}
+fn spans(v: pcb.Via, names: Vec<str>, i: u64) -> bool {
+    if v.kind == .Through || v.layers.len() < 2 { return true }
+    let a = index(names,v.layers[0])
+    let b = index(names,v.layers[1])
+    (a <= i && i <= b) || (b <= i && i <= a)
+}
+fn world(t: pcb.Placement, p: geom.Pt) -> geom.Pt {
+    let a = t.rotation * std.f64.PI / 180.0
+    pt(t.at.x + (p.x.to_f64()*a.cos() + p.y.to_f64()*a.sin()).round().to_i64(),
+       t.at.y + (p.y.to_f64()*a.cos() - p.x.to_f64()*a.sin()).round().to_i64())
+}
+fn pose(f: pcb.Footprint) -> pcb.Placement { pcb.Placement { at: f.at, rotation: f.rotation } }
+fn identity() -> pcb.Placement { pcb.Placement { at: pcb.ORIGIN, rotation: 0.0 } }
+fn land(t: pcb.Placement, p: pcb.Pad) -> pcb.Placement {
+    if p.drill is .Some(d) { return pcb.Placement { at: world(t,d.offset), rotation: t.rotation } }
+    t
+}
+fn radius(p: pcb.Pad) -> i64 {
+    let limit = std.num.min(p.size.x,p.size.y)
+    if p.shape == .Oval || p.shape == .Circle { return limit/2 }
+    if p.shape != .RoundRect { return 0 }
+    ((p.roundrect_rratio ?? 0.25).min(0.5).max(0.0)*limit.to_f64()).round().to_i64()
+}
+fn drill(p: pcb.Pad) -> i64 {
+    if p.drill is .Some(d) { return std.num.min(d.size.x,d.size.y) }
+    0
+}
+fn axis(t: pcb.Placement, size: geom.Pt) -> geom.Seg {
+    let w = std.num.min(size.x,size.y)
+    let x = (size.x-w)/2
+    let y = (size.y-w)/2
+    geom.Seg { a: world(t,pt(-x,-y)), b: world(t,pt(x,y)) }
+}
+fn slot(t: pcb.Placement, p: pcb.Pad) -> Option<geom.Seg> {
+    if p.drill is .Some(d) { return .Some(axis(t,d.size)) }
+    .None
+}
+fn corners(t: pcb.Placement, a: geom.Pt, b: geom.Pt) -> Vec<geom.Pt> {
+    [world(t,a),world(t,pt(b.x,a.y)),world(t,b),world(t,pt(a.x,b.y))]
+}
+
+@derive(Copy)
+struct Curve { center: geom.Pt, radius: f64, start: f64, sweep: f64 }
+fn curve(a: geom.Pt, m: geom.Pt, b: geom.Pt) -> Option<Curve> {
+    let x = (m.x-a.x).to_f64()
+    let y = (m.y-a.y).to_f64()
+    let u = (b.x-a.x).to_f64()
+    let v = (b.y-a.y).to_f64()
+    let d = 2.0*(x*v-y*u)
+    if d == 0.0 { return .None }
+    let cx = ((x*x+y*y)*v-(u*u+v*v)*y)/d
+    let cy = ((u*u+v*v)*x-(x*x+y*y)*u)/d
+    let start = (-cy).atan2(-cx)
+    let angle = ((v-cy).atan2(u-cx)-start).rem_euclid(std.f64.TAU)
+    .Some(Curve { center: pt(a.x+cx.round().to_i64(),a.y+cy.round().to_i64()),
+        radius: (cx*cx+cy*cy).sqrt(), start, sweep: if d < 0.0 { angle-std.f64.TAU } else { angle } })
+}
+fn sample(mut points: Vec<geom.Pt>, c: Curve) {
+    // Bound the chord sagitta to roughly 2 microns for display and routing.
+    let n = (c.sweep.abs()*(c.radius/16000.0).sqrt()).ceil().max(8.0).min(4096.0).to_u64()
+    for i in 1..n {
+        let a = c.start+c.sweep*i.to_f64()/n.to_f64()
+        points.push(pt(c.center.x+(c.radius*a.cos()).round().to_i64(),
+                       c.center.y+(c.radius*a.sin()).round().to_i64()))
+    }
+}
+fn edge_points(mut points: Vec<geom.Pt>, e: pcb.Edge) {
+    points.push(e.start)
+    if e.kind == .Arc && curve(e.start,e.mid,e.end) is .Some(c) { sample(mut points,c) }
+    if e.kind == .Circle {
+        let x = (e.start.x-e.center.x).to_f64()
+        let y = (e.start.y-e.center.y).to_f64()
+        sample(mut points,Curve { center: e.center, radius: (x*x+y*y).sqrt(), start: y.atan2(x), sweep: std.f64.TAU })
+    }
+}
+fn loop_points(l: pcb.OutlineLoop) -> Vec<geom.Pt> {
+    let points: Vec<geom.Pt> = []
+    for e in l.edges { edge_points(mut points,e) }
+    move points
+}
+fn path(g: pcb.Graphic, t: pcb.Placement) -> Vec<geom.Pt> {
+    let p: Vec<geom.Pt> = []
+    match g.kind {
+        .Rect => p = corners(t,g.start,g.end),
+        .Line => return [world(t,g.start),world(t,g.end)],
+        .Arc => {
+            edge_points(mut p,pcb.Edge { kind: .Arc, start: world(t,g.start), mid: world(t,g.mid), end: world(t,g.end) })
+            p.push(world(t,g.end))
+            return move p
+        },
+        .Circle => edge_points(mut p,pcb.Edge { kind: .Circle, center: world(t,g.center), start: world(t,g.end), end: world(t,g.end) }),
+        .Poly => { for v in g.points.vertices { p.push(world(t,v)) } },
+        _ => return [],
+    }
+    if !p.is_empty() { let first = p[0]; p.push(first) }
+    move p
+}
+fn body(f: pcb.Footprint, layer: str) -> Vec<geom.Pt> {
+    let vertices: Vec<zone.ZPt> = []
+    for g in f.graphics {
+        if g.layer == layer {
+            for v in path(g,pose(f)) { vertices.push(zone.pt(v.x,v.y)) }
+        }
+    }
+    let ring = zone.convex_hull(vertices)
+    let points: Vec<geom.Pt> = []
+    for v in ring.points { points.push(pt(v.x,v.y)) }
+    move points
+}
+

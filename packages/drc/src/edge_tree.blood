@@ -1,0 +1,104 @@
+namespace drc
+
+// Preorder bounding volume hierarchy. Consecutive polygon edges are usually
+// local, so splitting the contour in half requires no sorting or edge copies.
+// next skips a whole subtree on a miss. Each leaf spans at most eight edges.
+@derive(Copy)
+struct Branch { box: geom.BBox, first: u64, end: u64, next: u64 }
+
+struct EdgeTree { nodes: Vec<Branch> = [] }
+
+fn EdgeTree.build(mut tree: EdgeTree, poly: geom.Poly, first: u64, end: u64) -> geom.BBox {
+    let index = tree.nodes.len()
+    let box = edge(poly,first).bounds()
+    tree.nodes.push(Branch { box, first, end, next: 0 })
+    if end-first > 8 {
+        let mid = first+(end-first)/2
+        box = tree.build(poly,first,mid)
+        let other = tree.build(poly,mid,end)
+        box.min = geom.BBox.new(box.min,other.min).min
+        box.max = geom.BBox.new(box.max,other.max).max
+    } else {
+        for i in first+1..end {
+            let p = poly.vertices[(i+1)%poly.vertices.len()]
+            box.min = geom.BBox.new(box.min,p).min
+            box.max = geom.BBox.new(box.max,p).max
+        }
+    }
+    let next = tree.nodes.len()
+    tree.nodes[index] = Branch { box, first, end, next }
+    box
+}
+
+fn edge_trees(board: DrcBoard) -> Vec<EdgeTree> {
+    let trees = Vec.with_capacity<EdgeTree>(board.items.len())
+    for item in board.items {
+        let tree = EdgeTree {}
+        if item.shape is .Area(p) && p.vertices.len() >= 32 {
+            let _ = tree.build(p,0,p.vertices.len())
+        }
+        trees.push(move tree)
+    }
+    move trees
+}
+
+// Restrict the same half-open even/odd ray test to the branches the ray
+// reaches. This preserves the doubled-back cut lines in KiCad zone fills.
+fn EdgeTree.contains(tree: EdgeTree, poly: geom.Poly, p: geom.Pt) -> bool {
+    if tree.nodes.is_empty() { return location(poly,p) >= 0 }
+    if !tree.nodes[0].box.contains(p) { return false }
+    let inside = false
+    let j = 0u64
+    while j < tree.nodes.len() {
+        let n = tree.nodes[j]
+        if p.y < n.box.min.y || p.y > n.box.max.y || p.x > n.box.max.x {
+            j = n.next
+            continue
+        }
+        j += 1
+        if j != n.next { continue }
+        for i in n.first..n.end {
+            let l = edge(poly,i)
+            let box = l.bounds()
+            if p.y < box.min.y || p.y > box.max.y || p.x > box.max.x { continue }
+            let k = side(l,p)
+            if k == 0 && p.x >= box.min.x { return true }
+            if (l.a.y > p.y) != (l.b.y > p.y) && (k > 0) == (l.b.y > l.a.y) { inside = !inside }
+        }
+    }
+    inside
+}
+
+fn EdgeTree.intersects(tree: EdgeTree, poly: geom.Poly, s: Shape, gap: i64, inclusive: bool) -> bool {
+    let query = grow(shape_box(s),gap/2+gap%2)
+    let curve = bend(s)
+    let line = simple_line(s)
+    let j = 0u64
+    while j < tree.nodes.len() {
+        let n = tree.nodes[j]
+        if !query.intersects(n.box) { j = n.next; continue }
+        j += 1
+        if j != n.next { continue }
+        for i in n.first..n.end {
+            let l = edge(poly,i)
+            if !query.intersects(l.bounds()) { continue }
+            if curve is .Some(a) {
+                if arc_line(a,l,gap,inclusive) { return true }
+            } else if lines_near(l,line,gap,inclusive) { return true }
+        }
+    }
+    false
+}
+
+fn EdgeTree.ring_intersects(tree: EdgeTree, a: geom.Poly, p: geom.Poly, gap: i64, inclusive: bool) -> bool {
+    for i in 0..p.vertices.len() {
+        if tree.intersects(a,.Line(edge(p,i)),gap,inclusive) { return true }
+    }
+    false
+}
+
+fn boundary_near(a: geom.Poly, tree: EdgeTree, b: Shape, gap: i64, inclusive: bool) -> bool {
+    if tree.nodes.is_empty() { return ring_near(a,b,gap,inclusive) }
+    if b is .Area(p) { return tree.ring_intersects(a,p,gap,inclusive) }
+    tree.intersects(a,b,gap,inclusive)
+}

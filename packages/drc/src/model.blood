@@ -36,6 +36,14 @@ pub struct Item {
     drill: i64 = 0
     slot: Option<geom.Seg> = .None
     microvia: bool = false
+    /// Via annuli forced by end-layer settings or saved zone connections.
+    /// Other layers flash only where same-net routing connects. The plated
+    /// drill still spans every layer in layers.
+    ring_layers: u64 = std.u64.MAX
+    /// Shared nonzero identity for pieces of one footprint, or one set
+    /// of board drawings. Leave text independent of compound silk artwork.
+    owner: u64 = 0
+    allow_mask_bridges: bool = false
     mask_layers: u64 = 0
     mask_expansion: i64 = 0
     bans: u64 = 15
