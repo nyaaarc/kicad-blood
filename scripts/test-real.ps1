@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$Directory,
-    [string]$Exe = (Join-Path $PSScriptRoot '..\kicad-blood.exe')
+    [string]$Exe
 )
 $ErrorActionPreference = 'Stop'
 $files = @(Get-ChildItem -LiteralPath $Directory -File |
@@ -9,6 +9,7 @@ if (!($files.Extension -contains '.kicad_pcb') -or !($files.Extension -contains 
     throw 'Expected at least one board and one schematic'
 }
 
+if (!$Exe) { $Exe = Join-Path $PSScriptRoot '..\kicad-blood.exe' }
 # Separate .NET regex lexer for independent counts, including quoted parentheses.
 $lexer = [regex]'(?s)\G(?:[\s\uFEFF]+|[;#][^\r\n]*|(?<open>\()|(?<close>\))|(?<quoted>"(?:[^"\\]|\\.)*")|(?<atom>[^\s()"]+))'
 foreach ($file in $files) {
