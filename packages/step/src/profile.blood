@@ -1,0 +1,124 @@
+namespace step
+
+@derive(Copy)
+priv struct XY { x: f64, y: f64 }
+
+@derive(Copy)
+priv struct ArcData { center: XY, radius: f64, clockwise: bool }
+
+priv struct Segment { start: XY, end: XY, arc: Option<ArcData> = .None }
+
+// Subtract before converting, preserving local detail even with a large datum.
+// Opposite signs can overflow signed subtraction, but cannot cancel.
+priv fn distance(value: i64, origin: i64) -> f64 {
+    if (value < 0) == (origin < 0) { (value - origin).to_f64() / 1000000.0 }
+    else { (value.to_f64() - origin.to_f64()) / 1000000.0 }
+}
+
+priv fn xy(point: StepPoint, origin: StepPosition) -> XY {
+    XY { x: distance(point.x, origin.x), y: distance(point.y, origin.y) }
+}
+
+priv fn line(start: XY, end: XY) -> Segment { Segment { start, end } }
+
+priv fn circular(start: XY, end: XY, center: XY, radius: f64, clockwise: bool) -> Segment {
+    Segment { start, end, arc: .Some(ArcData { center, radius, clockwise }) }
+}
+
+priv fn disk(center: XY, diameter: i64, inside: bool) -> Vec<Segment> fails { StepError } {
+    if diameter <= 0 { fail .InvalidDimension }
+    let radius = diameter.to_f64() / 2000000.0
+    let a = XY { x: center.x + radius, y: center.y }
+    let b = XY { x: center.x - radius, y: center.y }
+    [circular(a, b, center, radius, inside), circular(b, a, center, radius, inside)]
+}
+
+priv fn component_profile(shape: StepGeometry) -> (Vec<Segment>, i64) fails { StepError } {
+    match shape {
+        .Box { width, depth, height } => {
+            if width <= 0 || depth <= 0 { fail .InvalidDimension }
+            let x = width.to_f64() / 2000000.0
+            let y = depth.to_f64() / 2000000.0
+            let a = XY { x: -x, y: -y }
+            let b = XY { x, y: -y }
+            let c = XY { x, y }
+            let d = XY { x: -x, y }
+            ([line(a, b), line(b, c), line(c, d), line(d, a)], height)
+        }
+        .Cylinder { diameter, height } => (disk(XY { x: 0.0, y: 0.0 }, diameter, false)?, height),
+        .Polygon { points, height } => (profile(polygon(points), StepPosition {}, false)?, height),
+    }
+}
+
+priv fn length(x: f64, y: f64) -> f64 { std.f64.sqrt(x*x + y*y) }
+
+priv fn arc_segment(a: XY, b: XY, center: XY, clockwise: bool) -> Segment fails { StepError } {
+    let ra = length(a.x - center.x, a.y - center.y)
+    let rb = length(b.x - center.x, b.y - center.y)
+    if ra == 0.0 || rb == 0.0 || std.f64.abs(ra - rb) > 0.000001 {
+        fail .InvalidArc
+    }
+    // Project a rounded center onto the perpendicular bisector so the
+    // analytic circle passes through both shared vertices.
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let shift = (rb - ra) * (rb + ra) / (2.0 * (dx*dx + dy*dy))
+    let c = XY { x: center.x + shift*dx, y: center.y + shift*dy }
+    circular(a, b, c, length(a.x - c.x, a.y - c.y), clockwise)
+}
+
+// Twice the signed area of the circular segment between the arc and chord.
+priv fn arc_area(s: Segment, arc: ArcData) -> f64 {
+    let ax = s.start.x - arc.center.x
+    let ay = s.start.y - arc.center.y
+    let bx = s.end.x - arc.center.x
+    let by = s.end.y - arc.center.y
+    let cross = ax*by - ay*bx
+    let angle = std.f64.atan2(cross, ax*bx + ay*by)
+    if arc.clockwise && angle > 0.0 { angle = angle - std.f64.TAU }
+    if !arc.clockwise && angle < 0.0 { angle = angle + std.f64.TAU }
+    angle * arc.radius * arc.radius - cross
+}
+
+priv fn profile(edges: [StepOutlineEdge], origin: StepPosition, inside: bool) -> Vec<Segment> fails { StepError } {
+    if edges.len() < 2 { fail .DegenerateLoop }
+    let segments = Vec.with_capacity<Segment>(edges.len())
+    let first = StepPoint { x: 0, y: 0 }
+    let previous = first
+    let area = 0.0
+    for edge in edges {
+        let (start, end) = match edge {
+            .Line { start, end } => (start, end),
+            .Arc { start, end, .. } => (start, end),
+        }
+        if segments.is_empty() { first = start }
+        else if start != previous { fail .OpenLoop }
+        previous = end
+        let a = xy(start, origin)
+        let b = xy(end, origin)
+        if a.x == b.x && a.y == b.y { fail .DegenerateLoop }
+        let s = match edge {
+            .Line { .. } => line(a, b),
+            .Arc { center, clockwise, .. } => arc_segment(a, b, xy(center, origin), clockwise)?,
+        }
+        let anchor = xy(first, origin)
+        area = area + (a.x - anchor.x)*(b.y - anchor.y) - (a.y - anchor.y)*(b.x - anchor.x)
+        if s.arc is .Some(arc) { area = area + arc_area(s, arc) }
+        segments.push(s)
+    }
+    if previous != first { fail .OpenLoop }
+    if area == 0.0 { fail .DegenerateLoop }
+    // Material lies on the left when traversing the top of any boundary.
+    if (area < 0.0) != inside {
+        segments.reverse()
+        for s in mut segments {
+            let a = s.start
+            s.start = s.end
+            s.end = a
+            if s.arc is .Some(arc) {
+                s.arc = .Some(ArcData { clockwise: !arc.clockwise, ..arc })
+            }
+        }
+    }
+    segments
+}

@@ -1,0 +1,97 @@
+namespace step
+
+/// Right-handed coordinates. All lengths and positions are in nanometers.
+@derive(Copy, Eq)
+pub struct StepPoint { pub x: i64, pub y: i64 }
+
+@derive(Copy)
+pub struct StepPosition { pub x: i64 = 0, pub y: i64 = 0, pub z: i64 = 0 }
+
+/// Apply rotations about fixed X, then Y, then Z, in degrees.
+@derive(Copy)
+pub struct StepRotation { pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0 }
+
+@derive(Copy)
+pub struct StepColor { pub r: u8, pub g: u8, pub b: u8 }
+
+/// Edges must connect end to start, including the last and first. Either
+/// winding is accepted. Use two semicircles for a full circle.
+@derive(Copy)
+pub enum StepOutlineEdge {
+    Line { start: StepPoint, end: StepPoint },
+    Arc { start: StepPoint, end: StepPoint, center: StepPoint, clockwise: bool },
+}
+
+pub struct StepCutout { pub edges: Vec<StepOutlineEdge> }
+
+@derive(Copy)
+pub struct StepHole {
+    pub center: StepPoint,
+    pub diameter: i64,
+    pub plated: bool = true,
+}
+
+/// Box and cylinder origins are bottom centers. Polygon points are local
+/// to the bottom plane. The closing segment is implicit.
+pub enum StepGeometry {
+    Box { width: i64, depth: i64, height: i64 },
+    Cylinder { diameter: i64, height: i64 },
+    Polygon { points: Vec<StepPoint>, height: i64 },
+}
+
+pub struct StepComponentBody {
+    pub name: str,
+    pub geometry: StepGeometry,
+    pub position: StepPosition,
+    pub rotation: StepRotation = StepRotation {},
+    pub color: StepColor = StepColor { r: 42, g: 42, b: 42 },
+}
+
+/// Optional printed regions on either board surface, retained in board-only mode.
+@derive(Copy)
+pub enum StepLayer { Copper, Silkscreen }
+pub struct StepRegion {
+    pub layer: StepLayer,
+    pub edges: Vec<StepOutlineEdge>,
+    pub thickness: i64,
+    pub bottom: bool = false,
+}
+
+/// Supply simple, nonintersecting loops. Holes and cutouts must be strictly
+/// inside the outer boundary and disjoint. Board spans z = 0 to thickness.
+pub struct StepBoard {
+    pub name: str = "PCB",
+    pub outline: Vec<StepOutlineEdge>,
+    pub cutouts: Vec<StepCutout> = [],
+    pub holes: Vec<StepHole> = [],
+    pub regions: Vec<StepRegion> = [],
+    pub components: Vec<StepComponentBody> = [],
+}
+
+@derive(Copy)
+pub struct StepOptions {
+    pub thickness: i64 = 1600000,
+    pub origin: StepPosition = StepPosition {},
+    pub board_only: bool = false,
+    pub mask: StepColor = StepColor { r: 18, g: 98, b: 56 },
+    pub copper: StepColor = StepColor { r: 184, g: 115, b: 51 },
+    pub silkscreen: StepColor = StepColor { r: 245, g: 245, b: 245 },
+    pub substrate: StepColor = StepColor { r: 174, g: 153, b: 95 },
+}
+
+@derive(Copy)
+pub enum StepError { InvalidDimension, OpenLoop, DegenerateLoop, InvalidArc, InvalidRotation }
+
+/// Construct a closed outline from consecutive vertices without repeating the first.
+pub fn polygon(points: [StepPoint]) -> Vec<StepOutlineEdge> {
+    let edges = Vec.with_capacity<StepOutlineEdge>(points.len())
+    for i in 0..points.len() {
+        edges.push(.Line { start: points[i], end: points[(i + 1) % points.len()] })
+    }
+    edges
+}
+
+pub fn rectangle(width: i64, depth: i64) -> Vec<StepOutlineEdge> {
+    polygon([StepPoint { x: 0, y: 0 }, StepPoint { x: width, y: 0 },
+             StepPoint { x: width, y: depth }, StepPoint { x: 0, y: depth }])
+}

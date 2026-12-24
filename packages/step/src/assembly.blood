@@ -1,0 +1,89 @@
+namespace step
+
+@derive(Copy)
+priv struct Context { product: u64, definition: u64, geometry: u64, origin: u64 }
+
+priv fn context(mut w: Writer) -> Context {
+    let app = emit(mut w, "APPLICATION_CONTEXT('automotive design')")
+    emit(mut w, "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#$app)")
+    let product = emit(mut w, "PRODUCT_CONTEXT('',#$app,'mechanical')")
+    let definition = emit(mut w, "PRODUCT_DEFINITION_CONTEXT('part definition',#$app,'design')")
+    let mm = emit(mut w, "(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
+    let rad = emit(mut w, "(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($$,.RADIAN.))")
+    let sr = emit(mut w, "(NAMED_UNIT(*) SI_UNIT($$,.STERADIAN.) SOLID_ANGLE_UNIT())")
+    let tol = emit(mut w, "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-7),#$mm,'distance_accuracy_value','')")
+    let geometry = emit(mut w, "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$tol)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#$mm,#$rad,#$sr)) REPRESENTATION_CONTEXT('','3D'))")
+    let origin = horizontal(mut w, XY { x: 0.0, y: 0.0 }, 0.0, true)
+    Context { product, definition, geometry, origin }
+}
+
+@derive(Copy)
+priv struct Part { definition: u64, representation: u64 }
+
+priv fn product(mut w: Writer, ctx: Context, name: str, items: [u64], assembly: bool) -> Part {
+    let label = step_string(name)
+    let id = w.count + 1
+    let part = emit(mut w, "PRODUCT('P$id',$label,'',(#${ctx.product}))")
+    let formation = emit(mut w, "PRODUCT_DEFINITION_FORMATION('','',#$part)")
+    let definition = emit(mut w, "PRODUCT_DEFINITION('design','',#$formation,#${ctx.definition})")
+    let shape = emit(mut w, "PRODUCT_DEFINITION_SHAPE('','',#$definition)")
+    let kind = if assembly { "SHAPE_REPRESENTATION" } else { "ADVANCED_BREP_SHAPE_REPRESENTATION" }
+    let representation = emit(mut w, "$kind($label,${refs(items)},#${ctx.geometry})")
+    emit(mut w, "SHAPE_DEFINITION_REPRESENTATION(#$shape,#$representation)")
+    emit(mut w, "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$$,(#$part))")
+    Part { definition, representation }
+}
+
+priv fn place(mut w: Writer, body: StepComponentBody, origin: StepPosition) -> u64 fails { StepError } {
+    let p = body.position
+    let at = point(mut w, XY { x: distance(p.x, origin.x), y: distance(p.y, origin.y) }, distance(p.z, origin.z))
+    let r = body.rotation
+    if !std.f64.is_finite(r.x) || !std.f64.is_finite(r.y) || !std.f64.is_finite(r.z) { fail .InvalidRotation }
+    let radians = std.f64.PI / 180.0
+    let (sx, cx) = std.f64.sin_cos(r.x * radians)
+    let (sy, cy) = std.f64.sin_cos(r.y * radians)
+    let (sz, cz) = std.f64.sin_cos(r.z * radians)
+    // Columns Z and X of Rz * Ry * Rx define the local frame.
+    let normal = direction(mut w, cz*sy*cx + sz*sx, sz*sy*cx - cz*sx, cy*cx)
+    let reference = direction(mut w, cz*cy, sz*cy, -sy)
+    // Occurrences at coincident placements still have distinct assembly items.
+    emit(mut w, "AXIS2_PLACEMENT_3D('',#$at,#$normal,#$reference)")
+}
+
+priv fn instance(mut w: Writer, ctx: Context, parent: Part, child: Part, placement: u64, name: str) {
+    let label = step_string(name)
+    let occurrence = emit(mut w, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('${child.definition}',$label,'',#${parent.definition},#${child.definition},$label)")
+    let shape = emit(mut w, "PRODUCT_DEFINITION_SHAPE('','',#$occurrence)")
+    let transform = emit(mut w, "ITEM_DEFINED_TRANSFORMATION('','',#${ctx.origin},#$placement)")
+    let relation = emit(mut w, "(REPRESENTATION_RELATIONSHIP('','',#${child.representation},#${parent.representation}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$transform) SHAPE_REPRESENTATION_RELATIONSHIP())")
+    let _ = emit(mut w, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$relation,#$shape)")
+}
+
+/// Deterministic AP214 Part 21 document. The origin is subtracted from the
+/// board and component placements once. Board-only exports omit the assembly.
+pub fn write_step(board: StepBoard, options: StepOptions) -> str fails { StepError } {
+    let w = begin()
+    let ctx = context(mut w)
+    let items = board_solids(mut w, board, options)?
+    items.push(ctx.origin)
+    let pcb = product(mut w, ctx, board.name, items, false)
+    if !options.board_only && !board.components.is_empty() {
+        let placements: Vec<u64> = [ctx.origin]
+        for body in board.components { placements.push(place(mut w, body, options.origin)?) }
+        let parent = product(mut w, ctx, "${board.name} assembly", placements, true)
+        instance(mut w, ctx, parent, pcb, ctx.origin, board.name)
+        for i in 0..board.components.len() {
+            let body: view StepComponentBody = board.components[i]
+            let (segments, height) = component_profile(body.geometry)?
+            let shell = extrusion(0.0, height)?
+            ring(mut w, mut shell, segments, body.color)
+            let model = solid(mut w, move shell, body.name, body.color)
+            let child = product(mut w, ctx, body.name, [ctx.origin, model], false)
+            instance(mut w, ctx, parent, child, placements[i + 1], body.name)
+        }
+    }
+    let styled = refs(w.styles)
+    emit(mut w, "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',${styled},#${ctx.geometry})")
+    w.text.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    w.text
+}

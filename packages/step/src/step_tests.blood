@@ -1,0 +1,204 @@
+namespace step
+
+priv fn pt(x: i64, y: i64) -> StepPoint { StepPoint { x, y } }
+
+priv fn sample_board() -> StepBoard {
+    let a = pt(0, 0)
+    let b = pt(18000000, 0)
+    let c = pt(20000000, 2000000)
+    let d = pt(20000000, 14000000)
+    let e = pt(0, 14000000)
+    StepBoard {
+        name: "Board #99's \\ \u{03b1}",
+        outline: [
+            .Line { start: a, end: b },
+            .Arc { start: b, end: c, center: pt(18000000, 2000000), clockwise: false },
+            .Line { start: c, end: d }, .Line { start: d, end: e }, .Line { start: e, end: a },
+        ],
+        cutouts: [StepCutout { edges: polygon([pt(2000000, 2000000), pt(4000000, 2000000),
+                                                pt(4000000, 6000000), pt(2000000, 6000000)]) }],
+        holes: [StepHole { center: pt(15000000, 8000000), diameter: 3000000 }],
+        components: [
+            StepComponentBody {
+                name: "U1", position: StepPosition { x: 9000000, y: 4000000, z: 1600000 },
+                rotation: StepRotation { z: 90.0 },
+                geometry: .Box { width: 4000000, depth: 2000000, height: 1000000 },
+            },
+            StepComponentBody {
+                name: "C1", position: StepPosition { x: 7000000, y: 10000000 },
+                rotation: StepRotation { x: 180.0 },
+                geometry: .Cylinder { diameter: 2000000, height: 3000000 },
+            },
+            StepComponentBody {
+                name: "J1", position: StepPosition { x: 10000000, y: 10000000, z: 1600000 },
+                rotation: StepRotation { y: -30.0 },
+                geometry: .Polygon { points: [pt(0, 0), pt(0, 2000000), pt(3000000, 0)], height: 2000000 },
+            },
+        ],
+    }
+}
+
+test "box has six closed faces and twelve edges" {
+    let board = StepBoard { outline: rectangle(12000001, 8000000) }
+    let doc = write_step(board, StepOptions { thickness: 1000001 })?
+    let graph = validate(doc, [4], 0)
+    assert count_kind(graph, "PRODUCT") == 1
+    assert count_kind(graph, "ADVANCED_BREP_SHAPE_REPRESENTATION") == 1
+    assert count_kind(graph, "EDGE_CURVE") == 12
+    assert count_kind(graph, "PLANE") == 6
+    assert count_kind(graph, "DIRECTION") == 6
+    assert doc.contains("CARTESIAN_POINT('',(12.000001,8.,1.000001))")
+    assert doc.contains("SI_UNIT(.MILLI.,.METRE.)")
+    assert doc.contains("GEOMETRIC_REPRESENTATION_CONTEXT(3)")
+}
+
+test "assembly preserves three local bodies, transforms and quoted product names" {
+    let board = sample_board()
+    let options = StepOptions { origin: StepPosition { x: 1000000, y: 2000000, z: 100000 } }
+    let doc = write_step(board, options)?
+    let graph = validate(doc, [11, 4, 2, 3], 2)
+    assert count_kind(graph, "PRODUCT") == 5
+    assert count_kind(graph, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 4
+    assert count_kind(graph, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") == 4
+    assert count_kind(graph, "ITEM_DEFINED_TRANSFORMATION") == 4
+    assert count_kind(graph, "ADVANCED_BREP_SHAPE_REPRESENTATION") == 4
+    assert count_kind(graph, "STYLED_ITEM") == 28
+    assert count_kind(graph, "COLOUR_RGB") == 4
+    assert doc.contains("CARTESIAN_POINT('',(8.,2.,1.5))")
+    assert doc.contains("Board #99''s \\\\ \\X2\\03B1\\X0\\")
+    assert doc == write_step(board, options)?
+}
+
+test "board-only export keeps arcs, one drill and one cutout" {
+    let doc = write_step(sample_board(), StepOptions { board_only: true })?
+    let graph = validate(doc, [11], 2)
+    assert count_kind(graph, "PRODUCT") == 1
+    assert count_kind(graph, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") == 0
+    assert count_kind(graph, "CYLINDRICAL_SURFACE") == 2
+    assert count_kind(graph, "CIRCLE") == 4
+    assert count_kind(graph, "FACE_BOUND") == 4
+    assert !doc.contains("'U1'")
+}
+
+test "plated and unplated drills preserve half-nanometer radii" {
+    let board = StepBoard {
+        outline: rectangle(20000000, 10000000),
+        holes: [
+            StepHole { center: pt(4000000, 5000000), diameter: 2000001 },
+            StepHole { center: pt(16000000, 5000000), diameter: 3000000, plated: false },
+        ],
+    }
+    let doc = write_step(board, StepOptions { copper: StepColor { r: 255, g: 0, b: 0 } })?
+    let graph = validate(doc, [8], 2)
+    assert count_kind(graph, "CIRCLE") == 4
+    assert count_kind(graph, "CYLINDRICAL_SURFACE") == 2
+    assert doc.contains(",1.0000005);")
+    assert doc.contains("COLOUR_RGB('',1.,0.,0.)")
+}
+
+test "clockwise profile with a polygonal cutout" {
+    let board = StepBoard {
+        outline: polygon([pt(0, 0), pt(0, 8000000), pt(8000000, 8000000), pt(8000000, 0)]),
+        cutouts: [StepCutout { edges: polygon([pt(1000000, 1000000), pt(1000000, 5000000), pt(3000000, 3000000)]) }],
+    }
+    let graph = validate(write_step(board, StepOptions {})?, [7], 1)
+    assert count_kind(graph, "CIRCLE") == 0
+    assert count_kind(graph, "FACE_OUTER_BOUND") == 9
+}
+
+priv fn notched_board() -> StepBoard {
+    let a = pt(0, 0)
+    let b = pt(10000000, 0)
+    let c = pt(10000000, 10000000)
+    let d = pt(7000000, 10000000)
+    let e = pt(3000000, 10000000)
+    let f = pt(0, 10000000)
+    StepBoard {
+        outline: [
+            .Line { start: a, end: b }, .Line { start: b, end: c }, .Line { start: c, end: d },
+            .Arc { start: d, end: e, center: pt(5000000, 10000000), clockwise: true },
+            .Line { start: e, end: f }, .Line { start: f, end: a },
+        ],
+        regions: [
+            StepRegion { layer: .Silkscreen, thickness: 15000,
+                edges: polygon([pt(1000000, 1000000), pt(3000000, 1000000), pt(3000000, 2000000)]) },
+            StepRegion { layer: .Copper, thickness: 35000, bottom: true,
+                edges: polygon([pt(1000000, 1000000), pt(3000000, 1000000), pt(3000000, 2000000)]) },
+        ],
+    }
+}
+
+test "concave arc and surface regions on both sides" {
+    let options = StepOptions { board_only: true, silkscreen: StepColor { r: 0, g: 255, b: 0 } }
+    let doc = write_step(notched_board(), options)?
+    let graph = validate(doc, [6, 3, 3], 0)
+    assert count_kind(graph, "ADVANCED_BREP_SHAPE_REPRESENTATION") == 1
+    assert count_kind(graph, "CYLINDRICAL_SURFACE") == 1
+    assert doc.contains("COLOUR_RGB('',0.,1.,0.)")
+    assert doc.contains("CARTESIAN_POINT('',(1.,1.,-0.035))")
+    assert doc.contains("CARTESIAN_POINT('',(1.,1.,1.615))")
+}
+
+priv fn major_arc() -> StepBoard {
+    let a = pt(0, 5000000)
+    let b = pt(5000000, 0)
+    StepBoard { outline: [
+        .Arc { start: b, end: a, center: pt(0, 0), clockwise: true },
+        .Line { start: a, end: b },
+    ] }
+}
+
+test "clockwise major arc uses circular area to select winding" {
+    let graph = validate(write_step(major_arc(), StepOptions {})?, [2], 0)
+    assert count_kind(graph, "CIRCLE") == 2
+    for entity in graph {
+        if entity.kind == "ADVANCED_FACE" { assert !entity.reversed }
+    }
+}
+
+test "local detail survives a large common origin" {
+    let x = 9007199254740993i64
+    let board = StepBoard {
+        outline: polygon([pt(x, 0), pt(x + 1000001, 0), pt(x + 1000001, 2000000)]),
+    }
+    let doc = write_step(board, StepOptions { origin: StepPosition { x } })?
+    assert doc.contains("CARTESIAN_POINT('',(1.000001,0.,0.))")
+    let _ = validate(doc, [3], 0)
+}
+
+test "invalid dimensions, breaks and incompatible radii fail before serialization" {
+    let board = StepBoard { outline: rectangle(10000000, 10000000) }
+    assert (try write_step(board, StepOptions { thickness: 0 })).is_err()
+    board.holes.push(StepHole { center: pt(1000000, 1000000), diameter: -1 })
+    assert (try write_step(board, StepOptions {})).is_err()
+    board.holes.clear()
+    let _ = board.outline.pop()?
+    assert (try write_step(board, StepOptions {})).is_err()
+    board.outline = [
+        .Arc { start: pt(0, 0), end: pt(2000000, 0), center: pt(0, 1000000), clockwise: true },
+        .Line { start: pt(2000000, 0), end: pt(0, 0) },
+    ]
+    assert (try write_step(board, StepOptions {})).is_err()
+    board.outline = polygon([pt(0, 0), pt(1, 1), pt(2, 2)])
+    assert (try write_step(board, StepOptions {})).is_err()
+}
+
+test "drill grid reuses styles without merging topology" {
+    let board = StepBoard { outline: rectangle(18000000, 18000000) }
+    for x in 1u64..9 {
+        for y in 1u64..9 {
+            board.holes.push(StepHole { center: pt(x.to_i64()*2000000, y.to_i64()*2000000), diameter: 800000 })
+        }
+    }
+    let graph = validate(write_step(board, StepOptions {})?, [132], 64)
+    assert count_kind(graph, "CYLINDRICAL_SURFACE") == 64
+    assert count_kind(graph, "PRESENTATION_STYLE_ASSIGNMENT") == 3
+    assert count_kind(graph, "STYLED_ITEM") == 134
+}
+
+test "invalid component fails only when included" {
+    let board = sample_board()
+    board.components[0].rotation.z = std.f64.NAN
+    assert (try write_step(board, StepOptions {})).is_err()
+    let _ = validate(write_step(board, StepOptions { board_only: true })?, [11], 2)
+}

@@ -1,0 +1,125 @@
+namespace step
+
+// Only immutable geometry and presentation resources are interned. Topology,
+// occurrences and products need independent identities even for identical parts.
+priv struct Writer {
+    text: str,
+    count: u64 = 0,
+    shared: Map<str, u64> = Map.new<str, u64>(),
+    styles: Vec<u64> = [],
+    palette: Map<u64, u64> = Map.new<u64, u64>(),
+}
+
+priv fn begin() -> Writer {
+    let text = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('PCB assembly'),'2;1');\n"
+    text.push("FILE_NAME('board.step','1970-01-01T00:00:00',(''),(''),'kicad-blood','kicad-blood','');\n")
+    text.push("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n")
+    Writer { text }
+}
+
+priv fn emit(mut w: Writer, body: str) -> u64 {
+    w.count = w.count + 1
+    w.text.push("#")
+    std.text.push_u64(mut w.text, w.count)
+    w.text.push(" = ")
+    w.text.push(body)
+    w.text.push(";\n")
+    w.count
+}
+
+priv fn intern(mut w: Writer, move body: str) -> u64 {
+    if w.shared.lookup(body) is .Some(id) { return id }
+    let id = emit(mut w, body)
+    w.shared.insert(move body, id)
+    id
+}
+
+priv fn refs(ids: [u64]) -> str {
+    let s = "("
+    for id in ids {
+        if s.len() > 1 { s.push(",") }
+        s.push("#")
+        std.text.push_u64(mut s, id)
+    }
+    s.push(")")
+    s
+}
+
+priv fn flag(value: bool) -> str { if value { ".T." } else { ".F." } }
+
+priv fn step_string(value: str) -> str {
+    let s = "'"
+    for c in value.chars() {
+        if c == 39 { s.push("''") }
+        else if c == 92 { s.push("\\\\") }
+        else if c >= 32 && c <= 126 { s.push(std.text.from_scalar(c)) }
+        else {
+            if c <= 65535 {
+                s.push("\\X2\\")
+                std.text.push_hex_u64_upper(mut s, c.to_u64(), 4)
+            } else {
+                s.push("\\X4\\")
+                std.text.push_hex_u64_upper(mut s, c.to_u64(), 8)
+            }
+            s.push("\\X0\\")
+        }
+    }
+    s.push("'")
+    s
+}
+
+priv fn decimal(value: f64, places: u8) -> str requires places <= 18 {
+    if std.f64.abs(value) < 0.0000000000000005 { return "0." }
+    let s = ""
+    std.text.push_f64_trimmed(mut s, value, places)
+    if !s.contains(".") { s.push(".") }
+    s
+}
+
+priv fn real(value: f64) -> str { decimal(value, 15) }
+
+// One picometer resolution keeps half-nanometer radii and projected arc
+// centers, without exposing binary roundoff in ordinary PCB coordinates.
+priv fn mm(value: f64) -> str { decimal(value, 9) }
+
+priv fn point(mut w: Writer, p: XY, z: f64) -> u64 {
+    intern(mut w, "CARTESIAN_POINT('',(${mm(p.x)},${mm(p.y)},${mm(z)}))")
+}
+
+priv fn direction(mut w: Writer, x: f64, y: f64, z: f64) -> u64 {
+    intern(mut w, "DIRECTION('',(${real(x)},${real(y)},${real(z)}))")
+}
+
+priv fn axis(mut w: Writer, at: u64, normal: u64, reference: u64) -> u64 {
+    intern(mut w, "AXIS2_PLACEMENT_3D('',#$at,#$normal,#$reference)")
+}
+
+priv fn horizontal(mut w: Writer, p: XY, z: f64, up: bool) -> u64 {
+    let at = point(mut w, p, z)
+    let normal = direction(mut w, 0.0, 0.0, if up { 1.0 } else { -1.0 })
+    let reference = direction(mut w, 1.0, 0.0, 0.0)
+    axis(mut w, at, normal, reference)
+}
+
+priv fn style_for(mut w: Writer, color: StepColor) -> u64 {
+    let key = color.r.to_u64()*65536 + color.g.to_u64()*256 + color.b.to_u64()
+    if w.palette.lookup(key) is .Some(style) { return style }
+    let r = real(color.r.to_f64() / 255.0)
+    let g = real(color.g.to_f64() / 255.0)
+    let b = real(color.b.to_f64() / 255.0)
+    let rgb = intern(mut w, "COLOUR_RGB('',$r,$g,$b)")
+    let fill = intern(mut w, "FILL_AREA_STYLE_COLOUR('',#$rgb)")
+    let area = intern(mut w, "FILL_AREA_STYLE('',(#$fill))")
+    let surface = intern(mut w, "SURFACE_STYLE_FILL_AREA(#$area)")
+    let side = intern(mut w, "SURFACE_SIDE_STYLE('',(#$surface))")
+    let usage = intern(mut w, "SURFACE_STYLE_USAGE(.BOTH.,#$side)")
+    let style = intern(mut w, "PRESENTATION_STYLE_ASSIGNMENT((#$usage))")
+    w.palette.insert(key, style)
+    style
+}
+
+priv fn paint(mut w: Writer, item: u64, color: StepColor) {
+    let style = style_for(mut w, color)
+    let styled = emit(mut w, "STYLED_ITEM('',(#$style),#$item)")
+    w.styles.push(styled)
+}

@@ -1,0 +1,161 @@
+namespace step
+
+// Parser for the deterministic one-record-per-line subset written here.
+// IDs are dense in serialization order, so index 0 is an invalid sentinel.
+priv struct Entity { kind: str, links: Vec<u64> = [], reversed: bool = false }
+
+priv fn number(s: str) -> u64 {
+    let n = std.num.parse_u64(s) ?? 0
+    assert n > 0
+    n
+}
+
+priv fn parse_entity(body: str) -> Entity {
+    assert body.ends_with(");")
+    let cut = body.find("(") ?? body.len()
+    assert cut < body.len()
+    let kind = if cut == 0 { "COMPLEX" } else { body[0..cut].clone() }
+    let links: Vec<u64> = []
+    let quoted = false
+    let depth = 0i64
+    let i = cut
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 39 { quoted = !quoted }
+        else if !quoted {
+            if b == 40 { depth = depth + 1 }
+            if b == 41 { depth = depth - 1 }
+            assert depth >= 0
+            if b == 35 {
+                let start = i + 1
+                let end = start
+                while end < body.len() && body.byte(end) >= 48 && body.byte(end) <= 57 {
+                    end = end + 1
+                }
+                links.push(number(body[start..end]))
+                i = end - 1
+            }
+        }
+        i = i + 1
+    }
+    assert !quoted && depth == 0
+    Entity { kind, links, reversed: body.ends_with(",.F.);") }
+}
+
+priv fn parse_step(doc: str) -> Vec<Entity> {
+    assert doc.starts_with("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(")
+    assert doc.ends_with("ENDSEC;\nEND-ISO-10303-21;\n")
+    let rows = doc.lines()
+    assert rows.len() >= 10
+    assert rows[3].starts_with("FILE_NAME(")
+    assert rows[4] == "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));"
+    assert rows[5] == "ENDSEC;" && rows[6] == "DATA;"
+    let graph: Vec<Entity> = [Entity { kind: "INVALID" }]
+    let seen = Set.new<u64>()
+    for row in rows.view_of()[7..rows.len() - 2] {
+        assert row.starts_with("#")
+        let eq = row.find(" = ") ?? row.len()
+        assert eq < row.len()
+        let id = number(row[1..eq])
+        assert seen.insert(id)
+        assert id == graph.len()
+        graph.push(parse_entity(row[eq + 3..row.len()]))
+    }
+    for entity in graph {
+        for link in entity.links { assert seen.contains(link) }
+    }
+    graph
+}
+
+priv fn count_kind(graph: [Entity], kind: str) -> u64 {
+    let total = 0u64
+    for entity in graph { if entity.kind == kind { total = total + 1 } }
+    total
+}
+
+priv struct Incidence {
+    forward: Set<u64> = Set.new<u64>(),
+    reverse: Set<u64> = Set.new<u64>(),
+    vertices: Set<u64> = Set.new<u64>(),
+}
+
+priv fn check_wire(graph: [Entity], id: u64, mut uses: Incidence) {
+    let wire: view Entity = graph[id]
+    assert wire.kind == "EDGE_LOOP" && wire.links.len() >= 2
+    let first = 0u64
+    let previous = 0u64
+    for ref_id in wire.links {
+        let use_edge: view Entity = graph[ref_id]
+        assert use_edge.kind == "ORIENTED_EDGE" && use_edge.links.len() == 1
+        let curve = use_edge.links[0]
+        let edge: view Entity = graph[curve]
+        assert edge.kind == "EDGE_CURVE" && edge.links.len() == 3
+        let a = edge.links[0]
+        let b = edge.links[1]
+        assert a != b && graph[a].kind == "VERTEX_POINT" && graph[b].kind == "VERTEX_POINT"
+        if use_edge.reversed {
+            assert uses.reverse.insert(curve)
+            a = edge.links[1]
+            b = edge.links[0]
+        } else { assert uses.forward.insert(curve) }
+        let _ = uses.vertices.insert(a)
+        if first == 0 { first = a } else { assert previous == a }
+        previous = b
+    }
+    assert previous == first
+}
+
+priv fn check_shell(graph: [Entity], shell: Entity, segments: u64, openings: u64) {
+    assert shell.links.len() == segments + 2
+    let uses = Incidence {}
+    let faces = Set.new<u64>()
+    let inner = 0u64
+    for id in shell.links {
+        assert faces.insert(id)
+        let f: view Entity = graph[id]
+        assert f.kind == "ADVANCED_FACE" && f.links.len() >= 2
+        let last = f.links.len() - 1
+        let surface: view Entity = graph[f.links[last]]
+        assert surface.kind == "PLANE" || surface.kind == "CYLINDRICAL_SURFACE"
+        if last > 1 { assert last == openings + 1 }
+        for i in 0..last {
+            let boundary: view Entity = graph[f.links[i]]
+            if i == 0 { assert boundary.kind == "FACE_OUTER_BOUND" }
+            else {
+                assert boundary.kind == "FACE_BOUND"
+                inner = inner + 1
+            }
+            assert boundary.links.len() == 1 && !boundary.reversed
+            check_wire(graph, boundary.links[0], mut uses)
+        }
+    }
+    assert inner == 2 * openings
+    assert uses.vertices.len() == 2 * segments
+    assert uses.forward.len() == 3 * segments
+    assert uses.reverse.len() == uses.forward.len()
+    for edge in uses.forward.items_view() { assert uses.reverse.contains(edge) }
+}
+
+priv fn validate(doc: str, segments: [u64], openings: u64) -> Vec<Entity> {
+    let graph = parse_step(doc)
+    let index = 0u64
+    let total = 0u64
+    for entity in graph {
+        if entity.kind == "MANIFOLD_SOLID_BREP" {
+            assert entity.links.len() == 1 && index < segments.len()
+            let shell: view Entity = graph[entity.links[0]]
+            assert shell.kind == "CLOSED_SHELL"
+            check_shell(graph, shell, segments[index], if index == 0 { openings } else { 0 })
+            total = total + segments[index]
+            index = index + 1
+        }
+    }
+    assert index == segments.len()
+    assert count_kind(graph, "CLOSED_SHELL") == index
+    assert count_kind(graph, "ADVANCED_FACE") == total + 2 * index
+    assert count_kind(graph, "EDGE_CURVE") == 3 * total
+    assert count_kind(graph, "ORIENTED_EDGE") == 6 * total
+    assert count_kind(graph, "VERTEX_POINT") == 2 * total
+    assert count_kind(graph, "FACE_BOUND") == 2 * openings
+    graph
+}

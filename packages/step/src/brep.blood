@@ -1,0 +1,146 @@
+namespace step
+
+@derive(Copy)
+priv struct Column {
+    low: u64, high: u64, vertical: u64, base: u64, top: u64,
+}
+
+priv struct Shell {
+    low: f64, high: f64,
+    bottom_bounds: Vec<u64> = [],
+    top_bounds: Vec<u64> = [],
+    faces: Vec<u64> = [],
+}
+
+priv fn extrusion(z: f64, thickness: i64) -> Shell fails { StepError } {
+    if thickness <= 0 { fail .InvalidDimension }
+    Shell { low: z, high: z + thickness.to_f64() / 1000000.0 }
+}
+
+priv fn straight(mut w: Writer, at: u64, dir: u64) -> u64 {
+    let vector = intern(mut w, "VECTOR('',#$dir,1.)")
+    intern(mut w, "LINE('',#$at,#$vector)")
+}
+
+priv fn edge_curve(mut w: Writer, a: u64, b: u64, curve: u64, forward: bool) -> u64 {
+    emit(mut w, "EDGE_CURVE('',#$a,#$b,#$curve,${flag(forward)})")
+}
+
+priv fn column(mut w: Writer, p: XY, shell: Shell) -> Column {
+    let base = point(mut w, p, shell.low)
+    let top = point(mut w, p, shell.high)
+    let low = emit(mut w, "VERTEX_POINT('',#$base)")
+    let high = emit(mut w, "VERTEX_POINT('',#$top)")
+    let up = direction(mut w, 0.0, 0.0, 1.0)
+    let curve = straight(mut w, base, up)
+    let vertical = edge_curve(mut w, low, high, curve, true)
+    Column { low, high, vertical, base, top }
+}
+
+priv fn oriented(mut w: Writer, edge: u64, forward: bool) -> u64 {
+    emit(mut w, "ORIENTED_EDGE('',*,*,#$edge,${flag(forward)})")
+}
+
+priv fn bound(mut w: Writer, edges: [u64], inner: bool) -> u64 {
+    let wire = emit(mut w, "EDGE_LOOP('',${refs(edges)})")
+    let kind = if inner { "FACE_BOUND" } else { "FACE_OUTER_BOUND" }
+    emit(mut w, "$kind('',#$wire,.T.)")
+}
+
+priv fn face(mut w: Writer, bounds: [u64], surface: u64, forward: bool, color: StepColor) -> u64 {
+    let id = emit(mut w, "ADVANCED_FACE('',${refs(bounds)},#$surface,${flag(forward)})")
+    paint(mut w, id, color)
+    id
+}
+
+@derive(Copy)
+priv struct Wall { lower: u64, upper: u64, surface: u64, forward: bool }
+
+priv fn wall(mut w: Writer, shell: Shell, s: Segment, a: Column, b: Column) -> Wall {
+    if s.arc is .Some(arc) {
+        let base = horizontal(mut w, arc.center, shell.low, true)
+        let top = horizontal(mut w, arc.center, shell.high, true)
+        let radius = mm(arc.radius)
+        let first = intern(mut w, "CIRCLE('',#$base,$radius)")
+        let second = intern(mut w, "CIRCLE('',#$top,$radius)")
+        let surface = intern(mut w, "CYLINDRICAL_SURFACE('',#$base,$radius)")
+        let forward = !arc.clockwise
+        let lower = edge_curve(mut w, a.low, b.low, first, forward)
+        let upper = edge_curve(mut w, a.high, b.high, second, forward)
+        return Wall { lower, upper, surface, forward }
+    }
+    let dx = s.end.x - s.start.x
+    let dy = s.end.y - s.start.y
+    let magnitude = length(dx, dy)
+    let tangent = direction(mut w, dx / magnitude, dy / magnitude, 0.0)
+    let normal = direction(mut w, dy / magnitude, -dx / magnitude, 0.0)
+    let placement = axis(mut w, a.base, normal, tangent)
+    let surface = intern(mut w, "PLANE('',#$placement)")
+    let first = straight(mut w, a.base, tangent)
+    let second = straight(mut w, a.top, tangent)
+    let lower = edge_curve(mut w, a.low, b.low, first, true)
+    let upper = edge_curve(mut w, a.high, b.high, second, true)
+    Wall { lower, upper, surface, forward: true }
+}
+
+// A ring of n segments adds 2n vertices, 3n edges, n walls and one wire
+// to each cap. Never share topological IDs between distinct solids.
+priv fn ring(mut w: Writer, mut shell: Shell, segments: [Segment], color: StepColor) {
+    let columns = Vec.with_capacity<Column>(segments.len())
+    for s in segments { columns.push(column(mut w, s.start, shell)) }
+    let bottom = Vec.with_capacity<u64>(segments.len())
+    let top = Vec.with_capacity<u64>(segments.len())
+    for i in 0..segments.len() {
+        let a = columns[i]
+        let b = columns[(i + 1) % columns.len()]
+        let side = wall(mut w, shell, segments[i], a, b)
+        let edges = [oriented(mut w, side.lower, true), oriented(mut w, b.vertical, true),
+                     oriented(mut w, side.upper, false), oriented(mut w, a.vertical, false)]
+        let outer = bound(mut w, edges, false)
+        shell.faces.push(face(mut w, [outer], side.surface, side.forward, color))
+        bottom.push(oriented(mut w, side.lower, false))
+        top.push(oriented(mut w, side.upper, true))
+    }
+    bottom.reverse()
+    let inner = !shell.top_bounds.is_empty()
+    shell.bottom_bounds.push(bound(mut w, bottom, inner))
+    shell.top_bounds.push(bound(mut w, top, inner))
+}
+
+priv fn cap(mut w: Writer, bounds: [u64], z: f64, up: bool, color: StepColor) -> u64 {
+    let placement = horizontal(mut w, XY { x: 0.0, y: 0.0 }, z, up)
+    let plane = intern(mut w, "PLANE('',#$placement)")
+    face(mut w, bounds, plane, true, color)
+}
+
+priv fn solid(mut w: Writer, move shell: Shell, name: str, color: StepColor) -> u64 {
+    let bottom = cap(mut w, shell.bottom_bounds, shell.low, false, color)
+    let top = cap(mut w, shell.top_bounds, shell.high, true, color)
+    shell.faces.push(bottom)
+    shell.faces.push(top)
+    let closed = emit(mut w, "CLOSED_SHELL('',${refs(shell.faces)})")
+    emit(mut w, "MANIFOLD_SOLID_BREP(${step_string(name)},#$closed)")
+}
+
+priv fn board_solids(mut w: Writer, board: StepBoard, options: StepOptions) -> Vec<u64> fails { StepError } {
+    let origin = options.origin
+    let z = distance(0, origin.z)
+    let shell = extrusion(z, options.thickness)?
+    ring(mut w, mut shell, profile(board.outline, origin, false)?, options.substrate)
+    for cut in board.cutouts {
+        ring(mut w, mut shell, profile(cut.edges, origin, true)?, options.substrate)
+    }
+    for hole in board.holes {
+        let color = if hole.plated { options.copper } else { options.substrate }
+        ring(mut w, mut shell, disk(xy(hole.center, origin), hole.diameter, true)?, color)
+    }
+    let solids = [solid(mut w, move shell, board.name, options.mask)]
+    for patch in board.regions {
+        let base = if patch.bottom { distance(0, patch.thickness) } else { distance(options.thickness, 0) }
+        let layer = extrusion(z + base, patch.thickness)?
+        let color = match patch.layer { .Copper => options.copper, .Silkscreen => options.silkscreen }
+        ring(mut w, mut layer, profile(patch.edges, origin, false)?, color)
+        solids.push(solid(mut w, move layer, "", color))
+    }
+    solids
+}
