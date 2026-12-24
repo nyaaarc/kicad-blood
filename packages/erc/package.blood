@@ -1,0 +1,4 @@
+Package {
+    name: "erc"
+    deps: [Dep { name: "geom" }]
+}

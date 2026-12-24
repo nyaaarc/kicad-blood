@@ -1,0 +1,52 @@
+namespace erc
+
+fn symbol(id: str, reference: str, unit: u64, n: u64) -> Symbol {
+    Symbol { item: item(id, 0, 0), reference: reference.clone(), unit, unit_count: n }
+}
+
+test "duplicate references span sheets, unannotated symbols do not conflict" {
+    let a = sheet()
+    a.symbols = [symbol("r1", "R1", 1, 1), symbol("r?", "R?", 1, 1)]
+    let b = Sheet { path: "/B", uuid_path: "/root/b", symbols: [
+        symbol("r2", "R1", 1, 1), symbol("rx", "R?", 1, 1), symbol("u", "U?A", 1, 1),
+    ] }
+    let r = check(ErcSchematic { sheets: [move a, move b] }, ErcOptions {})
+    assert count(r, "duplicate_reference") == 1
+    assert count(r, "unannotated") == 3
+    assert r.sheets[1].violations[0].items[1].uuid == "r1"
+}
+
+test "legitimate multi-unit parts across sheets, missing units, duplicate and invalid numbers" {
+    let a = sheet()
+    a.symbols = [symbol("a", "U1", 2, 2)]
+    let b = Sheet { path: "/B", uuid_path: "/root/b", symbols: [symbol("b", "U1", 1, 2)] }
+    let sch = ErcSchematic { sheets: [move a, move b] }
+    let clean = check(sch, ErcOptions {})
+    assert clean.errors == 0 && clean.warnings == 0
+    sch.sheets[1].symbols[0].unit = 2
+    let repeated = check(sch, ErcOptions {})
+    assert count(repeated, "missing_unit") == 2
+    assert repeated.errors == 1 && repeated.warnings == 1
+    sch.sheets[1].symbols[0].unit = 0
+    assert count(check(sch, ErcOptions {}), "missing_unit") == 2
+    sch.sheets[1].symbols[0].lib_id = "other"
+    assert count(check(sch, ErcOptions {}), "duplicate_reference") == 1
+    sch.sheets[1].symbols.clear()
+    assert count(check(sch, ErcOptions {}), "missing_unit") == 1
+}
+
+test "optional footprint policy respects on-board DNP and power flags" {
+    let s = sheet()
+    s.symbols = [symbol("a", "U1", 1, 1), symbol("b", "U2", 1, 1), symbol("c", "U3", 1, 1),
+                 symbol("d", "U4", 1, 1), symbol("e", "U5", 1, 1)]
+    s.symbols[0].footprint = "  "
+    s.symbols[1].on_board = false
+    s.symbols[2].dnp = true
+    s.symbols[3].power = true
+    s.symbols[4].footprint = "Device:SO8"
+    let sch = ErcSchematic { sheets: [move s] }
+    assert count(check(sch, ErcOptions {}), "footprint_link_issues") == 0
+    let r = check(sch, ErcOptions { check_footprints: true })
+    assert r.errors == 0 && r.warnings == 1
+    assert r.sheets[0].violations[0].items[0].uuid == "a"
+}

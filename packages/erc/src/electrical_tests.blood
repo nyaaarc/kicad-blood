@@ -1,0 +1,124 @@
+namespace erc
+
+fn item(id: str, x: i64, y: i64) -> Item {
+    Item { uuid: id.clone(), description: "Item $id", pos: geom.Pt { x: x * 1270000, y: y * 1270000 } }
+}
+
+fn pin(id: str, kind: PinType, x: i64, y: i64) -> Pin {
+    Pin { item: item(id, x, y), kind }
+}
+
+fn wire(id: str, x: i64, y: i64, ex: i64, ey: i64) -> Wire {
+    Wire { item: item(id, x, y), end: item("", ex, ey).pos }
+}
+
+fn sheet() -> Sheet { Sheet { path: "/", uuid_path: "/root" } }
+
+fn run_sheet(move s: Sheet) -> ErcReport { check(ErcSchematic { sheets: [move s] }, ErcOptions {}) }
+
+fn count(r: ErcReport, rule: str) -> u64 {
+    let n = 0u64
+    for s in r.sheets {
+        for v in s.violations {
+            if v.rule == rule && !v.excluded { n += 1 }
+        }
+    }
+    n
+}
+
+fn types() -> Vec<PinType> {
+    [.Input, .Output, .Bidirectional, .TriState, .Passive, .Free, .Unspecified,
+     .PowerIn, .PowerOut, .OpenCollector, .OpenEmitter, .Unconnected]
+}
+
+test "all ordered pin pairs agree with the KiCad default map and checker" {
+    let expected: Vec<str> = [
+        "......W....E",
+        ".E.W..W.EEEE",
+        "......W.W.WE",
+        ".W....WWEWWE",
+        "......W....E",
+        "...........E",
+        "WWWWW.WWWWWE",
+        "...W..W....E",
+        ".EWE..W.EEEE",
+        ".E.W..W.E..E",
+        ".EWW..W.E..E",
+        "EEEEEEEEEEEE",
+    ]
+    let kinds = types()
+    for i in 0..kinds.len() {
+        for j in 0..kinds.len() {
+            let cell = expected[i].byte(j)
+            let level = pin_to_pin(kinds[i], kinds[j])
+            assert (level == .Ignore) == (cell == '.')
+            assert (level == .Warning) == (cell == 'W')
+            assert (level == .Error) == (cell == 'E')
+            let s = sheet()
+            s.pins = [pin("a", kinds[i], 0, 0), pin("b", kinds[j], 0, 0)]
+            let r = run_sheet(move s)
+            assert count(r, "pin_to_pin") == (if cell == '.' { 0u64 } else { 1u64 })
+            for v in r.sheets[0].violations {
+                if v.rule == "pin_to_pin" { assert v.severity == level }
+            }
+        }
+    }
+}
+
+test "each driver type is evaluated independently for signal and power" {
+    for k in types() {
+        let s = sheet()
+        s.pins = [pin("in", .Input, 0, 0), pin("s", k, 0, 0),
+                  pin("v", .PowerIn, 1, 0), pin("p", k, 1, 0)]
+        let r = run_sheet(move s)
+        // Input and PowerIn themselves can introduce a second sink class.
+        let signal_ok = k is .Output | .Bidirectional | .TriState | .Passive | .PowerOut |
+                             .OpenCollector | .OpenEmitter
+        let power_ok = k is .Output | .PowerOut
+        assert (count(r, "pin_not_driven") == 0) == signal_ok
+        assert (count(r, "power_pin_not_driven") == 0) == power_ok
+    }
+}
+
+test "PWR_FLAG resolves multiple power inputs across explicit net keys" {
+    let s = sheet()
+    s.pins = [
+        Pin { item: item("a", 0, 0), net: "v", kind: .PowerIn },
+        Pin { item: item("b", 1, 0), net: "v", kind: .PowerIn },
+    ]
+    assert count(run_sheet(s.clone()), "power_pin_not_driven") == 1
+    s.pins.push(Pin { item: item("PWR_FLAG", 2, 0), net: "v", kind: .Unspecified, pwr_flag: true })
+    let r = run_sheet(move s)
+    assert r.errors == 0 && r.warnings == 0
+}
+
+test "matrix override symmetry, precedence and suppression" {
+    let opts = ErcOptions { matrix: [
+        PinConflict { a: .Output, b: .PowerOut, severity: .Warning },
+        PinConflict { a: .PowerOut, b: .Output, severity: .Ignore },
+        PinConflict { a: .Input, b: .Output, severity: .Error },
+    ] }
+    assert opts.conflict(.Output, .PowerOut) == .Ignore
+    assert opts.conflict(.Output, .Input) == .Error
+    let s = sheet()
+    s.pins = [pin("a", .Output, 0, 0), pin("b", .PowerOut, 0, 0), pin("c", .Input, 0, 0)]
+    let sch = ErcSchematic { sheets: [move s] }
+    assert check(sch, opts).errors == 1
+    opts.severities = [RuleSetting { rule: "pin_to_pin", severity: .Warning }]
+    let r = check(sch, opts)
+    assert r.errors == 0 && r.warnings == 1
+    opts.severities.push(RuleSetting { rule: "pin_to_pin", severity: .Ignore })
+    assert check(sch, opts).warnings == 0
+}
+
+test "three outputs produce three distinct pairs and scoped exclusion drops just one" {
+    let s = sheet()
+    s.pins = [pin("a", .Output, 0, 0), pin("b", .Output, 0, 0), pin("c", .Output, 0, 0)]
+    let opts = ErcOptions { exclusions: [
+        Exclusion { uuid_path: "/root", rule: "pin_to_pin", uuid: "a", other_uuid: "b" },
+        Exclusion { uuid_path: "/other", rule: "pin_to_pin", uuid: "c" },
+    ] }
+    let r = check(ErcSchematic { sheets: [move s] }, opts)
+    assert r.errors == 2 && r.excluded == 1
+    assert r.sheets[0].violations.len() == 3
+}

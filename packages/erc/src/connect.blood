@@ -1,0 +1,180 @@
+namespace erc
+
+// Contacts are local to one sheet instance. Union-find joins these by
+// conductor, label, hierarchical port and optional pre-resolved net key.
+@derive(Copy, Eq, Hash)
+struct Location { x: i64, y: i64 }
+
+fn location(p: geom.Pt) -> Location { Location { x: p.x, y: p.y } }
+
+@derive(Copy)
+struct Contact {
+    parent: u64
+    size: u64 = 1
+    touches: u64 = 0
+    marked: bool = false
+    resolved: bool = false
+    wire: bool = false
+}
+
+struct Graph {
+    nodes: Vec<Contact> = []
+    sheets: Vec<Map<Location, u64>> = []
+    names: Map<str, u64> = Map.new<str, u64>()
+}
+
+fn Graph.root(g: Graph, id: u64) -> u64 {
+    let i = id
+    while g.nodes[i].parent != i { i = g.nodes[i].parent }
+    i
+}
+
+fn Graph.join(mut g: Graph, a: u64, b: u64) {
+    let left = g.root(a)
+    let right = g.root(b)
+    if left == right { return }
+    if g.nodes[left].size < g.nodes[right].size {
+        let tmp = left
+        left = right
+        right = tmp
+    }
+    let size = g.nodes[right].size
+    g.nodes[right].parent = left
+    g.nodes[left].size += size
+}
+
+fn Graph.bind_name(mut g: Graph, move key: str, id: u64) {
+    if g.names.lookup(key) is .Some(other) { g.join(id, other) }
+    else { g.names.insert(move key, id) }
+}
+
+fn Graph.add(mut g: Graph, sheet: u64, p: geom.Pt, net: str, marker: bool) -> u64 {
+    let key = location(p)
+    let id = g.sheets[sheet].get(key) ?? g.nodes.len()
+    if id == g.nodes.len() {
+        g.nodes.push(Contact { parent: id })
+        g.sheets[sheet].insert(key, id)
+    }
+    if marker { g.nodes[id].marked = true }
+    else { g.nodes[id].touches += 1 }
+    if !net.is_empty() {
+        g.nodes[id].resolved = true
+        g.bind_name("net/$net", id)
+    }
+    id
+}
+
+// Every queried point was indexed in add_sheet.
+fn Graph.at(g: Graph, sheet: u64, p: geom.Pt) -> u64 {
+    g.sheets[sheet].get(location(p)) ?? g.nodes.len()
+}
+
+fn Graph.net(g: Graph, sheet: u64, p: geom.Pt) -> u64 {
+    g.root(g.at(sheet, p))
+}
+
+fn axis(p: geom.Pt, vertical: bool) -> i64 { if vertical { p.x } else { p.y } }
+
+fn on_segment(seg: geom.Seg, p: geom.Pt) -> bool {
+    if !seg.bounds().contains(p) { return false }
+    if seg.a.x == seg.b.x || seg.a.y == seg.b.y { return true }
+    geom.point_segment_distance2(p, seg).equals_ratio(0, 1)
+}
+
+// Search the matching row or column. Bare wire crossings have no
+// contact at the intersection. A junction or T endpoint creates one.
+fn Graph.trace_wire(mut g: Graph, sheet: u64, seg: geom.Seg, points: Vec<geom.Pt>, vertical: bool) {
+    let a = g.at(sheet, seg.a)
+    let b = g.at(sheet, seg.b)
+    g.join(a, b)
+    g.nodes[a].wire = true
+    g.nodes[b].wire = true
+    let bounds = seg.bounds()
+    let lo = axis(bounds.min, vertical)
+    let hi = axis(bounds.max, vertical)
+    let first = 0u64
+    let last = points.len()
+    while first < last {
+        let mid = first + (last - first) / 2
+        if axis(points[mid], vertical) < lo { first = mid + 1 } else { last = mid }
+    }
+    for i in first..points.len() {
+        let p = points[i]
+        if axis(p, vertical) > hi { break }
+        if p == seg.a || p == seg.b || !on_segment(seg, p) { continue }
+        let id = g.at(sheet, p)
+        g.nodes[id].wire = true
+        // A stray NC marker on a crossing cannot short the two nets.
+        if g.nodes[id].touches != 0 {
+            g.nodes[id].touches += 1
+            g.join(a, id)
+        }
+    }
+}
+
+fn Graph.add_sheet(mut g: Graph, s: Sheet, idx: u64) {
+    g.sheets.push(Map.new<Location, u64>())
+    for pin in s.pins { g.add(idx, pin.item.pos, pin.net, false) }
+    for j in s.junctions { g.add(idx, j.pos, "", false) }
+    for m in s.no_connects { g.add(idx, m.pos, "", true) }
+    for label in s.labels {
+        let id = g.add(idx, label.item.pos, label.net, false)
+        g.bind_name("local/$idx/${label.name}", id)
+        if label.kind == .Global { g.bind_name("global/${label.name}", id) }
+    }
+    for port in s.sheet_pins { g.add(idx, port.item.pos, port.net, false) }
+    for w in s.wires {
+        g.add(idx, w.item.pos, w.net, false)
+        if w.end != w.item.pos { g.add(idx, w.end, "", false) }
+    }
+    if s.wires.is_empty() { return }
+    let points = Vec.new<geom.Pt>()
+    for key in g.sheets[idx].keys_view() { points.push(geom.Pt { x: key.x, y: key.y }) }
+    for vertical in [true, false] {
+        points.sort_by_key { p => axis(p, vertical) }
+        for w in s.wires {
+            if (w.item.pos.x == w.end.x) == vertical {
+                g.trace_wire(idx, geom.Seg { a: w.item.pos, b: w.end }, points, vertical)
+            }
+        }
+    }
+}
+
+fn link_sheets(mut g: Graph, sch: ErcSchematic, opts: ErcOptions, mut r: ErcReport) {
+    let by_path = Map.new<str, u64>()
+    let matched = Set.new<str>()
+    for i in 0..sch.sheets.len() { by_path.insert(sch.sheets[i].uuid_path.clone(), i) }
+    for i in 0..sch.sheets.len() {
+        for port in sch.sheets[i].sheet_pins {
+            let found = false
+            if by_path.lookup(port.child_uuid_path) is .Some(child) {
+                for j in 0..sch.sheets[child].labels.len() {
+                    let label = sch.sheets[child].labels[j]
+                    if label.kind != .Hierarchical || label.name != port.name { continue }
+                    found = true
+                    let id = g.at(child, label.item.pos)
+                    matched.insert("$child/$j")
+                    g.join(g.at(i, port.item.pos), id)
+                    if label.direction != port.direction {
+                        r.emit(opts, i, "hier_label_mismatch", .Error,
+                            "Sheet pin and hierarchical label '${port.name}' have different directions",
+                            [port.item.clone(), label.item.clone()])
+                    }
+                }
+            }
+            if !found {
+                r.emit(opts, i, "hier_label_mismatch", .Error,
+                    "Sheet pin '${port.name}' has no matching hierarchical label", [port.item.clone()])
+            }
+        }
+    }
+    for i in 0..sch.sheets.len() {
+        for j in 0..sch.sheets[i].labels.len() {
+            let label = sch.sheets[i].labels[j]
+            if label.kind == .Hierarchical && !matched.contains("$i/$j") {
+                r.emit(opts, i, "hier_label_mismatch", .Error,
+                    "Hierarchical label '${label.name}' has no matching sheet pin", [label.item.clone()])
+            }
+        }
+    }
+}

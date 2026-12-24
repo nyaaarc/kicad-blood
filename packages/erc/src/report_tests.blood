@@ -1,0 +1,66 @@
+namespace erc
+
+fn meta() -> ReportOptions {
+    ReportOptions { source: "board \"A\".kicad_sch", date: "2026-01-01T00:00:00Z", kicad_version: "9.0.4" }
+}
+
+fn example_report(exclude: bool) -> ErcReport {
+    let id = "0123f423-4b4c-467f-8b7d-43421b82330d"
+    let path = "/64c481bc-ea0a-4f9c-a176-3729f4987c58"
+    let s = Sheet { path: "/", uuid_path: path.clone() }
+    s.pins = [Pin { kind: .Input, item: Item {
+        uuid: id.clone(), description: "Symbol U1 Pin 1 [\"Q\", Input, Line]",
+        pos: geom.Pt { x: -1270000, y: 50001 },
+    } }]
+    let opts = ErcOptions { grid_nm: 0 }
+    if exclude {
+        opts.exclusions.push(Exclusion { rule: "pin_not_connected", uuid_path: move path, uuid: move id })
+    }
+    let other = Sheet { path: "/empty", uuid_path: "/64c481bc-ea0a-4f9c-a176-3729f4987c58/74f1f498-1594-4d18-a0fd-b624cedbd22a" }
+    check(ErcSchematic { sheets: [move s, move other] }, opts)
+}
+
+test "JSON v1 preserves clean sheets, UUIDs, escaped source and exact signed coordinates" {
+    let r = example_report(false)
+    let json = r.json(meta())?
+    let bytes = std.bytes.of_str(json)
+    let obj = std.json.Cursor.new(bytes)
+    assert obj.field("$$schema")?.as_str()? == "https://schemas.kicad.org/erc.v1.json"
+    assert obj.field("source")?.as_str()? == meta().source
+    assert obj.field("date")?.as_str()? == meta().date
+    assert obj.field("kicad_version")?.as_str()? == "9.0.4"
+    assert obj.field("coordinate_units")?.as_str()? == "mm"
+    assert obj.field("included_severities")?.index(1)?.as_str()? == "warning"
+    let sheets = obj.field("sheets")?
+    assert sheets.index(1)?.field("path")?.as_str()? == "/empty"
+    assert sheets.index(0)?.field("uuid_path")?.as_str()? == r.sheets[0].uuid_path
+    let issue = sheets.index(0)?.field("violations")?.index(0)?
+    assert issue.field("type")?.as_str()? == "pin_not_connected"
+    assert issue.field("severity")?.as_str()? == "error"
+    let affected = issue.field("items")?.index(0)?
+    assert affected.field("uuid")?.as_str()? == r.sheets[0].violations[0].items[0].uuid
+    assert affected.field("description")?.as_str()? == r.sheets[0].violations[0].items[0].description
+    assert json.contains("\"x\": -1.27") && json.contains("\"y\": 0.050001")
+    assert json.contains("\"violations\": []")
+}
+
+test "text report headers, sheet order, item positions and total match KiCad rpt" {
+    let r = example_report(false)
+    let expected = "ERC report (2026-01-01T00:00:00Z, Encoding UTF8)\nReport includes: Errors, Warnings\n\n***** Sheet /\n[pin_not_connected]: Pin not connected\n    ; error\n    @(-1.27 mm, 0.05 mm): Symbol U1 Pin 1 [\"Q\", Input, Line]\n\n***** Sheet /empty\n\n ** ERC messages: 1  Errors 1  Warnings 0\n"
+    assert r.rpt(meta()) == expected
+    assert rpt_mm(999999) == "1.00"
+    assert rpt_mm(std.i64.MIN) == "-9223372036854.78"
+}
+
+test "excluded issues are retained, omitted by default, and can be included explicitly" {
+    let r = example_report(true)
+    assert r.errors == 0 && r.excluded == 1 && r.warnings == 0
+    let options = meta()
+    assert !r.json(options)?.contains("pin_not_connected")
+    assert !r.rpt(options).contains("pin_not_connected")
+    options.include_exclusions = true
+    let json = r.json(options)?
+    assert json.contains("\"excluded\": true") && json.contains("\"exclusion\"")
+    assert r.rpt(options).contains("error (excluded)")
+    assert r.rpt(options).contains("ERC messages: 0  Errors 0  Warnings 0")
+}

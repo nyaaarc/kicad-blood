@@ -1,0 +1,133 @@
+namespace erc
+
+/// UUID and connection point in signed nanometres. Description is displayed
+/// verbatim in reports, e.g. "Symbol U1 Pin 3 [VCC, Power input, Line]".
+pub struct Item { uuid: str, pos: geom.Pt, description: str }
+
+/// Optional net keys are *resolved*, globally unique across sheet instances.
+/// An empty key requests inference from physical contacts and labels alone.
+/// PWR_FLAG normally has a PowerOut pin. Set pwr_flag for untyped imports.
+pub struct Pin {
+    item: Item
+    kind: PinType
+    net: str = ""
+    pwr_flag: bool = false
+}
+
+pub struct Wire { item: Item, end: geom.Pt, net: str = "" }
+
+@derive(Copy, Eq)
+pub enum Direction { Input, Output, Bidirectional, TriState, Passive }
+
+@derive(Copy, Eq)
+pub enum LabelKind { Local, Global, Hierarchical }
+
+pub struct Label {
+    item: Item
+    name: str
+    kind: LabelKind = .Local
+    direction: Direction = .Passive
+    net: str = ""
+}
+
+/// child_uuid_path identifies the instance, even for reused sheet files.
+pub struct SheetPin {
+    item: Item
+    child_uuid_path: str
+    name: str
+    direction: Direction = .Passive
+    net: str = ""
+}
+
+/// One record per placed unit. Units are numbered from 1 through unit_count.
+/// Supply a library ID to distinguish unrelated parts sharing a reference.
+pub struct Symbol {
+    item: Item
+    reference: str
+    lib_id: str = ""
+    unit: u64 = 1
+    unit_count: u64 = 1
+    footprint: str = ""
+    on_board: bool = true
+    dnp: bool = false
+    power: bool = false
+}
+
+pub struct Sheet {
+    path: str
+    uuid_path: str
+    pins: Vec<Pin> = []
+    wires: Vec<Wire> = []
+    labels: Vec<Label> = []
+    junctions: Vec<Item> = []
+    no_connects: Vec<Item> = []
+    symbols: Vec<Symbol> = []
+    sheet_pins: Vec<SheetPin> = []
+}
+
+pub struct ErcSchematic { sheets: Vec<Sheet> }
+
+@derive(Copy, Eq)
+pub enum Severity { Ignore, Warning, Error }
+
+pub struct RuleSetting { rule: str, severity: Severity }
+
+/// Scope to a sheet instance and a primary item. Optionally constrain the
+/// second item and position, e.g. one end of a wire or one conflicting pair.
+pub struct Exclusion {
+    rule: str
+    uuid_path: str
+    uuid: str
+    other_uuid: str = ""
+    pos: Option<geom.Pt> = .None
+}
+
+pub struct ErcOptions {
+    grid_nm: i64 = 1270000
+    check_footprints: bool = false
+    matrix: Vec<PinConflict> = []
+    severities: Vec<RuleSetting> = []
+    exclusions: Vec<Exclusion> = []
+}
+
+pub struct Violation {
+    rule: str
+    description: str
+    severity: Severity
+    items: Vec<Item>
+    excluded: bool
+}
+
+pub struct SheetReport { path: str, uuid_path: str, violations: Vec<Violation> = [] }
+
+/// Counts omit exclusions. The sheet list retains them for inspection.
+pub struct ErcReport {
+    sheets: Vec<SheetReport> = []
+    errors: u64 = 0
+    warnings: u64 = 0
+    excluded: u64 = 0
+}
+
+fn excluded_by(e: Exclusion, path: str, rule: str, items: Vec<Item>) -> bool {
+    if e.rule != rule || e.uuid_path != path || e.uuid != items[0].uuid { return false }
+    if e.pos is .Some(p) && p != items[0].pos { return false }
+    e.other_uuid.is_empty() || (items.len() > 1 && e.other_uuid == items[1].uuid)
+}
+
+fn ErcReport.emit(mut r: ErcReport, opts: ErcOptions, sheet: u64, rule: str,
+                  default_level: Severity, move message: str, move items: Vec<Item>) {
+    let severity = default_level
+    for setting in opts.severities {
+        if setting.rule == rule { severity = setting.severity }
+    }
+    if severity == .Ignore { return }
+    let excluded = for e in opts.exclusions {
+        if excluded_by(e, r.sheets[sheet].uuid_path, rule, items) { break true }
+    } else { false }
+    if excluded { r.excluded += 1 }
+    else if severity == .Error { r.errors += 1 }
+    else { r.warnings += 1 }
+    r.sheets[sheet].violations.push(Violation {
+        rule: rule.clone(), description: move message, severity, items: move items, excluded,
+    })
+}

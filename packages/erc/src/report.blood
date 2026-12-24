@@ -1,0 +1,101 @@
+namespace erc
+
+/// The caller supplies a timestamp (ISO 8601) and numeric target version.
+/// Use KiCad UUIDs and absolute UUID paths in the schematic for ERC v1.
+pub struct ReportOptions {
+    source: str
+    date: str
+    kicad_version: str = "9.0.0"
+    include_exclusions: bool = false
+}
+
+fn severity_name(s: Severity) -> str {
+    match s { .Error => "error", .Warning => "warning", .Ignore => "ignore" }
+}
+
+fn write_violation(mut w: std.json.Writer, issue: Violation) fails { std.json.Bad } {
+    w.begin_object()
+    w.field_str("description", issue.description)
+    if issue.excluded { w.field_bool("excluded", true) }
+    w.key("items")
+    w.begin_array()
+    for item in issue.items {
+        w.begin_object()
+        w.field_str("description", item.description)
+        w.key("pos")
+        w.begin_object()
+        w.field_raw("x", geom.format_mm(item.pos.x))?
+        w.field_raw("y", geom.format_mm(item.pos.y))?
+        w.end_object()
+        w.field_str("uuid", item.uuid)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("severity", severity_name(issue.severity))
+    w.field_str("type", issue.rule)
+    w.end_object()
+}
+
+/// Serialize KiCad ERC v1, preserving exact nanometre positions as decimal mm.
+pub fn ErcReport.json(r: ErcReport, opts: ReportOptions) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("$$schema", "https://schemas.kicad.org/erc.v1.json")
+    w.field_str("coordinate_units", "mm")
+    w.field_str("date", opts.date)
+    w.key("included_severities")
+    w.begin_array()
+    w.str("error")
+    w.str("warning")
+    if opts.include_exclusions { w.str("exclusion") }
+    w.end_array()
+    w.field_str("kicad_version", opts.kicad_version)
+    w.key("sheets")
+    w.begin_array()
+    for sheet in r.sheets {
+        w.begin_object()
+        w.field_str("path", sheet.path)
+        w.field_str("uuid_path", sheet.uuid_path)
+        w.key("violations")
+        w.begin_array()
+        for issue in sheet.violations {
+            if !issue.excluded || opts.include_exclusions { write_violation(mut w, issue)? }
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("source", opts.source)
+    w.end_object()
+    let result = std.json.format_pretty_with(std.json.Writer.finish(move w), std.json.PrettyOptions { indent: 4 })?
+    result.push("\n")
+    move result
+}
+
+fn rpt_mm(nm: i64) -> str {
+    let mag = if nm < 0 { 0u64.wrapping_sub(nm.to_u64()) } else { nm.to_u64() }
+    let hundredths = (mag + 5000) / 10000
+    let sign = if nm < 0 && hundredths != 0 { "-" } else { "" }
+    let pad = if hundredths % 100 < 10 { "0" } else { "" }
+    "$sign${hundredths / 100}.$pad${hundredths % 100}"
+}
+
+pub fn ErcReport.rpt(r: ErcReport, opts: ReportOptions) -> str {
+    let result = "ERC report (${opts.date}, Encoding UTF8)\nReport includes: Errors, Warnings"
+    if opts.include_exclusions { result.push(", Exclusions") }
+    result.push("\n")
+    for sheet in r.sheets {
+        result.push("\n***** Sheet ${sheet.path}\n")
+        for issue in sheet.violations {
+            if issue.excluded && !opts.include_exclusions { continue }
+            result.push("[${issue.rule}]: ${issue.description}\n    ; ${severity_name(issue.severity)}")
+            if issue.excluded { result.push(" (excluded)") }
+            result.push("\n")
+            for item in issue.items {
+                result.push("    @(${rpt_mm(item.pos.x)} mm, ${rpt_mm(item.pos.y)} mm): ${item.description}\n")
+            }
+        }
+    }
+    result.push("\n ** ERC messages: ${r.errors + r.warnings}  Errors ${r.errors}  Warnings ${r.warnings}\n")
+    move result
+}

@@ -1,0 +1,97 @@
+namespace erc
+
+struct Part {
+    first: Index
+    units: Set<u64> = Set.new<u64>()
+}
+
+fn check_symbols(sch: ErcSchematic, opts: ErcOptions, mut r: ErcReport) {
+    let refs = Map.new<str, u64>()
+    let parts = Vec.new<Part>()
+    for i in 0..sch.sheets.len() {
+        for j in 0..sch.sheets[i].symbols.len() {
+            let sym = sch.sheets[i].symbols[j]
+            if opts.check_footprints && sym.on_board && !sym.dnp && !sym.power &&
+               sym.footprint.trim().is_empty() {
+                r.emit(opts, i, "footprint_link_issues", .Warning,
+                    "No footprint assigned to '${sym.reference}'", [sym.item.clone()])
+            }
+            if sym.reference.is_empty() || sym.reference.contains("?") {
+                r.emit(opts, i, "unannotated", .Error, "Symbol is not annotated", [sym.item.clone()])
+                continue
+            }
+            let id = refs.get(sym.reference) ?? parts.len()
+            if id == parts.len() {
+                refs.insert(sym.reference.clone(), id)
+                parts.push(Part { first: Index { sheet: i, index: j } })
+            } else {
+                let first = parts[id].first
+                let prev = sch.sheets[first.sheet].symbols[first.index]
+                if sym.unit_count <= 1 || sym.unit_count != prev.unit_count || sym.lib_id != prev.lib_id {
+                    r.emit(opts, i, "duplicate_reference", .Error,
+                        "Duplicate reference designator '${sym.reference}'", [sym.item.clone(), prev.item.clone()])
+                    continue
+                }
+            }
+            if sym.unit == 0 || sym.unit > sym.unit_count || !parts[id].units.insert(sym.unit) {
+                r.emit(opts, i, "missing_unit", .Error,
+                    "Invalid or duplicate unit ${sym.unit} of '${sym.reference}'", [sym.item.clone()])
+            }
+        }
+    }
+    for part in parts {
+        let id = part.first
+        let sym = sch.sheets[id.sheet].symbols[id.index]
+        if part.units.len() < sym.unit_count {
+            let missing = 1u64
+            while part.units.contains(missing) { missing += 1 }
+            r.emit(opts, id.sheet, "missing_unit", .Warning,
+                "Symbol '${sym.reference}' is missing unit $missing (${sym.unit_count - part.units.len()} missing)",
+                [sym.item.clone()])
+        }
+    }
+}
+
+// Case-only differences always qualify. Also catch adjacent transpositions
+// and one-letter spelling errors in longer names. Preserve numbered buses,
+// polarities, and short mnemonics such as SCL/SDA or TX/RX.
+fn typo(a: str, b: str) -> bool {
+    if a == b { return true }
+    if a.len() < b.len() { return typo(b, a) }
+    if b.len() < 3 || a.len() - b.len() > 1 { return false }
+    let i = 0u64
+    while i < b.len() && a.byte(i) == b.byte(i) { i += 1 }
+    if !std.text.is_ascii_lower(a.byte(i)) { return false }
+    if a.len() > b.len() { return a[i+1..a.len()] == b[i..b.len()] }
+    if !std.text.is_ascii_lower(b.byte(i)) { return false }
+    if a.len() >= 4 && a[i+1..a.len()] == b[i+1..b.len()] { return true }
+    i + 1 < a.len() && a.byte(i) == b.byte(i+1) && a.byte(i+1) == b.byte(i) &&
+        a[i+2..a.len()] == b[i+2..b.len()]
+}
+
+fn Index.label(id: Index, sch: ErcSchematic) -> view Label { sch.sheets[id.sheet].labels[id.index] }
+
+struct Spelling { id: Index, folded: str }
+
+fn check_names(sch: ErcSchematic, opts: ErcOptions, mut r: ErcReport) {
+    let seen = Set.new<str>()
+    let names = Vec.new<Spelling>()
+    for i in 0..sch.sheets.len() {
+        for j in 0..sch.sheets[i].labels.len() {
+            let label = sch.sheets[i].labels[j]
+            let scope = if label.kind == .Global { "global" } else { "$i" }
+            if !seen.insert("$scope/${label.name}") { continue }
+            let folded = std.text.lower(label.name)
+            for prev in names {
+                let other = prev.id.label(sch)
+                if prev.id.sheet != i && label.kind != .Global && other.kind != .Global { continue }
+                if label.name != other.name && typo(folded, prev.folded) {
+                    r.emit(opts, i, "similar_labels", .Warning,
+                        "Labels '${label.name}' and '${other.name}' are similar",
+                        [label.item.clone(), other.item.clone()])
+                }
+            }
+            names.push(Spelling { id: Index { sheet: i, index: j }, folded: move folded })
+        }
+    }
+}

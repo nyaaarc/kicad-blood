@@ -1,0 +1,165 @@
+namespace erc
+
+fn label(name: str, kind: LabelKind, x: i64, y: i64) -> Label {
+    Label { name: name.clone(), item: item(name, x, y), kind }
+}
+
+test "unconnected type, intentional NC and dangling pin differ" {
+    let s = sheet()
+    s.pins = [pin("a", .Input, 0, 0), pin("b", .PowerIn, 1, 0), pin("c", .Unconnected, 2, 0)]
+    s.no_connects = [item("nc", 1, 0)]
+    let r = run_sheet(move s)
+    assert r.errors == 1 && r.warnings == 0
+    assert r.sheets[0].violations[0].rule == "pin_not_connected"
+    assert r.sheets[0].violations[0].items[0].uuid == "a"
+}
+
+test "no-connect on connected pins and in a wire interior" {
+    let s = sheet()
+    s.pins = [pin("a", .Input, 0, 0), pin("b", .Passive, 2, 0),
+              pin("c", .Input, 4, 0), pin("d", .Output, 4, 0)]
+    s.no_connects = [item("nc", 0, 0), item("mid", 1, 0), item("stack", 4, 0)]
+    s.wires = [wire("w", 0, 0, 2, 0)]
+    let r = run_sheet(move s)
+    assert r.errors == 0 && count(r, "no_connect_connected") == 3
+}
+
+test "a dangling wire island reports once and identifies the two loose ends" {
+    let s = sheet()
+    s.wires = [wire("a", 0, 0, 1, 0), wire("b", 1, 0, 1, 2)]
+    let r = run_sheet(move s)
+    assert count(r, "wire_dangling") == 1
+    assert count(r, "unconnected_wire_endpoint") == 2
+    let last = r.sheets[0].violations[2]
+    assert last.items[0].pos == item("", 1, 2).pos
+}
+
+test "mid-segment T and diagonal contacts connect exactly" {
+    let s = sheet()
+    s.wires = [wire("a", -2, -2, 2, 2), wire("b", 0, 0, 0, 4)]
+    s.pins = [pin("in", .Input, -2, -2), pin("out", .Output, 0, 4), pin("mid", .Input, 1, 1)]
+    s.junctions = [item("j", 2, 2)]
+    let r = run_sheet(s.clone())
+    assert r.errors == 0 && r.warnings == 0
+    s.pins[2].item.pos.y += 1
+    assert count(run_sheet(move s), "pin_not_connected") == 1
+}
+
+test "wire crossing isolated until junction placed" {
+    let s = sheet()
+    s.wires = [wire("a", -2, 0, 2, 0), wire("b", 0, -2, 0, 2)]
+    s.pins = [pin("a", .Output, -2, 0), pin("b", .Output, 0, -2),
+              pin("c", .Input, 2, 0), pin("d", .Input, 0, 2)]
+    let separate = run_sheet(s.clone())
+    assert separate.errors == 0 && separate.warnings == 0
+    s.junctions = [item("j", 0, 0)]
+    assert count(run_sheet(move s), "pin_to_pin") == 1
+}
+
+test "grid pitch applies independently to negative pins and both wire ends" {
+    let s = sheet()
+    s.pins = [pin("a", .Passive, -1, 0)]
+    s.pins[0].item.pos.x = -500000
+    s.wires = [Wire { item: item("w", 0, 0), end: geom.Pt { x: -500000, y: 0 } }]
+    s.wires[0].item.pos.y = 500000
+    let sch = ErcSchematic { sheets: [move s] }
+    assert count(check(sch, ErcOptions {}), "endpoint_off_grid") == 3
+    assert count(check(sch, ErcOptions { grid_nm: 500000 }), "endpoint_off_grid") == 0
+    assert count(check(sch, ErcOptions { grid_nm: 0 }), "endpoint_off_grid") == 0
+}
+
+test "labels attach to wires and pins, loose labels remain dangling" {
+    let s = sheet()
+    s.wires = [wire("a", 0, 0, 1, 0)]
+    s.pins = [pin("a", .Passive, 0, 0)]
+    s.labels = [label("TEST", .Global, 1, 0), label("GND", .Local, 3, 0)]
+    let r = run_sheet(move s)
+    assert count(r, "label_dangling") == 1
+    assert count(r, "label_single_pin") == 1
+    assert count(r, "unconnected_wire_endpoint") == 0
+    assert count(r, "wire_dangling") == 0
+}
+
+test "labels compare case and likely misspellings without shorting distinct names" {
+    let s = sheet()
+    s.labels = [label("SDA", .Local, 0, 0), label("sda", .Local, 1, 0),
+        label("CLOCK", .Local, 2, 0), label("CLOKC", .Local, 3, 0),
+        label("DATA0", .Local, 4, 0), label("DATA1", .Local, 5, 0),
+        label("SDA", .Local, 6, 0)]
+    s.pins = [pin("a", .Input, 0, 0), pin("b", .Output, 1, 0)]
+    let r = run_sheet(move s)
+    assert count(r, "similar_labels") == 2
+    assert count(r, "pin_not_driven") == 1
+    assert typo("reset", "rest") && typo("reset", "reser")
+    assert !typo("scl", "sda") && !typo("usb+", "usb-")
+}
+
+test "labels on distinct sheet instances join globally but not locally" {
+    let a = sheet()
+    let b = Sheet { path: "/B", uuid_path: "/root/b" }
+    a.labels = [label("BUS", .Local, 0, 0)]
+    b.labels = [label("BUS", .Local, 0, 0)]
+    a.pins = [pin("a", .Output, 0, 0)]
+    b.pins = [pin("b", .Input, 0, 0)]
+    let sch = ErcSchematic { sheets: [move a, move b] }
+    assert count(check(sch, ErcOptions {}), "pin_not_driven") == 1
+    sch.sheets[0].labels[0].kind = .Global
+    sch.sheets[1].labels[0].kind = .Global
+    let r = check(sch, ErcOptions {})
+    assert r.errors == 0 && r.warnings == 0
+}
+
+test "matching hierarchical ports join nets by instance, direction and omissions are diagnosed" {
+    let a = sheet()
+    a.pins = [pin("a", .Output, 0, 0)]
+    a.sheet_pins = [SheetPin { name: "IN", child_uuid_path: "/root/b", item: item("p", 0, 0), direction: .Input }]
+    let b = Sheet { path: "/B", uuid_path: "/root/b" }
+    b.labels = [label("IN", .Hierarchical, 1, 0)]
+    b.labels[0].direction = .Input
+    b.pins = [pin("b", .Input, 1, 0)]
+    let sch = ErcSchematic { sheets: [move a, move b] }
+    let r = check(sch, ErcOptions {})
+    assert r.errors == 0 && r.warnings == 0
+    sch.sheets[0].sheet_pins[0].direction = .Output
+    assert count(check(sch, ErcOptions {}), "hier_label_mismatch") == 1
+    sch.sheets[0].sheet_pins[0].name = "other"
+    assert count(check(sch, ErcOptions {}), "hier_label_mismatch") == 2
+    sch.sheets[0].sheet_pins[0].name = "IN"
+    sch.sheets[0].sheet_pins[0].direction = .Input
+    let c = sch.sheets[1].clone()
+    c.uuid_path = "/root/c"
+    sch.sheets.push(move c)
+    let reused = check(sch, ErcOptions {})
+    assert count(reused, "hier_label_mismatch") == 1
+    assert count(reused, "pin_not_driven") == 1
+}
+
+test "resolved nets identify connected markers and labels without drawing geometry" {
+    let s = sheet()
+    s.pins = [Pin { item: item("a", 0, 0), kind: .Output, net: "n" },
+              Pin { item: item("b", 1, 0), kind: .Input, net: "n" },
+              Pin { item: item("c", 3, 0), kind: .Passive, net: "singleton" }]
+    s.labels = [Label { name: "BUS", item: item("label", 2, 0), net: "n" }]
+    s.no_connects = [item("nc", 3, 0)]
+    let r = run_sheet(move s)
+    assert r.errors == 0 && r.warnings == 1
+    assert count(r, "no_connect_connected") == 1
+}
+
+test "a label attached to an otherwise empty wire island is dangling" {
+    let s = sheet()
+    s.labels = [label("orphan", .Local, 0, 0)]
+    s.wires = [wire("w", 0, 0, 1, 0)]
+    assert count(run_sheet(move s), "label_dangling") == 1
+}
+
+test "endpoint exclusions use coordinates to distinguish ends of the same wire" {
+    let s = sheet()
+    s.wires = [wire("w", 0, 0, 1, 0)]
+    let opts = ErcOptions { exclusions: [
+        Exclusion { rule: "unconnected_wire_endpoint", uuid_path: "/root",
+                    uuid: "w", pos: .Some(geom.Pt { x: 0, y: 0 }) },
+    ] }
+    let r = check(ErcSchematic { sheets: [move s] }, opts)
+    assert r.excluded == 1 && count(r, "unconnected_wire_endpoint") == 1
+}

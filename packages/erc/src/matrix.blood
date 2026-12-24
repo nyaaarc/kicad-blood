@@ -1,0 +1,58 @@
+namespace erc
+
+@derive(Copy, Eq)
+pub enum PinType {
+    Input, Output, Bidirectional, TriState, Passive, Free, Unspecified,
+    PowerIn, PowerOut, OpenCollector, OpenEmitter, Unconnected,
+}
+
+@derive(Copy)
+pub struct PinConflict { a: PinType, b: PinType, severity: Severity }
+
+fn PinType.index(k: PinType) -> u64 {
+    match k {
+        .Input => 0, .Output => 1, .Bidirectional => 2, .TriState => 3,
+        .Passive => 4, .Free => 5, .Unspecified => 6, .PowerIn => 7,
+        .PowerOut => 8, .OpenCollector => 9, .OpenEmitter => 10, .Unconnected => 11,
+    }
+}
+
+fn Pin.kind_of(pin: Pin) -> PinType { if pin.pwr_flag { .PowerOut } else { pin.kind } }
+
+/// Lower triangle of the KiCad 9 Schematic Setup Pin Conflicts Map.
+/// The non-editable Unconnected type must remain isolated.
+pub fn pin_to_pin(a: PinType, b: PinType) -> Severity {
+    let row = match std.num.max(a.index(), b.index()) {
+        0 => ".",
+        1 => ".E",
+        2 => "...",
+        3 => ".W..",
+        4 => ".....",
+        5 => "......",
+        6 => "WWWWW.W",
+        7 => "...W..W.",
+        8 => ".EWE..W.E",
+        9 => ".E.W..W.E.",
+        10 => ".EWW..W.E..",
+        _ => "EEEEEEEEEEEE",
+    }
+    let cell = row.byte(std.num.min(a.index(), b.index()))
+    if cell == 'E' { .Error } else if cell == 'W' { .Warning } else { .Ignore }
+}
+
+/// Overrides are symmetric and the last matching entry wins.
+pub fn ErcOptions.conflict(o: ErcOptions, a: PinType, b: PinType) -> Severity {
+    let level = pin_to_pin(a, b)
+    for entry in o.matrix {
+        if (entry.a == a && entry.b == b) || (entry.b == a && entry.a == b) {
+            level = entry.severity
+        }
+    }
+    level
+}
+
+fn PinType.drives_power(k: PinType) -> bool { k is .PowerOut | .Output }
+
+fn PinType.drives_signal(k: PinType) -> bool {
+    k.drives_power() || (k is .Bidirectional | .TriState | .Passive | .OpenCollector | .OpenEmitter)
+}

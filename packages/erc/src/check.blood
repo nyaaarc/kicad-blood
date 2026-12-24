@@ -1,0 +1,159 @@
+namespace erc
+
+@derive(Copy)
+struct Index { sheet: u64, index: u64 }
+
+fn Index.pin(i: Index, sch: ErcSchematic) -> view Pin { sch.sheets[i.sheet].pins[i.index] }
+
+struct PinGroup { kind: PinType, pins: Vec<Index> }
+
+struct Net {
+    groups: Vec<PinGroup> = []
+    pin_count: u64 = 0
+    signal: bool = false
+    power: bool = false
+    terminals: u64 = 0
+    wire_reported: bool = false
+}
+
+fn Net.add_pin(mut net: Net, kind: PinType, id: Index) {
+    net.pin_count += 1
+    net.terminals += 1
+    net.signal = net.signal || kind.drives_signal()
+    net.power = net.power || kind.drives_power()
+    for group in mut net.groups {
+        if group.kind == kind {
+            group.pins.push(id)
+            return
+        }
+    }
+    net.groups.push(PinGroup { kind, pins: [id] })
+}
+
+fn collect_nets(g: Graph, sch: ErcSchematic) -> Vec<Net> {
+    let nets = Vec.new<Net>()
+    for _ in 0..g.nodes.len() { nets.push(Net {}) }
+    for i in 0..sch.sheets.len() {
+        let sheet = sch.sheets[i]
+        for j in 0..sheet.pins.len() {
+            let pin = sheet.pins[j]
+            let id = g.net(i, pin.item.pos)
+            nets[id].add_pin(pin.kind_of(), Index { sheet: i, index: j })
+        }
+        for label in sheet.labels { nets[g.net(i, label.item.pos)].terminals += 1 }
+        for port in sheet.sheet_pins { nets[g.net(i, port.item.pos)].terminals += 1 }
+    }
+    move nets
+}
+
+// Compare type groups before enumerating pairs, keeping large compatible
+// power rails linear. One undriven diagnostic per net and input class.
+fn check_net(net: Net, sch: ErcSchematic, g: Graph, opts: ErcOptions, mut r: ErcReport) {
+    for i in 0..net.groups.len() {
+        let a = net.groups[i]
+        let first = a.pins[0]
+        let pin = first.pin(sch)
+        let connected = net.terminals > 1 || !pin.net.is_empty() ||
+                        g.nodes[g.at(first.sheet, pin.item.pos)].wire
+        if connected && a.kind == .Input && !net.signal {
+            r.emit(opts, first.sheet, "pin_not_driven", .Error,
+                "Input pin not driven by any Output pins", [pin.item.clone()])
+        }
+        if connected && a.kind == .PowerIn && !net.power {
+            r.emit(opts, first.sheet, "power_pin_not_driven", .Error,
+                "Input Power pin not driven by any Output Power pins", [pin.item.clone()])
+        }
+        for j in i..net.groups.len() {
+            let b = net.groups[j]
+            let level = opts.conflict(a.kind, b.kind)
+            if level == .Ignore { continue }
+            for u in 0..a.pins.len() {
+                let start = if i == j { u + 1 } else { 0u64 }
+                for v in start..b.pins.len() {
+                    let left = a.pins[u]
+                    let right = b.pins[v]
+                    r.emit(opts, left.sheet, "pin_to_pin", level, "Conflict problem between pins",
+                        [left.pin(sch).item.clone(), right.pin(sch).item.clone()])
+                }
+            }
+        }
+    }
+}
+
+fn at_point(item: Item, pos: geom.Pt) -> Item {
+    Item { pos, uuid: item.uuid.clone(), description: item.description.clone() }
+}
+
+fn check_grid(i: u64, item: Item, pos: geom.Pt, opts: ErcOptions, mut r: ErcReport) {
+    let pitch = opts.grid_nm
+    if pitch > 0 && (pos.x % pitch != 0 || pos.y % pitch != 0) {
+        r.emit(opts, i, "endpoint_off_grid", .Warning,
+            "Symbol pin or wire end off connection grid", [at_point(item, pos)])
+    }
+}
+
+fn check_contacts(s: Sheet, i: u64, g: Graph, mut nets: Vec<Net>, opts: ErcOptions, mut r: ErcReport) {
+    for pin in s.pins {
+        let p = pin.item.pos
+        check_grid(i, pin.item, p, opts, mut r)
+        let contact = g.nodes[g.at(i, p)]
+        if !contact.marked && !contact.wire && pin.net.is_empty() &&
+           nets[g.net(i, p)].terminals == 1 && pin.kind_of() != .Unconnected {
+            r.emit(opts, i, "pin_not_connected", .Error, "Pin not connected", [pin.item.clone()])
+        }
+    }
+    for m in s.no_connects {
+        let contact = g.nodes[g.at(i, m.pos)]
+        if contact.wire || contact.resolved || contact.touches > 1 || nets[g.net(i, m.pos)].terminals > 1 {
+            r.emit(opts, i, "no_connect_connected", .Warning,
+                "A pin with a no connection flag is connected", [m.clone()])
+        }
+    }
+    for w in s.wires {
+        let id = g.net(i, w.item.pos)
+        if nets[id].terminals == 0 && !nets[id].wire_reported {
+            nets[id].wire_reported = true
+            r.emit(opts, i, "wire_dangling", .Error, "Wires not connected to anything", [w.item.clone()])
+        }
+        let ends = if w.item.pos == w.end { 1u64 } else { 2u64 }
+        for k in 0..ends {
+            let p = if k == 0 { w.item.pos } else { w.end }
+            check_grid(i, w.item, p, opts, mut r)
+            if g.nodes[g.at(i, p)].touches < 2 {
+                r.emit(opts, i, "unconnected_wire_endpoint", .Warning,
+                    "Unconnected wire endpoint", [at_point(w.item, p)])
+            }
+        }
+    }
+    for label in s.labels {
+        let p = label.item.pos
+        let net = nets[g.net(i, p)]
+        let contact = g.nodes[g.at(i, p)]
+        if (contact.touches < 2 && !contact.resolved) || net.terminals == 1 {
+            r.emit(opts, i, "label_dangling", .Error,
+                "Label not connected to anything", [label.item.clone()])
+        } else if net.pin_count == 1 {
+            r.emit(opts, i, "label_single_pin", .Warning,
+                "Label '${label.name}' connects to only one pin", [label.item.clone()])
+        }
+    }
+}
+
+/// Pure, deterministic ERC. Sheet order is preserved, including clean sheets.
+/// Grid values <= 0 disable snapping checks without changing connectivity.
+pub fn check(sch: ErcSchematic, opts: ErcOptions) -> ErcReport {
+    let r = ErcReport {}
+    let g = Graph {}
+    for i in 0..sch.sheets.len() {
+        let sheet = sch.sheets[i]
+        r.sheets.push(SheetReport { path: sheet.path.clone(), uuid_path: sheet.uuid_path.clone() })
+        g.add_sheet(sheet, i)
+    }
+    link_sheets(mut g, sch, opts, mut r)
+    let nets = collect_nets(g, sch)
+    for i in 0..sch.sheets.len() { check_contacts(sch.sheets[i], i, g, mut nets, opts, mut r) }
+    for net in nets { check_net(net, sch, g, opts, mut r) }
+    check_symbols(sch, opts, mut r)
+    check_names(sch, opts, mut r)
+    move r
+}
