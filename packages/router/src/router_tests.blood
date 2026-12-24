@@ -36,8 +36,8 @@ test "Prim contracts existing copper and still connects coincident layers" {
 fn via_count(solution: Solution) -> u64 {
     let count = 0u64
     for path in solution.routes {
-        for s in strokes(path) {
-            if s.a.layer != s.b.layer { count = count + 1 }
+        for i in 1..path.points.len() {
+            if path.points[i-1].layer != path.points[i].layer { count = count + 1 }
         }
     }
     count
@@ -110,6 +110,28 @@ test "optimizer keeps a via detour around an existing same-net drill" {
     // The exact boundary is legal, even for unequal drill diameters.
     board.hole_clearance = 150000
     assert audit(board,direct).clean()
+}
+
+test "rotated plated slot protects the whole drill path and only joins its copper layers" {
+    // A 3-4-5 slope with a candidate a quarter of the way along the slot.
+    // Three disks at the ends and center would all miss this candidate.
+    let a = pt(4,5,0)
+    let b = pt(4,5,1)
+    let board = Board { cols: 15, rows: 20, layers: 3, pitch: 500000,
+        nets: [pair(1,a,b)], hole_clearance: 250000,
+        drills: [ViaDrill { at: pt(7,9,0), diameter: 400000, owner: .Some(1), layers: 5,
+            path: .Some(geom.Seg { a: geom.Pt { x: 500000, y: 500000 }, b: geom.Pt { x: 6500000, y: 8500000 } }) }] }
+    assert board.reuses(1,pt(7,9,0),pt(7,9,2))
+    assert !board.reuses(1,pt(7,9,0),pt(7,9,1))
+    assert !board.reuses(2,pt(7,9,0),pt(7,9,2))
+    let direct = plan(board)
+    direct[0].points = [a,b]
+    assert audit(board,direct).blocked == 1
+    let .Some(sol) = route(board) else { assert false; return }
+    assert sol.audit.clean() && sol.routes[0].points.len() >= 4
+    let boundary = Point { x: a.x+480000, y: a.y-360000 }
+    assert !drill_blocked(board.drills,boundary,1,300000,250000)
+    assert drill_blocked(board.drills,boundary,1,300000,250001)
 }
 
 test "fully blocked wall is disconnected and off-grid pads are rejected" {

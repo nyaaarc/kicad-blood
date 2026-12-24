@@ -3,7 +3,12 @@ namespace router
 @derive(Copy)
 pub struct Rules {
     width: i64 = 150000, clearance: i64 = 150000,
-    via_diameter: i64 = 600000, drill: i64 = 300000,
+    via_diameter: i64 = 600000, drill: i64 = 300000, hole_to_copper: i64 = 0,
+}
+
+/// Express the drill keepout as clearance from the outside of the via.
+pub fn Rules.via_clearance(r: Rules) -> i64 {
+    std.num.max(r.clearance,r.hole_to_copper-(r.via_diameter-r.drill)/2)
 }
 
 /// Existing track or through-via in the owning net's width class.
@@ -20,9 +25,12 @@ pub struct Block {
     lo: Point, hi: Point, owner: Option<u64> = .None, clearance: i64 = 0,
 }
 
-/// Only a through via on the same net can be reused for a layer change.
-@derive(Copy)
-pub struct ViaDrill { at: Point, diameter: i64, owner: Option<u64> = .None }
+/// A pad's reusable land center can differ from its physical drill path.
+/// Plain vias have a round hole at the anchor and span the whole stack.
+pub struct ViaDrill {
+    at: Point, diameter: i64, owner: Option<u64> = .None,
+    path: Option<geom.Seg> = .None, layers: u64 = std.u64.MAX,
+}
 
 /// Bounds constrain centerlines. Costs are in units of 1/1000 of a grid step.
 /// Even layers prefer horizontal tracks, odd layers prefer vertical tracks.
@@ -41,8 +49,9 @@ pub struct Route { wire: Airwire, rules: Rules, points: Vec<Point> }
 struct Stroke { a: Point, b: Point, diameter: i64, clearance: i64, net: u64 }
 
 fn stroke(net: u64, rules: Rules, a: Point, b: Point) -> Stroke {
-    let diameter = if a.layer == b.layer { rules.width } else { rules.via_diameter }
-    Stroke { a, b, net, diameter, clearance: rules.clearance }
+    let planar = a.layer == b.layer
+    Stroke { a, b, net, diameter: if planar { rules.width } else { rules.via_diameter },
+        clearance: if planar { rules.clearance } else { rules.via_clearance() } }
 }
 
 fn axis(n: i64) -> i64 { if n < 0 { -1 } else if n > 0 { 1 } else { 0 } }
@@ -84,10 +93,33 @@ fn near_point(a: Point, b: Point, p: Point, limit: i64, closed: bool) -> bool {
     d < limit * limit || (closed && d == limit * limit)
 }
 
-fn drill_blocked(drills: [ViaDrill], at: Point, net: u64, diameter: i64, gap: i64) -> bool {
+fn barrel_layers(board: Board, net: u64, at: Point) -> u64 {
+    for hole in board.drills {
+        if hole.owner == .Some(net) && hole.at.x == at.x && hole.at.y == at.y &&
+           (hole.layers & (1u64 << at.layer)) != 0 { return hole.layers }
+    }
+    0
+}
+
+pub fn Board.reuses(board: Board, net: u64, a: Point, b: Point) -> bool {
+    a.layer != b.layer && a.x == b.x && a.y == b.y && inside(board,a) && inside(board,b) &&
+        (barrel_layers(board,net,a) & (1u64 << b.layer)) != 0
+}
+
+fn drill_blocked(drills: [ViaDrill], at: Point, net: u64, diameter: i64, clearance: i64) -> bool {
     for hole in drills {
-        if hole.owner == .Some(net) && hole.at.x == at.x && hole.at.y == at.y { continue }
-        if near_point(at,at,hole.at,diameter + hole.diameter + 2*gap,false) { return true }
+        let limit = diameter + hole.diameter + 2*clearance
+        if hole.path is .Some(s) {
+            // Slots can have arbitrary rotations. Double local coordinates
+            // for the exact half-nm test after a cheap bounding-box reject.
+            if 2*gap(s.a.x,s.b.x,at.x,at.x) > limit || 2*gap(s.a.y,s.b.y,at.y,at.y) > limit { continue }
+            let line = geom.Seg { a: geom.Pt { x: 2*(s.a.x-at.x), y: 2*(s.a.y-at.y) },
+                                  b: geom.Pt { x: 2*(s.b.x-at.x), y: 2*(s.b.y-at.y) } }
+            if !geom.point_segment_distance2(geom.Pt { x: 0, y: 0 },line).meets_clearance(limit.to_u64()) { return true }
+        } else {
+            if hole.owner == .Some(net) && hole.at.x == at.x && hole.at.y == at.y { continue }
+            if near_point(at,at,hole.at,limit,false) { return true }
+        }
     }
     false
 }
@@ -149,9 +181,10 @@ fn blocked(board: Board, s: Stroke) -> bool {
     false
 }
 
-fn strokes(path: Route) -> Vec<Stroke> {
+fn strokes(board: Board, path: Route) -> Vec<Stroke> {
     let out = Vec.new<Stroke>()
     for i in 1..path.points.len() {
+        if board.reuses(path.wire.net,path.points[i-1],path.points[i]) { continue }
         out.push(stroke(path.wire.net,path.rules,path.points[i-1],path.points[i]))
     }
     out

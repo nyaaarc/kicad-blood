@@ -222,7 +222,30 @@ fn zone_blocks(mut grid: router.Board, zones: Vec<pcb.Zone>, names: Vec<str>) {
     }
 }
 
-fn board_blocks(mut grid: router.Board, mut shared: Vec<SharedCopper>, b: pcb.Board, names: Vec<str>, hole_gap: i64) fails { std.Overflow } {
+fn board_blocks(mut grid: router.Board, mut shared: Vec<SharedCopper>, b: pcb.Board, names: Vec<str>, rules: router.Rules) fails { std.Overflow } {
+    // Net centerlines use the routing profile. Preserve any additional
+    // copper under a prospective via, including strokes without a net.
+    for s in b.segments {
+        if s.width > rules.width || s.net <= 0 {
+            block_stroke(mut grid,s.start,s.end,s.width,index(names,s.layer),s.net,0)
+        }
+    }
+    for a in b.arcs {
+        // Match the chord error allowance used for copper artwork.
+        let width = a.width.checked_add(4002)?
+        if width <= rules.width && a.net > 0 { continue }
+        let points = arc_path(a)
+        for i in 1..points.len() {
+            block_stroke(mut grid,points[i-1],points[i],width,index(names,a.layer),a.net,0)
+        }
+    }
+    for v in b.vias {
+        if v.net > 0 { continue }
+        for layer in 0..names.len() {
+            if spans(v,names,layer) { block_stroke(mut grid,v.at,v.at,v.size,layer,0,0) }
+        }
+    }
+    let hole_gap = std.num.max(rules.clearance,rules.hole_to_copper)
     for f in b.footprints {
         zone_blocks(mut grid,f.zones,names)
         for p in f.pads {
@@ -233,6 +256,8 @@ fn board_blocks(mut grid: router.Board, mut shared: Vec<SharedCopper>, b: pcb.Bo
             // rings and offset slots can extend the required keepout.
             if slot(origin,p) is .Some(h) {
                 let net = if p.kind == .NpThruHole { 0i64 } else { p.net }
+                grid.drills.push(router.ViaDrill { at: rp(t.at,0), diameter: drill(p), path: .Some(h),
+                    layers: mask(names,p.layers), owner: if net > 0 && p.kind == .ThruHole { .Some(net.to_u64()) } else { .None } })
                 for layer in 0..names.len() {
                     block_stroke(mut grid,h.a,h.b,drill(p),layer,net,std.num.max(gap,hole_gap))
                 }
@@ -314,9 +339,9 @@ fn edge_blocks(mut grid: router.Board, b: pcb.Board, box: geom.BBox, gap: i64) -
 fn reserve(mut grid: router.Board, a: router.Point, b: router.Point, rules: router.Rules, net: i64) {
     if a.layer == b.layer {
         block_stroke(mut grid,xy(a),xy(b),rules.width,a.layer,net,rules.clearance)
-    } else {
+    } else if !grid.reuses(net.to_u64(),a,b) {
         grid.drills.push(router.ViaDrill { at: a, diameter: rules.drill, owner: .Some(net.to_u64()) })
-        for layer in 0..grid.layers { block_stroke(mut grid,xy(a),xy(a),rules.via_diameter,layer,net,rules.clearance) }
+        for layer in 0..grid.layers { block_stroke(mut grid,xy(a),xy(a),rules.via_diameter,layer,net,rules.via_clearance()) }
     }
 }
 
@@ -374,7 +399,16 @@ pub fn autoroute_board(mut b: pcb.Board, rules: router.Rules) -> Option<router.S
 pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, project: Option<kicad_pro.Project>) -> Option<router.Solution> fails { std.Overflow } {
     let .Some(box) = pcb.outline_bounds(b)? else { return .None }
     let names = stack(b)
-    let connections = nets(b,names,rules)?
+    let profile = rules
+    let edge_gap = rules.clearance
+    let drill_gap = 0i64
+    if project is .Some(p) {
+        let limits: view kicad_pro.DesignRules = p.board.design_settings.rules
+        profile.hole_to_copper = std.num.max(profile.hole_to_copper,limits.min_hole_clearance ?? 0)
+        edge_gap = std.num.max(0,limits.min_copper_edge_clearance ?? rules.clearance)
+        drill_gap = limits.min_hole_to_hole ?? 0
+    }
+    let connections = nets(b,names,profile)?
     let pitch = 250000i64
     for n in connections {
         for p in n.pads { pitch = gcd(gcd(pitch,p.at.x-box.min.x),p.at.y-box.min.y) }
@@ -384,25 +418,15 @@ pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, proje
     }
     let grid = router.Board { origin_x: box.min.x, origin_y: box.min.y, pitch, layers: names.len(),
         cols: ((box.max.x-box.min.x)/pitch+1).to_u64(), rows: ((box.max.y-box.min.y)/pitch+1).to_u64(),
-        nets: move connections }
+        nets: move connections, hole_clearance: drill_gap }
     for via in b.vias {
         grid.drills.push(router.ViaDrill { at: rp(via.at,0), diameter: via.drill,
             owner: if via.net > 0 && via.kind == .Through { .Some(via.net.to_u64()) } else { .None } })
     }
-    let hole_gap = rules.clearance
-    let edge_gap = rules.clearance
-    if project is .Some(p) {
-        let limits: view kicad_pro.DesignRules = p.board.design_settings.rules
-        edge_gap = std.num.max(0,limits.min_copper_edge_clearance ?? rules.clearance)
-        hole_gap = std.num.max(hole_gap,limits.min_hole_clearance ?? 0)
-        // A routed via must respect drill-to-drill clearance too.
-        grid.hole_clearance = limits.min_hole_to_hole ?? 0
-        hole_gap = std.num.max(hole_gap,grid.hole_clearance-(rules.via_diameter-rules.drill)/2)
-    }
     if !router.valid(grid) { return .None }
     if !edge_blocks(mut grid,b,box,edge_gap)? { return .None }
     let shared: Vec<SharedCopper> = []
-    board_blocks(mut grid,mut shared,b,names,hole_gap)?
+    board_blocks(mut grid,mut shared,b,names,profile)?
     let .Some(solution) = route_shared(grid,shared) else { return .None }
     if solution.audit.clean() {
         for route in solution.routes {
@@ -413,6 +437,7 @@ pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, proje
                 if a.layer == q.layer {
                     pcb.add_segment(mut b,pcb.Segment { start: xy(a), end: xy(q), width: rules.width, layer: names[a.layer].clone(), net })
                 } else {
+                    if grid.reuses(route.wire.net,a,q) { continue }
                     // Multiple logical branches can traverse one physical via.
                     let reused = for via in b.vias {
                         if via.net == net && via.at == xy(a) && via.kind == .Through { break true }

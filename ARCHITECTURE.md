@@ -54,6 +54,7 @@ flowchart TB
     bridge_sch --> svg & bom & gui
     gui --> geom
     drc --> geom
+    router --> geom
     erc --> geom
     kicad_pro --> sexpr & geom
     pcb --> sexpr & geom

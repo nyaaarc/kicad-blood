@@ -49,6 +49,69 @@ test "same-net branches share a drill or respect drill spacing after optimizatio
     }
 }
 
+test "round and slotted plated pads reach back SMDs without drilling a via" {
+    let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}}}"#)?
+    for oval in [false,true] {
+        for offset in [0i64,750000i64,-1500000i64,70000i64] {
+            let b = fixture()?
+            b.footprints[0].at.y += offset
+            b.footprints[0].pads[0] = pcb.Pad { number: "1", kind: .ThruHole, net: 7, layers: ["*.Cu"], at: pcb.ORIGIN,
+                shape: if oval { .Oval } else { .Circle }, size: pt(if oval { 2700000 } else { 1700000 },1700000),
+                drill: .Some(pcb.Drill { oval, size: pt(if oval { 2000000 } else { 1000000 },1000000) }) }
+            b.footprints[1].pads[0].layers = ["B.Cu"]
+            if offset < 0 { b.footprints.reverse() }
+            route_around(mut b,.Some(project.clone()))?
+            assert b.vias.is_empty()
+            for s in b.segments { assert s.layer == "B.Cu" }
+            assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_clearance")
+        }
+    }
+}
+
+test "mixed headers and dense plated slots keep drill spacing across branches" {
+    let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}}}"#)?
+    for oval in [false,true] {
+        let b = fixture()?
+        b.footprints[1].pads[0].layers = ["B.Cu"]
+        let header = pcb.Footprint { library_link: "Header", layer: "F.Cu", at: pt(5000000,4000000) }
+        for y in [-2400000i64,-1200000i64,0i64,1200000i64,2400000i64] {
+            header.pads.push(pcb.Pad { number: "$y", kind: .ThruHole, net: 7, layers: ["*.Cu"], at: pt(0,y),
+                shape: if oval { .Oval } else { .Circle }, size: pt(if oval { 4800000 } else { 900000 },900000),
+                drill: .Some(pcb.Drill { oval, size: pt(if oval { 4400000 } else { 500000 },500000) }) })
+        }
+        b.footprints.push(move header)
+        route_around(mut b,.Some(project.clone()))?
+        assert b.vias.is_empty()
+        assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_clearance")
+    }
+}
+
+test "new thin ring via keeps its drill clear of foreign copper" {
+    let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_clearance":0.1,"min_hole_clearance":0.25}}}}"#)?
+    let rules = router.Rules { clearance: 100000, via_diameter: 450000, drill: 300000 }
+    for track in [false,true] {
+        let b = fixture()?
+        b.footprints[1].at = b.footprints[0].at
+        b.footprints[1].pads[0].layers = ["B.Cu"]
+        // A centered via clears copper by 0.125 mm, but its drill would
+        // be only 0.2 mm from the adjacent pad or wider existing track.
+        if track {
+            b.segments.push(pcb.Segment { start: pt(1000000,4500000), end: pt(3000000,4500000),
+                width: 300000, layer: "F.Cu", net: 17 })
+        } else {
+            let foreign = b.footprints[0].clone()
+            foreign.at.x += 650000
+            foreign.pads[0].net = 17
+            b.footprints.push(move foreign)
+        }
+        b.footprints[0].pads[0].size = pt(400000,400000)
+        let .Some(result) = autoroute_board_with_project(mut b,rules,.Some(project.clone()))? else { assert false; return }
+        assert result.audit.clean() && b.vias.len() == 1
+        let report = run_drc(b,.Some(project.clone()),.None)?
+        assert !reported(report,"hole_to_copper") && report.summary.errors == 0 && report.summary.unconnected == 0
+    }
+}
+
 test "thin plated ring reserves drill clearance beyond copper clearance" {
     let b = fixture()?
     b.footprints.push(pcb.parse_footprint(r#"(footprint "PTH" (at 5 4.5) (layer "F.Cu")

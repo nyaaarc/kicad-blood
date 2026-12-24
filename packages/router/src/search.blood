@@ -52,10 +52,10 @@ fn point(board: Board, cell: u64) -> Point {
     Point { x, y, layer: cell / (board.cols * board.rows) }
 }
 
-fn estimate(board: Board, a: Point, b: Point) -> i64 {
+fn estimate(board: Board, a: Point, b: Point, layer_cost: i64) -> i64 {
     let x = magnitude(a.x - b.x) / board.pitch
     let y = magnitude(a.y - b.y) / board.pitch
-    let via = if a.layer == b.layer { 0i64 } else { board.via_cost }
+    let via = if a.layer == b.layer { 0i64 } else { layer_cost }
     std.num.max(x,y)*1000 + std.num.min(x,y)*414 + via
 }
 
@@ -82,7 +82,12 @@ fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke], drills
     let seen = Map.new<u64,Visit>()
     seen.insert(start,Visit { cost: 0, parent: start })
     let heap = Vec.new<Entry>()
-    enqueue(mut heap,Entry { cell: start, cost: 0, score: estimate(board,wire.a,wire.b) })
+    // A fixed barrel is a free step. Don't overestimate the remaining cost,
+    // or add a via just to obtain the preferred direction on long pad runs.
+    let layer_cost = for h in board.drills { if h.owner == .Some(wire.net) { break 0i64 } } else { board.via_cost }
+    let pad_run = (barrel_layers(board,wire.net,wire.a) & (1u64 << wire.b.layer)) != 0 ||
+                  (barrel_layers(board,wire.net,wire.b) & (1u64 << wire.a.layer)) != 0
+    enqueue(mut heap,Entry { cell: start, cost: 0, score: estimate(board,wire.a,wire.b,layer_cost) })
     while !heap.is_empty() {
         let current = dequeue(mut heap)
         let .Some(visit) = seen.lookup(current.cell) else { continue }
@@ -100,9 +105,11 @@ fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke], drills
             return compact(path)
         }
         let a = point(board,current.cell)
+        let layers = if layer_cost == 0 { barrel_layers(board,wire.net,a) } else { 0u64 }
         for dir in 0..9 + board.layers {
             let b = a
             let step = board.via_cost
+            let reused = false
             if dir < 9 {
                 if dir == 4 { continue }
                 let dx = (dir % 3).to_i64() - 1
@@ -111,29 +118,31 @@ fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke], drills
                 b.y = a.y + dy * board.pitch
                 if !inside(board,b) { continue }
                 step = if dx != 0 && dy != 0 { 1414 } else { 1000 }
-                if (a.layer % 2 == 0 && dx == 0) || (a.layer % 2 == 1 && dy == 0) {
+                if !pad_run && ((a.layer % 2 == 0 && dx == 0) || (a.layer % 2 == 1 && dy == 0)) {
                     step = step + board.wrong_way
                 }
             } else {
                 b.layer = dir - 9
                 if b.layer == a.layer { continue }
+                reused = (layers & (1u64 << b.layer)) != 0
+                if reused { step = 0 }
             }
             let next = index(board,b)
             let base = current.cost + step + (history.lookup(next) ?? 0)
             let previous = seen.lookup(next)
             if previous is .Some(old) { if base >= old.cost { continue } }
             let s = stroke(wire.net,rules,a,b)
-            if blocked(board,s) { continue }
+            if !reused && blocked(board,s) { continue }
             let last_via = visit.last_via
-            if a.layer != b.layer {
+            if a.layer != b.layer && !reused {
                 if drill_blocked(drills,a,wire.net,rules.drill,board.hole_clearance) ||
                     near_path_drill(board,seen,last_via,a,rules.drill) { continue }
                 last_via = current.cell
             }
-            let cost = base + present * sharing(s,obstacles)
+            let cost = if reused { base } else { base + present * sharing(s,obstacles) }
             if previous is .Some(old) { if cost >= old.cost { continue } }
             seen.insert(next,Visit { cost, parent: current.cell, last_via })
-            enqueue(mut heap,Entry { cell: next, cost, score: cost + estimate(board,b,wire.b) })
+            enqueue(mut heap,Entry { cell: next, cost, score: cost + estimate(board,b,wire.b,layer_cost) })
         }
     }
     []

@@ -17,7 +17,8 @@ pub struct Solution {
 
 fn valid_rules(r: Rules) -> bool {
     r.width > 0 && r.width <= 100000000 && r.clearance >= 0 && r.clearance <= 100000000 &&
-        r.drill > 0 && r.drill < r.via_diameter && r.via_diameter <= 100000000
+        r.drill > 0 && r.drill < r.via_diameter && r.via_diameter <= 100000000 &&
+        r.hole_to_copper >= 0 && r.hole_to_copper <= 100000000
 }
 
 // Bound differences for the exact integer geometry predicates, independently
@@ -41,6 +42,9 @@ pub fn valid(board: Board) -> bool {
         board.history > 100000000 || board.present > 100000000 { return false }
     for hole in board.drills {
         if !local(board,hole.at) || hole.diameter <= 0 || hole.diameter > 100000000 { return false }
+        if hole.path is .Some(s) {
+            for p in [s.a,s.b] { if !local(board,Point { x: p.x, y: p.y }) { return false } }
+        }
     }
     for b in board.blocks {
         if !local(board,b.lo) || !local(board,b.hi) || b.clearance < 0 || b.clearance > 100000000 ||
@@ -83,7 +87,8 @@ fn connected(route: Route) -> bool {
 fn same_branch(a: Route, b: Route) -> bool {
     a.wire.net == b.wire.net && a.wire.a == b.wire.a && a.wire.b == b.wire.b &&
         a.rules.width == b.rules.width && a.rules.clearance == b.rules.clearance &&
-        a.rules.via_diameter == b.rules.via_diameter && a.rules.drill == b.rules.drill
+        a.rules.via_diameter == b.rules.via_diameter && a.rules.drill == b.rules.drill &&
+        a.rules.hole_to_copper == b.rules.hole_to_copper
 }
 
 fn record(mut report: Audit, mut copper: Vec<Stroke>, move s: Stroke) {
@@ -108,10 +113,10 @@ fn fixed_drills(board: Board) -> Vec<ViaDrill> {
     move holes
 }
 
-fn branch_drills(mut holes: Vec<ViaDrill>, path: Route) {
+fn branch_drills(board: Board, mut holes: Vec<ViaDrill>, path: Route) {
     for i in 1..path.points.len() {
         let a = path.points[i-1]
-        if a.layer != path.points[i].layer {
+        if a.layer != path.points[i].layer && !board.reuses(path.wire.net,a,path.points[i]) {
             holes.push(ViaDrill { at: a, diameter: path.rules.drill, owner: .Some(path.wire.net) })
         }
     }
@@ -147,7 +152,7 @@ pub fn audit(board: Board, paths: [Route]) -> Audit {
             report.invalid = report.invalid + 1
             continue
         }
-        for s in move strokes(path) {
+        for s in move strokes(board,path) {
             if !inside(board,s.a) || !inside(board,s.b) || !aligned(s.a,s.b) || s.a == s.b {
                 report.invalid = report.invalid + 1
                 continue
@@ -165,11 +170,11 @@ pub fn audit(board: Board, paths: [Route]) -> Audit {
     report
 }
 
-fn others(paths: [Route], net: u64) -> Vec<Stroke> {
+fn others(board: Board, paths: [Route], net: u64) -> Vec<Stroke> {
     let obstacles = Vec.new<Stroke>()
     for path in paths {
         if path.wire.net != net {
-            for s in move strokes(path) { obstacles.push(s) }
+            for s in move strokes(board,path) { obstacles.push(s) }
         }
     }
     obstacles
@@ -180,8 +185,8 @@ fn others(paths: [Route], net: u64) -> Vec<Stroke> {
 fn penalize(board: Board, paths: [Route], mut history: Map<u64,i64>) {
     let hot = Set.new<u64>()
     for path in paths {
-        let obstacles = others(paths,path.wire.net)
-        for s in strokes(path) {
+        let obstacles = others(board,paths,path.wire.net)
+        for s in strokes(board,path) {
             if sharing(s,obstacles) == 0 { continue }
             let a = s.a
             while a != s.b {
@@ -219,12 +224,12 @@ pub fn route(board: Board) -> Option<Solution> {
         for offset in 0..paths.len() {
             let i = (offset + iterations) % paths.len()
             let wire = paths[i].wire
-            let obstacles = others(paths,wire.net)
+            let obstacles = others(board,paths,wire.net)
             // Rip up only this branch. Other branches may reuse a barrel,
             // but their drills constrain every net, including their own.
             let drills = fixed_drills(board)
             for j in 0..paths.len() {
-                if j != i { branch_drills(mut drills,paths[j]) }
+                if j != i { branch_drills(board,mut drills,paths[j]) }
             }
             let points = search(board,wire,paths[i].rules,obstacles,drills,history,present)
             paths[i].points = points

@@ -81,7 +81,7 @@ pub fn meander(board: Board, spec: Tuning, other_routes: [Route]) -> Option<Vec<
         spec.max_amplitude > 1000000000000000 { return .None }
     let span = manhattan(wire.a,wire.b)
     let extra = spec.target_nm - span
-    let obstacles = others(other_routes,wire.net)
+    let obstacles = others(board,other_routes,wire.net)
     let direct: Vec<Point> = [wire.a,wire.b]
     if magnitude(extra) <= spec.tolerance_nm && fits(board,spec,direct,obstacles) {
         return .Some(direct)

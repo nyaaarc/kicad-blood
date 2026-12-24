@@ -18,19 +18,15 @@ fn compact(points: [Point]) -> Vec<Point> {
 }
 
 fn clear(board: Board, route: Route, a: Point, b: Point, obstacles: [Stroke]) -> bool {
+    if board.reuses(route.wire.net,a,b) { return true }
     let s = stroke(route.wire.net,route.rules,a,b)
     !blocked(board,s) && sharing(s,obstacles) == 0
 }
 
 /// Simplify one branch against fixed copper and other nets. Only its endpoints
 /// are anchors. Split a tree into branches at junctions before simplifying.
-pub fn optimize(board: Board, route: Route, others: [Route]) -> Vec<Point> {
-    let obstacles = Vec.new<Stroke>()
-    for other in others {
-        if other.wire.net != route.wire.net {
-            for s in move strokes(other) { obstacles.push(s) }
-        }
-    }
+pub fn optimize(board: Board, route: Route, paths: [Route]) -> Vec<Point> {
+    let obstacles = others(board,paths,route.wire.net)
     let pts = compact(route.points)
     if pts.len() < 3 { return pts }
     // Farthest visible octilinear shortcut. Also removes via excursions and
