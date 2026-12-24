@@ -1,0 +1,180 @@
+namespace gerber
+
+/// Strokes count line and arc draws outside regions, excluding contour edges.
+@derive(Copy, Eq)
+pub struct GerberStats {
+    pub flashes: u64 = 0, pub strokes: u64 = 0,
+    pub regions: u64 = 0, pub apertures: u64 = 0
+}
+
+pub struct GerberFile { pub text: str, pub stats: GerberStats }
+
+priv fn side_name(side: Side) -> str {
+    match side { .Top => "Top", .Bot => "Bot", .Inr => "Inr" }
+}
+
+priv fn file_function(f: FileFunction) -> str fails { Invalid } {
+    match f {
+        .Copper { number, side } => {
+            require(number > 0, "copper layers start at one")?
+            "Copper,L$number,${side_name(side)}"
+        },
+        .Soldermask(s) => {
+            require(!(s is .Inr), "inner solder mask")?
+            "Soldermask,${side_name(s)}"
+        },
+        .Paste(s) => {
+            require(!(s is .Inr), "inner paste")?
+            "Paste,${side_name(s)}"
+        },
+        .Legend(s) => {
+            require(!(s is .Inr), "inner legend")?
+            "Legend,${side_name(s)}"
+        },
+        .Profile { plated } => if plated { "Profile,P" } else { "Profile,NP" }
+    }
+}
+
+priv fn attribute(value: str) fails { Invalid } {
+    require(!value.is_empty() && !value.contains("*") && !value.contains("%") &&
+            !value.contains("\n") && !value.contains("\r"), "invalid X2 attribute")?
+}
+
+priv fn header(f: FileFunction, opts: GerberOptions) -> str fails { Invalid } {
+    attribute(opts.software)?
+    attribute(opts.created)?
+    attribute(opts.same_coordinates)?
+    let function = file_function(f)?
+    let polarity = if f is .Soldermask(_) { "Negative" } else { "Positive" }
+    let format = if opts.precision is .Five { "45" } else { "46" }
+    let units = if opts.unit is .Mm { "MM" } else { "IN" }
+    let out = "%TF.GenerationSoftware,${opts.software}*%\n%TF.CreationDate,${opts.created}*%\n"
+    out.push("%TF.SameCoordinates,${opts.same_coordinates}*%\n%TF.FileFunction,$function*%\n")
+    out.push("%TF.FilePolarity,$polarity*%\n%FSLAX${format}Y$format*%\n%MO$units*%\n")
+    out
+}
+
+priv struct Plot {
+    table: Apertures,
+    body: str = "%LPD*%\nG01*\n",
+    selected: u64 = 0,
+    stats: GerberStats = GerberStats {}
+}
+
+priv fn select_aperture(mut plot: Plot, function: str, shape: str) {
+    let id = register(mut plot.table, function, shape)
+    if id != plot.selected {
+        plot.body.push("D$id*\n")
+        plot.selected = id
+    }
+}
+
+priv fn flash(mut plot: Plot, at: Point, opts: GerberOptions) fails { Invalid } {
+    let p = plot_point(at, opts)?
+    plot.body.push("${xy(p)}D03*\n")
+    plot.stats.flashes += 1
+}
+
+priv fn line(mut plot: Plot, t: FabTrack, function: str, opts: GerberOptions) fails { Invalid } {
+    let a = plot_point(t.start, opts)?
+    let b = plot_point(t.end, opts)?
+    select_aperture(mut plot, function, circle(t.width, opts.unit)?)
+    plot.body.push("${xy(a)}D02*\n${xy(b)}D01*\n")
+    plot.stats.strokes += 1
+}
+
+priv fn arc(mut plot: Plot, t: FabArc, function: str, opts: GerberOptions) fails { Invalid } {
+    let a = plot_point(t.start, opts)?
+    let b = plot_point(t.end, opts)?
+    let c = plot_point(t.center, opts)?
+    require(a != c && b != c && (a != b || t.start == t.end), "arc collapses at plot precision")?
+    // Use the quantized endpoints so that the offset points to the same
+    // plotted center even when rounding to inch coordinates.
+    let i = c.x - a.x
+    let j = c.y - a.y
+    let limit = if opts.precision is .Five { 1000000000i64 } else { 10000000000i64 }
+    require(absolute(i) < limit && absolute(j) < limit, "arc offset exceeds format")?
+    let sweep = if t.clockwise { "G02" } else { "G03" }
+    select_aperture(mut plot, function, circle(t.width, opts.unit)?)
+    plot.body.push("${xy(a)}D02*\nG75*\n$sweep*\n${xy(b)}I${i}J${j}D01*\nG01*\n")
+    plot.stats.strokes += 1
+}
+
+priv fn contour(mut out: str, vertices: Vec<Point>, opts: GerberOptions) fails { Invalid } {
+    require(vertices.len() >= 3, "region requires three points")?
+    let first = plot_point(vertices[0], opts)?
+    out.push("${xy(first)}D02*\n")
+    let previous = first
+    let edges = 0u64
+    for i in 1..vertices.len() {
+        let p = plot_point(vertices[i], opts)?
+        if previous != p {
+            out.push("${xy(p)}D01*\n")
+            previous = p
+            edges += 1
+        }
+    }
+    if previous != first {
+        out.push("${xy(first)}D01*\n")
+        edges += 1
+    }
+    require(edges >= 3, "region collapses at plot precision")?
+}
+
+priv fn draw_region(mut plot: Plot, zone: FabZonePoly, function: str, opts: GerberOptions) fails { Invalid } {
+    if !function.is_empty() { plot.body.push("%TA.AperFunction,$function*%\n") }
+    plot.body.push("G36*\n")
+    contour(mut plot.body, zone.outer, opts)?
+    for hole in zone.holes { contour(mut plot.body, hole, opts)? }
+    plot.body.push("G37*\n")
+    if !function.is_empty() { plot.body.push("%TD*%\n") }
+    plot.stats.regions += 1
+}
+
+priv fn feature(f: FileFunction, copper: str) -> str {
+    match f {
+        .Copper { .. } => copper.clone(),
+        .Profile { .. } => "Profile",
+        .Legend(_) | .Soldermask(_) | .Paste(_) => ""
+    }
+}
+
+/// Emit apertures in order of first use. Plot pours before traces and pads,
+/// then apply ordered artwork, restoring dark polarity after clear artwork.
+pub fn generate_gerber(layer: FabLayer, opts: GerberOptions) -> GerberFile fails { Invalid } {
+    let text = header(layer.function, opts)?
+    let plot = Plot { table: Apertures { ids: Map.new() } }
+    let conductor = feature(layer.function, "Conductor")
+    for z in layer.zones { draw_region(mut plot, z, conductor, opts)? }
+    for t in layer.tracks { line(mut plot, t, conductor, opts)? }
+    for a in layer.arcs { arc(mut plot, a, conductor, opts)? }
+    for v in layer.vias {
+        select_aperture(mut plot, feature(layer.function, "ViaPad"), circle(v.diameter, opts.unit)?)
+        flash(mut plot, v.at, opts)?
+    }
+    for p in layer.pads {
+        let usage = if p.through { "ComponentPad" }
+                    else if p.mask_defined { "SMDPad,SMDef" } else { "SMDPad,CuDef" }
+        select_aperture(mut plot, feature(layer.function, usage), pad_shape(p, opts.unit)?)
+        flash(mut plot, p.at, opts)?
+    }
+    let drawing = feature(layer.function, "NonConductor")
+    for g in layer.graphics {
+        if g.clear { plot.body.push("%LPC*%\n") }
+        match g.shape {
+            .Line(t) => line(mut plot, t, drawing, opts)?,
+            .Arc(a) => arc(mut plot, a, drawing, opts)?,
+            .Region(z) => draw_region(mut plot, z, drawing, opts)?,
+            .Flash(p) => {
+                select_aperture(mut plot, drawing, pad_shape(p, opts.unit)?)
+                flash(mut plot, p.at, opts)?
+            }
+        }
+        if g.clear { plot.body.push("%LPD*%\n") }
+    }
+    plot.stats.apertures = plot.table.ids.len()
+    text.push(plot.table.definitions)
+    text.push(plot.body)
+    text.push("M02*\n")
+    GerberFile { text, stats: plot.stats }
+}

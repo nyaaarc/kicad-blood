@@ -1,0 +1,72 @@
+namespace gerber
+
+priv fn require(ok: bool, reason: str) fails { Invalid } {
+    if !ok { fail Invalid { reason: reason.clone() } }
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let s = "$n"
+    let out = ""
+    while out.len() + s.len() < width { out.push("0") }
+    out.push(s)
+    out
+}
+
+priv fn absolute(n: i64) -> i64 {
+    if n < 0 { -n } else { n }
+}
+
+// All callers bound input before scaling. Halfway cases round away from zero.
+priv fn rounded(n: i64, divisor: i64) -> i64 {
+    let magnitude = (absolute(n) + divisor / 2) / divisor
+    if n < 0 { -magnitude } else { magnitude }
+}
+
+priv fn decimal(n: i64, scale: i64, places: u64, minimum: u64) -> str {
+    let sign = if n < 0 { "-" } else { "" }
+    let whole = absolute(n) / scale
+    let fraction = padded((absolute(n) % scale).to_u64(), places)
+    let end = fraction.len()
+    while end > minimum && fraction.byte(end - 1) == 48 { end -= 1 }
+    if end == 0 { return "$sign$whole" }
+    "$sign$whole.${fraction[0..end]}"
+}
+
+// Macro centers may lie on half-nanometers for odd pad dimensions.
+priv fn dimension(twice_nm: i64, unit: Unit) -> str {
+    match unit {
+        .Mm => decimal(twice_nm * 5, 10000000, 7, 3),
+        .Inch => decimal(rounded(twice_nm * 2500, 127), 1000000000, 9, 4)
+    }
+}
+
+priv fn angle(mdeg: i64) -> str {
+    decimal((mdeg % 360000 + 360000) % 360000, 1000, 3, 0)
+}
+
+priv fn length(n: i64) fails { Invalid } {
+    require(n > 0 && n < 254000000000, "dimension outside supported range")?
+}
+
+priv fn check_point(p: Point) fails { Invalid } {
+    require(p.x > -254000000000 && p.x < 254000000000 &&
+            p.y > -254000000000 && p.y < 254000000000, "coordinate outside supported range")?
+}
+
+priv fn coordinate(n: i64, opts: GerberOptions) -> i64 fails { Invalid } {
+    let five = opts.precision is .Five
+    let v = match opts.unit {
+        .Mm => if five { rounded(n, 10) } else { n },
+        .Inch => if five { rounded(n, 254) } else { rounded(n * 5, 127) }
+    }
+    let limit = if five { 1000000000 } else { 10000000000 }
+    require(absolute(v) < limit, "coordinate exceeds four integer digits")?
+    v
+}
+
+priv fn plot_point(p: Point, opts: GerberOptions) -> Point fails { Invalid } {
+    check_point(p)?
+    Point { x: coordinate(p.x, opts)?, y: coordinate(-p.y, opts)? }
+}
+
+priv fn xy(p: Point) -> str { "X${p.x}Y${p.y}" }

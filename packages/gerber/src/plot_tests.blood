@@ -1,0 +1,139 @@
+namespace gerber
+
+priv fn copper_zone() -> FabZonePoly {
+    FabZonePoly {
+        outer: [pt(0, 0), pt(5000000, 0), pt(5000000, 5000000), pt(0, 5000000)],
+        holes: [[pt(500, 500), pt(1000, 500), pt(1000, 1000), pt(500, 500)]]
+    }
+}
+
+test "arc directions, line restoration, cutout contours and clear artwork" {
+    let a = pt(1000000, 2000000)
+    let b = pt(2000000, 1000000)
+    let c = pt(2000000, 2000000)
+    let cw = FabArc { start: a, end: b, center: c, clockwise: true, width: 200000 }
+    let ccw = FabArc { start: b, end: a, center: c, clockwise: false, width: 200000 }
+    let track = FabTrack { start: a, end: b, width: 200000 }
+    let layer = FabLayer {
+        function: top(), arcs: [cw, ccw], tracks: [track], zones: [copper_zone()],
+        vias: [FabVia { at: c, diameter: 200000 }],
+        graphics: [FabGraphic { shape: .Line(track), clear: true }]
+    }
+    let g = generate_gerber(layer, options())?
+    assert g.text == generate_gerber(layer, options())?.text
+    assert g.text.contains("%TF.FileFunction,Copper,L1,Top*%\n%TF.FilePolarity,Positive*%")
+    assert g.text.contains("G36*\nX0Y0D02*")
+    assert g.text.contains("X0Y0D01*\nX500Y-500D02*")
+    assert g.text.contains("X500Y-500D01*\nG37*")
+    assert g.text.contains("G75*\nG02*\nX2000000Y-1000000I1000000J0D01*\nG01*")
+    assert g.text.contains("G75*\nG03*\nX1000000Y-2000000I0J-1000000D01*\nG01*")
+    assert g.text.contains("%LPC*%")
+    assert g.text.ends_with("%LPD*%\nM02*\n")
+    assert g.stats == GerberStats { apertures: 3, strokes: 4, flashes: 1, regions: 1 }
+    assert validate_gerber(g.text)? == g.stats
+}
+
+priv fn shaped(move shape: PadShape, rotation_mdeg: i64) -> FabPad {
+    FabPad { at: pt(0, 0), shape, width: 1500000, height: 1000000, rotation_mdeg }
+}
+
+test "standard and macro pad families" {
+    let layer = FabLayer { function: top(), pads: [
+        shaped(.Circle, 0), shaped(.Rectangle, 90000), shaped(.Obround, 0), shaped(.Polygon(6), -15000),
+        shaped(.Rectangle, 30000), shaped(.Chamfer { cut: 250000, corners: 5 }, 45000),
+        shaped(.Custom([pt(0, 0), pt(100000, 0), pt(0, 200000)]), 15000),
+        shaped(.Obround, 45000), shaped(.RoundRect(100000), -45000)
+    ] }
+    let g = generate_gerber(layer, options())?
+    assert g.text.contains("%ADD10C,1.500*%")
+    assert g.text.contains("%ADD11R,1.000X1.500*%")
+    assert g.text.contains("%ADD12O,1.500X1.000*%")
+    assert g.text.contains("%ADD13P,1.500X6X345*%")
+    assert g.text.contains("%AMPad14*21,1,1.500,1.000,0,0,30*%")
+    assert g.text.contains("%AMPad15*4,1,6,-0.750,0.250,-0.500,0.500")
+    assert g.text.contains("%AMPad16*4,1,3,0.000,0.000,0.100,0.000,0.000,-0.200,0.000,0.000,15*%")
+    assert g.text.contains("%AMPad17*21,1,0.500,1.000,0,0,45*")
+    assert g.text.contains("%AMPad18*21,1,1.300,1.000,0,0,315*")
+    assert g.stats == GerberStats { apertures: 9, flashes: 9 }
+    assert validate_gerber(g.text)? == g.stats
+}
+
+test "inch and metric precision plus layer functions" {
+    let layer = FabLayer {
+        function: .Soldermask(.Bot),
+        vias: [FabVia { at: pt(25400000, 12700000), diameter: 254000 }]
+    }
+    let opts = options()
+    opts.unit = .Inch
+    let inch = generate_gerber(layer, opts)?
+    assert inch.text.contains("%TF.FileFunction,Soldermask,Bot*%\n%TF.FilePolarity,Negative*%")
+    assert inch.text.contains("%MOIN*%")
+    assert inch.text.contains("X1000000Y-500000D03*")
+    assert inch.text.contains("%ADD10C,0.0100*%")
+    opts.precision = .Five
+    let coarse = generate_gerber(layer, opts)?
+    assert coarse.text.contains("%FSLAX45Y45*%")
+    assert coarse.text.contains("X100000Y-50000D03*")
+    assert validate_gerber(coarse.text)? == coarse.stats
+    opts.unit = .Mm
+    assert coordinate(-15, opts)? == -2
+    assert coordinate(14, opts)? == 1
+    assert file_function(.Copper { number: 3, side: .Inr })? == "Copper,L3,Inr"
+    assert file_function(.Paste(.Top))? == "Paste,Top"
+    assert file_function(.Legend(.Bot))? == "Legend,Bot"
+    assert file_function(.Profile { plated: false })? == "Profile,NP"
+}
+
+test "profile polygons require no active aperture" {
+    let layer = FabLayer { function: .Profile { plated: false },
+                           graphics: [FabGraphic { shape: .Region(copper_zone()) }] }
+    let g = generate_gerber(layer, options())?
+    assert g.stats == GerberStats { regions: 1 }
+    assert validate_gerber(g.text)? == g.stats
+}
+
+test "reject invalid geometry and field overflows" {
+    let invalid = try generate_gerber(FabLayer { function: top(), pads: [shaped(.RoundRect(600000), 0)] }, options())
+    assert invalid.is_err()
+    let large = try plot_point(pt(10000000000, 0), options())
+    assert large.is_err()
+    let bad = try generate_ipc356(FabBoard { name: "x", tests: [
+        FabTestPoint { net: "A", kind: .Smd, at: pt(1000000000, 0), width: 100000 }
+    ] }, .Mm)
+    assert bad.is_err()
+    let hole = FabDrillHole { start: pt(0, 0), slot_end: .Some(pt(0, 0)), diameter: 250000, plated: true }
+    let slot = try generate_excellon(FabBoard { name: "x", drills: [hole] }, .Mm, .Merged)
+    assert slot.is_err()
+}
+
+test "full circles, negative offsets and nanometer widths survive serialization" {
+    let p = pt(1000001, -1000001)
+    let layer = FabLayer { function: top(), arcs: [
+        FabArc { start: p, end: p, center: pt(0, 0), clockwise: true, width: 100001 }
+    ], pads: [
+        FabPad { at: p, shape: .RoundRect(100000), width: 500001, height: 600001 }
+    ] }
+    let g = generate_gerber(layer, options())?
+    assert g.text.contains("%ADD10C,0.100001*%")
+    assert g.text.contains("X1000001Y1000001I-1000001J-1000001D01*")
+    assert g.text.contains("1,1,0.200,-0.1500005,-0.2000005,0*")
+    assert g.stats == validate_gerber(g.text)?
+}
+
+test "X2 functions participate in deduplication only when applicable" {
+    let pads: Vec<FabPad> = [FabPad { at: pt(0, 0), shape: .Circle, width: 500000, through: true },
+                FabPad { at: pt(1, 1), shape: .Circle, width: 500000, mask_defined: true }]
+    let layer = FabLayer { function: top(), pads }
+    let g = generate_gerber(layer, options())?
+    assert g.stats.apertures == 2
+    assert g.text.contains("%TA.AperFunction,ComponentPad*%")
+    assert g.text.contains("%TA.AperFunction,SMDPad,SMDef*%")
+    layer.function = .Legend(.Top)
+    let silk = generate_gerber(layer, options())?
+    assert silk.stats.apertures == 1
+    assert !silk.text.contains("AperFunction")
+    let opts = options()
+    opts.created = "bad*%M02*"
+    let invalid = try generate_gerber(layer, opts)
+    assert invalid.is_err()
+}

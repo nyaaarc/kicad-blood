@@ -1,0 +1,58 @@
+namespace gerber
+
+test "IPC fixed columns for via, component and SMT" {
+    let board = FabBoard { name: "prototype", tests: [
+        FabTestPoint { net: "VCC", reference: "C10", pin: "2", kind: .Smd, at: pt(-1000000, 2000000),
+                       width: 500000, height: 600000, access: 4, rotation_deg: -90, mask: 1 },
+        FabTestPoint { net: "GND", kind: .Via, at: pt(0, 0), drill: 300000, width: 600000, mask: 3 },
+        FabTestPoint { net: "GND", kind: .Through, reference: "J1", pin: "12", at: pt(1200000, -2500000),
+                       drill: 800000, width: 1700000 }
+    ] }
+    let lines = generate_ipc356(board, .Mm)?.lines()
+    assert lines.len() == 7
+    for row in lines { assert row.len() == 80 }
+    assert lines[0].trim() == "P  JOB prototype"
+    assert lines[1].trim() == "P  CODE 00"
+    assert lines[2].trim() == "P  UNITS CUST 1"
+    assert lines[3][0..20] == "317GND              "
+    assert lines[3][20..32] == "J1    -12   "
+    assert lines[3][32..41] == "D0800PA00"
+    assert lines[3][41..57] == "X+001200Y+002500"
+    assert lines[3][57..74] == "X1700Y0000R000 S0"
+    assert lines[4][20..41] == "VIA        MD0300PA00"
+    assert lines[4][72..80] == "S3      "
+    assert lines[5][0..3] == "327"
+    assert lines[5][32..41] == "      A04"
+    assert lines[5][41..74] == "X-001000Y-002000X0500Y0600R270 S1"
+    assert lines[6].trim() == "999"
+}
+
+test "IPC inch rounding, aliases and pin order" {
+    let p = FabTestPoint { net: "LONG_SIGNAL_NAME_A", kind: .Smd, reference: "U1", pin: "2",
+                           at: pt(25400000, 1270), width: 254000, access: 1 }
+    let q = p.clone()
+    q.pin = "1"
+    let board = FabBoard { name: "inch", tests: [p, q] }
+    let rows = generate_ipc356(board, .Inch)?.lines()
+    assert rows[2].trim() == "P  UNITS CUST 0"
+    assert rows[3].trim() == "P  NNAME00001 LONG_SIGNAL_NAME_A"
+    assert rows[4][3..17] == "NNAME00001    "
+    assert rows[4][27..31] == "1   "
+    assert rows[5][27..31] == "2   "
+    assert rows[5][41..62] == "X+010000Y-000001X0100"
+}
+
+test "IPC aliases avoid short net collisions and reject overflowing fields" {
+    let point = FabTestPoint { net: "NNAME00001", kind: .Through, reference: "P1", pin: "A1",
+                               at: pt(999999000, -999999000), width: 9999000, drill: 400000, plated: false }
+    let second = point.clone()
+    second.net = "very_long_net_identifier"
+    let board = FabBoard { name: "bounds", tests: [point, second] }
+    let rows = generate_ipc356(board, .Mm)?.lines()
+    assert rows[3].trim() == "P  NNAME00002 very_long_net_identifier"
+    assert rows[4][32..62] == "D0400UA00X+999999Y+999999X9999"
+    assert rows[5][3..13] == "NNAME00002"
+    board.tests[0].pin = "12345"
+    let result = try generate_ipc356(board, .Mm)
+    assert result.is_err()
+}

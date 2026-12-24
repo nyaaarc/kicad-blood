@@ -1,0 +1,113 @@
+namespace gerber
+
+/// Board space is in nanometers with Y down. Positive angles are visually
+/// counterclockwise. Layers contain only the shapes to plot on that layer.
+@derive(Copy, Eq)
+pub struct Point { pub x: i64, pub y: i64 }
+
+@derive(Copy)
+pub enum Unit { Mm, Inch }
+@derive(Copy)
+pub enum Precision { Five, Six }
+@derive(Copy)
+pub enum Side { Top, Bot, Inr }
+@derive(Copy)
+pub enum FileFunction {
+    Copper { number: u64, side: Side },
+    Soldermask(Side), Paste(Side), Legend(Side), Profile { plated: bool }
+}
+
+pub struct GerberOptions {
+    pub created: str,
+    pub unit: Unit = .Mm,
+    pub precision: Precision = .Six,
+    pub same_coordinates: str = "Original",
+    pub software: str = "Blood,KiCad-Blood,0.0.22"
+}
+
+pub struct FabBoard {
+    pub name: str,
+    pub layers: Vec<FabLayer> = [],
+    pub drills: Vec<FabDrillHole> = [],
+    pub tests: Vec<FabTestPoint> = []
+}
+
+pub struct FabLayer {
+    pub function: FileFunction,
+    pub pads: Vec<FabPad> = [],
+    pub tracks: Vec<FabTrack> = [],
+    pub arcs: Vec<FabArc> = [],
+    pub vias: Vec<FabVia> = [],
+    pub zones: Vec<FabZonePoly> = [],
+    pub graphics: Vec<FabGraphic> = []
+}
+
+/// Custom points are pad-local. A chamfer mask uses bits 1,2,4,8
+/// clockwise from top left before rotation.
+pub enum PadShape {
+    Circle, Rectangle, Obround, Polygon(u64), RoundRect(i64),
+    Chamfer { cut: i64, corners: u64 }, Custom(Vec<Point>)
+}
+
+pub struct FabPad {
+    pub at: Point,
+    pub shape: PadShape,
+    pub width: i64,
+    pub height: i64 = 0,
+    pub rotation_mdeg: i64 = 0,
+    pub through: bool = false,
+    pub mask_defined: bool = false
+}
+
+@derive(Copy)
+pub struct FabVia { pub at: Point, pub diameter: i64 }
+
+@derive(Copy)
+pub struct FabTrack { pub start: Point, pub end: Point, pub width: i64 }
+
+/// Clockwise describes the visible sweep on the board. Equal endpoints
+/// specify a full circle.
+@derive(Copy)
+pub struct FabArc {
+    pub start: Point, pub end: Point, pub center: Point,
+    pub clockwise: bool, pub width: i64
+}
+
+pub struct FabZonePoly {
+    pub outer: Vec<Point>,
+    pub holes: Vec<Vec<Point>> = []
+}
+
+pub enum GraphicShape { Line(FabTrack), Arc(FabArc), Region(FabZonePoly), Flash(FabPad) }
+pub struct FabGraphic { pub shape: GraphicShape, pub clear: bool = false }
+
+/// Slots use the two end-circle centers, excluding the cutter radius.
+@derive(Copy)
+pub struct FabDrillHole {
+    pub start: Point,
+    pub slot_end: Option<Point> = .None,
+    pub diameter: i64,
+    pub plated: bool
+}
+
+@derive(Copy)
+pub enum TestKind { Through, Smd, Via }
+
+/// Access is the layer number or zero for both sides. A zero height
+/// denotes a circular feature. Mask bits 1 and 2 mean covered top and bottom.
+pub struct FabTestPoint {
+    pub net: str,
+    pub kind: TestKind,
+    pub reference: str = "",
+    pub pin: str = "",
+    pub at: Point,
+    pub width: i64,
+    pub height: i64 = 0,
+    pub drill: i64 = 0,
+    pub plated: bool = true,
+    pub access: u64 = 0,
+    pub rotation_deg: i64 = 0,
+    pub mask: u64 = 0
+}
+
+pub struct Invalid { pub reason: str }

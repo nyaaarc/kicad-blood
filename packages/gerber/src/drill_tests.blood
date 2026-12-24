@@ -1,0 +1,37 @@
+namespace gerber
+
+priv fn holes() -> FabBoard {
+    let a = pt(25400000, 12700000)
+    let b = pt(-12700000, 0)
+    FabBoard { name: "board", drills: [
+        FabDrillHole { start: a, diameter: 300001, plated: true },
+        FabDrillHole { start: b, diameter: 300000, plated: true },
+        FabDrillHole { start: a, slot_end: .Some(b), diameter: 300000, plated: true },
+        FabDrillHole { start: b, slot_end: .Some(a), diameter: 300000, plated: false },
+        FabDrillHole { start: a, diameter: 254000, plated: false }
+    ] }
+}
+
+test "separate drill slots, point hits and exact tool table" {
+    let files = generate_excellon(holes(), .Mm, .Separate)?
+    assert files.len() == 2
+    assert files[0].name == "board-PTH.drl"
+    assert files[1].name == "board-NPTH.drl"
+    assert files[0].text.starts_with("M48\nFMAT,2\nMETRIC,TZ\nT1C0.300\nT2C0.300001\n%\nG90\nG05\n")
+    assert files[0].text.contains("X25.400Y-12.700G85X-12.700Y0.000\nG05\n")
+    assert files[1].text.contains("X-12.700Y0.000G85X25.400Y-12.700")
+    assert files[0].stats == DrillStats { tools: 2, hits: 2, slots: 1 }
+    assert files[1].stats == DrillStats { tools: 2, hits: 1, slots: 1 }
+}
+
+test "merged inch drill map shares tools across plating" {
+    let files = generate_excellon(holes(), .Inch, .Merged)?
+    assert files.len() == 1
+    assert files[0].name == "board.drl"
+    assert files[0].text.contains("INCH,TZ\nT1C0.0100")
+    assert files[0].text.contains("X1.0000Y-0.5000G85X-0.5000Y0.0000")
+    assert files[0].stats == DrillStats { tools: 3, hits: 3, slots: 2 }
+    assert files[0].tools[1].hits == 1
+    assert files[0].tools[1].slots == 2
+    assert files[0].tools[1].plated == 2
+}

@@ -1,0 +1,56 @@
+namespace gerber
+
+priv fn bad_gerber(s: str) -> bool {
+    let result = try validate_gerber(s)
+    result.is_err()
+}
+
+priv fn bad_drill(s: str) -> bool {
+    let result = try validate_excellon(s)
+    result.is_err()
+}
+
+test "reject missing format, undefined apertures and broken Gerber structure" {
+    let fs = "%FSLAX46Y46*%"
+    assert bad_gerber("M02*")
+    assert bad_gerber("%FSLAX45Y46*%M02*")
+    assert bad_gerber("${fs}D10*%ADD10C,0.1*%M02*")
+    assert bad_gerber("${fs}%ADD10C,0.1*%D11*M02*")
+    assert bad_gerber("${fs}%ADD10C,0.1*%X10Y0D01*M02*")
+    assert bad_gerber("${fs}G36*G36*G37*M02*")
+    assert bad_gerber("${fs}G37*M02*")
+    assert bad_gerber("${fs}G36*M02*")
+    assert bad_gerber("${fs}G36*G37*")
+    assert bad_gerber("${fs}M02*G01*")
+    assert bad_gerber("${fs}M02")
+    assert bad_gerber("${fs}%ADD10C,0.1*%D10*G36*D03*G37*M02*")
+    let stats = validate_gerber("${fs}%ADD10C,0.1*%D10*G04 D11*X0Y0D02*X1Y1D01*D03*M02*")?
+    assert stats == GerberStats { flashes: 1, apertures: 1, strokes: 1 }
+}
+
+test "validate drill counts and reject missing tool, bad slot and missing M30" {
+    for f in generate_excellon(holes(), .Mm, .Separate)? {
+        assert validate_excellon(f.text)? == f.stats
+    }
+    let files = generate_excellon(holes(), .Inch, .Merged)?
+    assert validate_excellon(files[0].text)? == files[0].stats
+    let head = "M48\nFMAT,2\nMETRIC,TZ\nT1C0.300\n%\n"
+    assert bad_drill("${head}T2\nX1Y2\nM30")
+    assert bad_drill("${head}X1Y2\nM30")
+    assert bad_drill("${head}T1\nX1Y2G85X4\nM30")
+    assert bad_drill("${head}T1\nX1Y2\n")
+    assert bad_drill("${head}M30\nT1")
+    assert bad_drill("M48\n%\nM30")
+    assert bad_drill("M48\nFMAT,2\nMETRIC,TZ\nT1C-0.4\n%\nM30")
+    assert bad_drill("M48\nFMAT,2\nMETRIC,TZ\nT1C0.000\n%\nM30")
+}
+
+test "empty layers, empty drill jobs and IPC jobs" {
+    let empty = FabBoard { name: "empty" }
+    let g = generate_gerber(FabLayer { function: .Legend(.Top) }, options())?
+    assert validate_gerber(g.text)? == GerberStats {}
+    for f in generate_excellon(empty, .Mm, .Separate)? {
+        assert validate_excellon(f.text)? == DrillStats {}
+    }
+    assert generate_ipc356(empty, .Mm)?.lines().len() == 4
+}

@@ -1,0 +1,177 @@
+namespace gerber
+
+priv fn digit_end(s: str, offset: u64) -> u64 {
+    let i = offset
+    while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 { i += 1 }
+    i
+}
+
+priv fn number(s: str) -> u64 fails { Invalid } {
+    require(!s.is_empty() && s.len() <= 9 && digit_end(s, 0) == s.len(), "expected tool number")?
+    let n = 0u64
+    for i in 0..s.len() { n = n * 10 + (s.byte(i) - 48).to_u64() }
+    n
+}
+
+priv struct GerberCheck {
+    defined: Set<u64>,
+    stats: GerberStats = GerberStats {},
+    format: bool = false,
+    selected: bool = false,
+    inside: bool = false,
+    drawing: bool = false,
+    ended: bool = false
+}
+
+priv fn parameter(mut state: GerberCheck, block: str) fails { Invalid } {
+    require(block.ends_with("*"), "unterminated Gerber parameter")?
+    if block.starts_with("AM") { return }
+    for raw in block.split("*") {
+        let command = raw.trim()
+        if command.starts_with("FS") {
+            require(!state.format && !state.drawing &&
+                    (command == "FSLAX46Y46" || command == "FSLAX45Y45"), "bad or repeated FS")?
+            state.format = true
+        } else if command.starts_with("ADD") {
+            let end = digit_end(command, 3)
+            let id = number(command[3..end])?
+            require(end < command.len() && id >= 10 && !state.defined.contains(id), "invalid ADD")?
+            state.defined.insert(id)
+            state.stats.apertures += 1
+        }
+    }
+}
+
+priv fn operation(mut state: GerberCheck, cmd: str) fails { Invalid } {
+    require(!state.ended, "operation after M02")?
+    if cmd.starts_with("G04") { return }
+    if cmd == "M02" {
+        require(!state.inside, "unclosed region")?
+        state.ended = true
+    } else if cmd == "G36" {
+        require(state.format && !state.inside, "nested region or missing FS")?
+        state.drawing = true
+        state.inside = true
+    } else if cmd == "G37" {
+        require(state.inside, "unmatched G37")?
+        state.stats.regions += 1
+        state.inside = false
+    } else if cmd.contains("D") {
+        let offset = cmd.find("D") ?? 0
+        let id = number(cmd[offset + 1..cmd.len()])?
+        require(state.format, "FS required before plotting")?
+        state.drawing = true
+        if id >= 10 {
+            require(state.defined.contains(id) && !state.inside, "undefined or misplaced aperture")?
+            state.selected = true
+        } else if id == 1 {
+            require(state.inside || state.selected, "draw without aperture")?
+            if !state.inside { state.stats.strokes += 1 }
+        } else if id == 3 {
+            require(state.selected && !state.inside, "invalid flash")?
+            state.stats.flashes += 1
+        } else { require(id == 2, "invalid D-code")? }
+    } else {
+        require(cmd == "G01" || cmd == "G02" || cmd == "G03" || cmd == "G75" ||
+                cmd == "G74" || cmd == "G90", "unknown Gerber operation")?
+    }
+}
+
+/// Check the emitted absolute 4.5/4.6 dialect. Extended commands are
+/// delimited by percent signs, so macro primitives cannot masquerade as draws.
+pub fn validate_gerber(text: str) -> GerberStats fails { Invalid } {
+    let state = GerberCheck { defined: Set.new() }
+    let extended = false
+    for part in text.split("%") {
+        let block = part.trim()
+        if extended {
+            require(!state.ended, "parameter after M02")?
+            parameter(mut state, block)?
+        } else if !block.is_empty() {
+            require(block.ends_with("*"), "unterminated Gerber command")?
+            for raw in block.split("*") {
+                let cmd = raw.trim()
+                if !cmd.is_empty() { operation(mut state, cmd)? }
+            }
+        }
+        extended = !extended
+    }
+    require(extended && state.ended && state.format, "missing percent delimiter, M02 or FS")?
+    state.stats
+}
+
+priv fn decimal_end(s: str, start: u64) -> u64 fails { Invalid } {
+    let i = start
+    if i < s.len() && (s.byte(i) == 45 || s.byte(i) == 43) { i += 1 }
+    let end = digit_end(s, i)
+    require(end > i, "missing digits")?
+    if end < s.len() && s.byte(end) == 46 {
+        end = digit_end(s, end + 1)
+    }
+    end
+}
+
+priv fn drill_xy(s: str) fails { Invalid } {
+    require(s.starts_with("X"), "expected drill X")?
+    let y = decimal_end(s, 1)?
+    require(y < s.len() && s.byte(y) == 89, "expected drill Y")?
+    require(decimal_end(s, y + 1)? == s.len(), "invalid drill coordinate")?
+}
+
+/// Check the Excellon 2 header, tool declarations, hits, slots and trailer.
+pub fn validate_excellon(text: str) -> DrillStats fails { Invalid } {
+    let stats = DrillStats {}
+    let tools = Set.new<u64>()
+    let started = false
+    let format = false
+    let units = false
+    let body = false
+    let selected = false
+    let ended = false
+    for raw in text.lines() {
+        let s = raw.trim()
+        if s.is_empty() || s.starts_with(";") { continue }
+        require(!ended, "data after M30")?
+        if !started {
+            require(s == "M48", "expected M48")?
+            started = true
+        } else if !body {
+            if s == "FMAT,2" { format = true }
+            else if s == "METRIC,TZ" || s == "INCH,TZ" { units = true }
+            else if s == "%" || s == "M95" {
+                require(format && units, "incomplete drill header")?
+                body = true
+            } else if s.starts_with("T") {
+                let end = digit_end(s, 1)
+                let id = number(s[1..end])?
+                require(id > 0 && !tools.contains(id) && end < s.len() && s.byte(end) == 67,
+                        "invalid drill tool definition")?
+                require(decimal_end(s, end + 1)? == s.len() && s.byte(end + 1) != 45, "invalid diameter")?
+                let positive = false
+                for i in end + 1..s.len() {
+                    if s.byte(i) >= 49 && s.byte(i) <= 57 { positive = true }
+                }
+                require(positive, "zero drill diameter")?
+                tools.insert(id)
+                stats.tools += 1
+            } else { fail Invalid { reason: "unexpected drill header command" } }
+        } else if s == "M30" { ended = true }
+        else if s.starts_with("T") {
+            let id = number(s[1..s.len()])?
+            require(id == 0 || tools.contains(id), "undefined drill tool")?
+            selected = id != 0
+        } else if s.starts_with("X") {
+            require(selected, "missing drill tool")?
+            let coords = s.split("G85")
+            drill_xy(coords[0])?
+            if coords.len() == 1 { stats.hits += 1 }
+            else {
+                require(coords.len() == 2, "multiple G85 commands")?
+                drill_xy(coords[1])?
+                stats.slots += 1
+            }
+        } else { require(s == "G05" || s == "G90", "unexpected drill command")? }
+    }
+    require(ended, "missing M30")?
+    stats
+}

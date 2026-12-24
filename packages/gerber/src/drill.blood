@@ -1,0 +1,88 @@
+namespace gerber
+
+@derive(Copy)
+pub enum DrillMode { Separate, Merged }
+
+@derive(Copy, Eq)
+pub struct DrillStats { pub tools: u64 = 0, pub hits: u64 = 0, pub slots: u64 = 0 }
+
+@derive(Copy)
+pub struct DrillTool {
+    pub number: u64,
+    pub diameter: i64,
+    pub hits: u64 = 0,
+    pub slots: u64 = 0,
+    pub plated: u64 = 0
+}
+
+pub struct DrillFile {
+    pub name: str,
+    pub text: str,
+    pub tools: Vec<DrillTool>,
+    pub stats: DrillStats
+}
+
+priv fn drill_point(p: Point, unit: Unit) -> str fails { Invalid } {
+    check_point(p)?
+    let x = dimension(2 * p.x, unit)
+    let y = dimension(-2 * p.y, unit)
+    "X${x}Y$y"
+}
+
+priv fn drill_file(board: FabBoard, unit: Unit, plated: Option<bool>) -> DrillFile fails { Invalid } {
+    let suffix = match plated { .Some(true) => "-PTH", .Some(false) => "-NPTH", .None => "" }
+    let units = if unit is .Mm { "METRIC" } else { "INCH" }
+    let text = "M48\nFMAT,2\n$units,TZ\n"
+    let order: Vec<u64> = []
+    for i in 0..board.drills.len() {
+        let h = board.drills[i]
+        if plated is .Some(want) && h.plated != want { continue }
+        length(h.diameter)?
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let d = board.drills[a].diameter.cmp(board.drills[b].diameter)
+        if d is .Equal { a.cmp(b) } else { d }
+    }
+    let tools: Vec<DrillTool> = []
+    let stats = DrillStats {}
+    let body = "%\nG90\nG05\n"
+    for i in order {
+        let h = board.drills[i]
+        if tools.is_empty() || tools[tools.len() - 1].diameter != h.diameter {
+            stats.tools += 1
+            let number = stats.tools
+            tools.push(DrillTool { number, diameter: h.diameter })
+            text.push("T${number}C${dimension(h.diameter * 2, unit)}\n")
+            body.push("T$number\n")
+        }
+        let index = stats.tools - 1
+        let tool = tools[index]
+        if h.plated { tool.plated += 1 }
+        let start = drill_point(h.start, unit)?
+        if h.slot_end is .Some(end) {
+            require(end != h.start, "slot endpoints must be distinct")?
+            let finish = drill_point(end, unit)?
+            body.push("${start}G85$finish\nG05\n")
+            tool.slots += 1
+            stats.slots += 1
+        } else {
+            body.push("$start\n")
+            tool.hits += 1
+            stats.hits += 1
+        }
+        tools[index] = tool
+    }
+    text.push(body)
+    text.push("M30\n")
+    DrillFile { name: "${board.name}$suffix.drl", text, tools, stats }
+}
+
+/// Explicit decimal coordinates remove dependence on the reader's implicit
+/// TZ digit count. Separate mode always returns PTH first, then NPTH.
+pub fn generate_excellon(board: FabBoard, unit: Unit, mode: DrillMode) -> Vec<DrillFile> fails { Invalid } {
+    match mode {
+        .Separate => [drill_file(board, unit, .Some(true))?, drill_file(board, unit, .Some(false))?],
+        .Merged => [drill_file(board, unit, .None)?]
+    }
+}

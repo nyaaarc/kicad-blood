@@ -1,0 +1,110 @@
+namespace gerber
+
+priv fn field(value: str, width: u64) -> str fails { Invalid } {
+    require(value.len() <= width, "IPC field overflow")?
+    for c in value.chars() { require(c >= 32 && c <= 126, "IPC requires printable ASCII")? }
+    let out = value.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn record(mut text: str, value: str) fails { Invalid } {
+    text.push(field(value, 80)?)
+    text.push("\n")
+}
+
+priv fn ipc_position(n: i64, divisor: i64) -> str fails { Invalid } {
+    let value = rounded(n, divisor)
+    require(absolute(value) <= 999999, "IPC coordinate too large")?
+    let sign = if value < 0 { "-" } else { "+" }
+    "$sign${padded(absolute(value).to_u64(), 6)}"
+}
+
+priv fn ipc_size(n: i64, divisor: i64) -> str fails { Invalid } {
+    require(n >= 0 && n <= 10000 * divisor, "IPC dimension out of range")?
+    let size = rounded(n, divisor)
+    require(size <= 9999 && (size > 0 || n == 0), "IPC feature cannot be represented")?
+    padded(size.to_u64(), 4)
+}
+
+priv fn ipc_test(p: FabTestPoint, net: str, divisor: i64) -> str fails { Invalid } {
+    check_point(p.at)?
+    require(p.mask <= 3 && p.access <= 99 && p.width > 0, "invalid IPC test point")?
+    let code = if p.kind is .Smd { "327" } else { "317" }
+    let out = "$code${field(net, 14)?}   "
+    if p.kind is .Via {
+        out.push("VIA        M")
+    } else {
+        out.push("${field(p.reference, 6)?}-${field(p.pin, 4)?} ")
+    }
+    if p.kind is .Smd {
+        require(p.drill == 0, "SMD point cannot have a drill")?
+        out.push("      ")
+    } else {
+        require(p.drill > 0, "through point requires a drill")?
+        let plating = if p.plated { "P" } else { "U" }
+        out.push("D${ipc_size(p.drill, divisor)?}$plating")
+    }
+    let access = padded(p.access, 2)
+    let x = ipc_position(p.at.x, divisor)?
+    let y = ipc_position(-p.at.y, divisor)?
+    let width = ipc_size(p.width, divisor)?
+    let height = ipc_size(p.height, divisor)?
+    let rotation = padded(((p.rotation_deg % 360 + 360) % 360).to_u64(), 3)
+    out.push("A${access}X${x}Y${y}X${width}Y${height}R$rotation S${p.mask}")
+    out
+}
+
+priv fn ipc_order(a: FabTestPoint, b: FabTestPoint) -> std.Ordering {
+    let net = a.net.cmp(b.net)
+    if !(net is .Equal) { return net }
+    let designator = if a.kind is .Via {
+        if b.kind is .Via { std.Ordering.Equal } else { "VIA".cmp(b.reference) }
+    } else if b.kind is .Via { a.reference.cmp("VIA") } else { a.reference.cmp(b.reference) }
+    if !(designator is .Equal) { return designator }
+    a.pin.cmp(b.pin)
+}
+
+/// Stable net/reference/pin order. Use NNAME aliases for long or spaced
+/// names without conflating nets that share their first fourteen bytes.
+pub fn generate_ipc356(board: FabBoard, unit: Unit) -> str fails { Invalid } {
+    let divisor = if unit is .Mm { 1000i64 } else { 2540i64 }
+    let code = if unit is .Mm { "1" } else { "0" }
+    let text = ""
+    record(mut text, "P  JOB ${board.name}")?
+    record(mut text, "P  CODE 00")?
+    record(mut text, "P  UNITS CUST $code")?
+    let order: Vec<u64> = []
+    let nets = Set.new<str>()
+    for i in 0..board.tests.len() {
+        order.push(i)
+        nets.insert(board.tests[i].net.clone())
+    }
+    order.sort_by { a, b =>
+        let result = ipc_order(board.tests[a], board.tests[b])
+        if result is .Equal { a.cmp(b) } else { result }
+    }
+    let aliases = Map.new<str, str>()
+    let next = 1u64
+    for i in order {
+        let name = board.tests[i].net.clone()
+        if (name.len() > 14 || name.contains(" ")) && !aliases.contains(name) {
+            let alias = "NNAME${padded(next, 5)}"
+            while nets.contains(alias) {
+                next += 1
+                alias = "NNAME${padded(next, 5)}"
+            }
+            require(next <= 99999 && name.len() <= 58, "IPC net alias overflow")?
+            record(mut text, "P  $alias $name")?
+            aliases.insert(move name, move alias)
+            next += 1
+        }
+    }
+    for i in order {
+        let p = board.tests[i]
+        let net = if p.net.is_empty() { "N/C" } else { aliases.lookup(p.net) ?? p.net.clone() }
+        record(mut text, ipc_test(p, net, divisor)?)?
+    }
+    record(mut text, "999")?
+    text
+}

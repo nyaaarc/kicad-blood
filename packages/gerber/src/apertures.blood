@@ -1,0 +1,124 @@
+namespace gerber
+
+// Store macro bodies without names. The table assigns a stable name only
+// after deduplicating geometry and X2 attributes together.
+priv struct Apertures {
+    ids: Map<str, u64>,
+    definitions: str = ""
+}
+
+priv fn register(mut table: Apertures, function: str, shape: str) -> u64 {
+    let key = "$function:$shape"
+    if table.ids.lookup(key) is .Some(id) { return id }
+    let id = 10 + table.ids.len()
+    table.ids.insert(move key, id)
+    let name = if shape.ends_with("*") {
+        table.definitions.push("%AMPad$id*$shape%\n")
+        "Pad$id"
+    } else { shape.clone() }
+    if !function.is_empty() { table.definitions.push("%TA.AperFunction,$function*%\n") }
+    table.definitions.push("%ADD$id$name*%\n")
+    if !function.is_empty() { table.definitions.push("%TD*%\n") }
+    id
+}
+
+priv fn circle(diameter: i64, unit: Unit) -> str fails { Invalid } {
+    length(diameter)?
+    "C,${dimension(2 * diameter, unit)}"
+}
+
+priv fn bar(w: i64, h: i64, rotation: str, unit: Unit) -> str {
+    "21,1,${dimension(w * 2, unit)},${dimension(h * 2, unit)},0,0,$rotation*"
+}
+
+// A pair of bars and corner discs also covers a rotated obround when
+// the radius is exactly half the shorter side.
+priv fn rounded_pad(w: i64, h: i64, diameter: i64, rotation: str, unit: Unit) -> str fails { Invalid } {
+    require(diameter > 0 && diameter <= w && diameter <= h, "invalid corner radius")?
+    let dx = w - diameter
+    let dy = h - diameter
+    let body = ""
+    if dx > 0 { body.push(bar(dx, h, rotation, unit)) }
+    if dy > 0 { body.push(bar(w, dy, rotation, unit)) }
+    let size = dimension(2 * diameter, unit)
+    for x in [-dx, dx] {
+        for y in [-dy, dy] {
+            body.push("1,1,$size,${dimension(x, unit)},${dimension(y, unit)},$rotation*")
+            if dy == 0 { break }
+        }
+        if dx == 0 { break }
+    }
+    body
+}
+
+priv fn outline(points: Vec<Point>, rotation: str, unit: Unit) -> str fails { Invalid } {
+    let count = points.len()
+    if count > 1 && points[0] == points[count - 1] { count -= 1 }
+    require(count >= 3 && count <= 5000, "invalid outline vertex count")?
+    let body = "4,1,$count"
+    for i in 0..=count {
+        let p = points[i % count]
+        body.push(",${dimension(p.x, unit)},${dimension(-p.y, unit)}")
+    }
+    body.push(",$rotation*")
+    body
+}
+
+priv fn chamfer(w: i64, h: i64, cut: i64, corners: u64, rotation: str, unit: Unit) -> str fails { Invalid } {
+    require(cut > 0 && cut <= std.num.min(w, h) / 2 && corners > 0 && corners <= 15,
+            "invalid chamfer")?
+    let points: Vec<Point> = []
+    let bit = 1u64
+    for i in 0..4 {
+        let sx = if i == 0 || i == 3 { -1i64 } else { 1i64 }
+        let sy = if i < 2 { -1i64 } else { 1i64 }
+        let x = sx * w
+        let y = sy * h
+        if (corners / bit) % 2 == 1 {
+            let a = Point { x, y: y - sy * 2 * cut }
+            let b = Point { x: x - sx * 2 * cut, y }
+            let first = if i % 2 == 0 { a } else { b }
+            if points.is_empty() || points[points.len() - 1] != first { points.push(first) }
+            points.push(if i % 2 == 0 { b } else { a })
+        } else { points.push(Point { x, y }) }
+        bit *= 2
+    }
+    outline(points, rotation, unit)?
+}
+
+priv fn pad_shape(p: FabPad, unit: Unit) -> str fails { Invalid } {
+    let w = p.width
+    let h = p.height
+    let rotation = angle(p.rotation_mdeg)
+    if p.shape is .Custom(vertices) {
+        let points: Vec<Point> = []
+        for v in vertices {
+            check_point(v)?
+            points.push(Point { x: 2 * v.x, y: 2 * v.y })
+        }
+        return outline(points, rotation, unit)?
+    }
+    length(w)?
+    let width = dimension(w * 2, unit)
+    if p.shape is .Circle { return "C,$width" }
+    if p.shape is .Polygon(n) {
+        require(n >= 3 && n <= 12, "regular polygon requires 3 to 12 vertices")?
+        return "P,${width}X${n}X$rotation"
+    }
+    length(h)?
+    if p.shape is .RoundRect(r) {
+        length(r)?
+        return rounded_pad(w, h, 2 * r, rotation, unit)?
+    }
+    if p.shape is .Chamfer { cut, corners } {
+        return chamfer(w, h, cut, corners, rotation, unit)?
+    }
+    if p.rotation_mdeg % 90000 != 0 {
+        if p.shape is .Rectangle { return bar(w, h, rotation, unit) }
+        return rounded_pad(w, h, std.num.min(w, h), rotation, unit)?
+    }
+    let kind = if p.shape is .Rectangle { "R" } else { "O" }
+    let height = dimension(h * 2, unit)
+    if p.rotation_mdeg % 180000 == 0 { "$kind,${width}X$height" }
+    else { "$kind,${height}X$width" }
+}

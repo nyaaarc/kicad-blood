@@ -1,0 +1,20 @@
+namespace gerber
+
+priv fn pt(x: i64, y: i64) -> Point { Point { x, y } }
+priv fn top() -> FileFunction { .Copper { number: 1, side: .Top } }
+priv fn options() -> GerberOptions { GerberOptions { created: "2026-01-01T00:00:00Z" } }
+
+test "macro flashes and X2 deduplication" {
+    let pad = FabPad { at: pt(1200000, 50), shape: .RoundRect(100000),
+                       width: 1400000, height: 800000, rotation_mdeg: 22500 }
+    let layer = FabLayer { function: top(), pads: [pad.clone(), pad] }
+    let file = generate_gerber(layer, options())?
+    assert file.text.starts_with("%TF.GenerationSoftware,Blood,KiCad-Blood,0.0.22*%")
+    assert file.text.contains("%FSLAX46Y46*%\n%MOMM*%")
+    assert file.text.contains("%AMPad10*21,1,1.200,0.800,0,0,22.5*")
+    assert file.text.contains("1,1,0.200,-0.600,-0.300,22.5*")
+    assert file.text.contains("%TA.AperFunction,SMDPad,CuDef*%\n%ADD10Pad10*%")
+    assert file.text.contains("X1200000Y-50D03*\nX1200000Y-50D03*")
+    assert file.stats.apertures == 1
+    assert file.stats.flashes == 2
+}
