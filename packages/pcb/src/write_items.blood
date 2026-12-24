@@ -1,0 +1,189 @@
+namespace pcb
+
+fn write_insert(mut out: str, insert: Insert) {
+    if insert.arc is .Some(a) {
+        out.push(" (arc (start ${xy(a.start)}) (mid ${xy(a.mid)}) (end ${xy(a.end)}))")
+    } else { out.push(" "); out.push(insert.raw) }
+}
+
+fn write_points(mut out: str, p: Points) {
+    out.push(" (pts")
+    let j = 0u64
+    for i in 0..p.vertices.len() {
+        while j < p.inserts.len() && p.inserts[j].index <= i {
+            write_insert(mut out, p.inserts[j])
+            j += 1
+        }
+        out.push(" (xy ${xy(p.vertices[i])})")
+    }
+    while j < p.inserts.len() { write_insert(mut out, p.inserts[j]); j += 1 }
+    out.push(")")
+}
+
+fn write_polygon(mut out: str, tag: str, p: Polygon) {
+    out.push(" ($tag")
+    string_field(mut out, "layer", p.layer)
+    if p.island { out.push(" (island)") }
+    write_points(mut out, p.points)
+    finish(mut out, p.extra)
+}
+
+fn write_zone(mut out: str, z: Zone) {
+    out.push(" (zone")
+    if z.named_net { out.push(" (net ${quoted(z.net_name)})") }
+    else { out.push(" (net ${z.net}) (net_name ${quoted(z.net_name)})") }
+    if z.layers.len() == 1 { string_field(mut out, "layer", z.layers[0]) }
+    else { write_names(mut out, "layers", z.layers) }
+    string_field(mut out, "uuid", z.uuid)
+    string_field(mut out, "name", z.name)
+    if !z.hatch.is_empty() { out.push(" (hatch ${z.hatch} ${geom.format_mm(z.hatch_pitch)})") }
+    if z.priority is .Some(v) { out.push(" (priority $v)") }
+    if !z.connect_pads.is_empty() || z.clearance.is_some() || !z.connect_extra.is_empty() {
+        out.push(" (connect_pads")
+        if !z.connect_pads.is_empty() { out.push(" ${z.connect_pads}") }
+        length(mut out, "clearance", z.clearance)
+        finish(mut out, z.connect_extra)
+    }
+    length(mut out, "min_thickness", z.min_thickness)
+    if z.keepout is .Some(k) {
+        out.push(" (keepout")
+        atom_field(mut out, "tracks", k.tracks)
+        atom_field(mut out, "vias", k.vias)
+        atom_field(mut out, "pads", k.pads)
+        atom_field(mut out, "copperpour", k.copperpour)
+        atom_field(mut out, "footprints", k.footprints)
+        finish(mut out, k.extra)
+    }
+    if z.fill is .Some(f) {
+        out.push(" (fill")
+        if f.enabled { out.push(" yes") }
+        atom_field(mut out, "mode", f.mode)
+        length(mut out, "thermal_gap", f.thermal_gap)
+        length(mut out, "thermal_bridge_width", f.thermal_bridge_width)
+        atom_field(mut out, "smoothing", f.smoothing)
+        length(mut out, "radius", f.radius)
+        if f.island_removal_mode is .Some(v) { out.push(" (island_removal_mode $v)") }
+        finish(mut out, f.extra)
+    }
+    for p in z.polygons { write_polygon(mut out, "polygon", p) }
+    for p in z.filled_polygons { write_polygon(mut out, "filled_polygon", p) }
+    finish(mut out, z.extra)
+}
+
+fn write_graphic(mut out: str, g: Graphic, prefix: str) {
+    let suffix = match g.kind {
+        .Line => "line", .Rect => "rect", .Circle => "circle", .Arc => "arc",
+        .Poly => "poly", .Curve => "curve", .Text => "text", .TextBox => "text_box",
+        .Dimension => "dimension",
+    }
+    if g.kind == .Dimension { out.push(" (dimension") }
+    else { out.push(" (${prefix}_$suffix") }
+    if g.kind == .Text || g.kind == .TextBox {
+        if !g.text_kind.is_empty() { out.push(" ${g.text_kind}") }
+        out.push(" ${quoted(g.text)}")
+    }
+    atom_field(mut out, "type", g.dimension_type)
+    bit(mut out, "locked", g.locked)
+    match g.kind {
+        .Line | .Rect => out.push(" (start ${xy(g.start)}) (end ${xy(g.end)})"),
+        .Arc => out.push(" (start ${xy(g.start)}) (mid ${xy(g.mid)}) (end ${xy(g.end)})"),
+        .Circle => out.push(" (center ${xy(g.center)}) (end ${xy(g.end)})"),
+        .Text => write_at(mut out, g.at, g.rotation),
+        .TextBox if g.points.vertices.is_empty() => out.push(" (start ${xy(g.start)}) (end ${xy(g.end)})"),
+        _ => write_points(mut out, g.points),
+    }
+    if !g.stroke_type.is_empty() || !g.stroke_extra.is_empty() {
+        out.push(" (stroke")
+        length(mut out, "width", g.width)
+        atom_field(mut out, "type", g.stroke_type)
+        finish(mut out, g.stroke_extra)
+    } else { length(mut out, "width", g.width) }
+    atom_field(mut out, "fill", g.fill)
+    if g.knockout { out.push(" (layer ${quoted(g.layer)} knockout)") }
+    else { string_field(mut out, "layer", g.layer) }
+    bit(mut out, "unlocked", g.unlocked)
+    if g.kind == .TextBox && g.rotation != 0.0 { out.push(" (angle ${decimal(g.rotation)})") }
+    string_field(mut out, "uuid", g.uuid)
+    finish(mut out, g.extra)
+}
+
+fn write_attr(mut out: str, a: Attributes) {
+    if !a.smd && !a.through_hole && !a.exclude_from_pos_files && !a.exclude_from_bom &&
+        !a.board_only && !a.dnp && a.extra.is_empty() { return }
+    out.push(" (attr")
+    if a.smd { out.push(" smd") }
+    if a.through_hole { out.push(" through_hole") }
+    if a.exclude_from_pos_files { out.push(" exclude_from_pos_files") }
+    if a.exclude_from_bom { out.push(" exclude_from_bom") }
+    if a.board_only { out.push(" board_only") }
+    if a.dnp { out.push(" dnp") }
+    finish(mut out, a.extra)
+}
+
+fn write_pad(mut out: str, p: Pad, parent_rotation: f64) {
+    let kind = match p.kind {
+        .Smd => "smd", .ThruHole => "thru_hole", .NpThruHole => "np_thru_hole", .Connect => "connect",
+    }
+    let shape = match p.shape {
+        .Circle => "circle", .Rect => "rect", .Oval => "oval", .RoundRect => "roundrect",
+        .Trapezoid => "trapezoid", .Custom => "custom",
+    }
+    out.push(" (pad ${quoted(p.number)} $kind $shape")
+    write_at(mut out, p.at, p.rotation + parent_rotation)
+    out.push(" (size ${xy(p.size)})")
+    if p.drill is .Some(d) {
+        if d.oval { out.push(" (drill oval ${xy(d.size)}") }
+        else { out.push(" (drill ${geom.format_mm(d.size.x)}") }
+        if d.offset != ORIGIN { out.push(" (offset ${xy(d.offset)})") }
+        finish(mut out, d.extra)
+    }
+    write_names(mut out, "layers", p.layers)
+    ratio(mut out, "roundrect_rratio", p.roundrect_rratio)
+    if p.named_net { out.push(" (net ${quoted(p.net_name)})") }
+    else if p.net != 0 || !p.net_name.is_empty() { out.push(" (net ${p.net} ${quoted(p.net_name)})") }
+    length(mut out, "clearance", p.clearance)
+    length(mut out, "solder_mask_margin", p.solder_mask_margin)
+    length(mut out, "solder_paste_margin", p.solder_paste_margin)
+    length(mut out, "thermal_bridge_width", p.thermal_bridge_width)
+    length(mut out, "thermal_gap", p.thermal_gap)
+    ratio(mut out, "solder_paste_margin_ratio", p.solder_paste_margin_ratio)
+    if p.zone_connect is .Some(v) { out.push(" (zone_connect $v)") }
+    string_field(mut out, "uuid", p.uuid)
+    finish(mut out, p.extra)
+}
+
+fn triple(v: Triple) -> str { "${decimal(v.x)} ${decimal(v.y)} ${decimal(v.z)}" }
+
+fn emit_footprint(mut out: str, f: Footprint, embedded: bool) {
+    out.push(" (footprint ${quoted(f.library_link)}")
+    header(mut out, f.version, f.generator, f.generator_version)
+    bit(mut out, "locked", f.locked)
+    bit(mut out, "placed", f.placed)
+    string_field(mut out, "layer", f.layer)
+    string_field(mut out, "uuid", f.uuid)
+    if embedded || f.at != ORIGIN || f.rotation != 0.0 { write_at(mut out, f.at, f.rotation) }
+    string_field(mut out, "descr", f.descr)
+    string_field(mut out, "tags", f.tags)
+    for p in f.properties {
+        out.push(" (property ${quoted(p.name)} ${quoted(p.value)}")
+        write_at(mut out, p.at, p.rotation)
+        string_field(mut out, "layer", p.layer)
+        bit(mut out, "hide", p.hide)
+        bit(mut out, "unlocked", p.unlocked)
+        string_field(mut out, "uuid", p.uuid)
+        finish(mut out, p.extra)
+    }
+    write_attr(mut out, f.attr)
+    for g in f.graphics { write_graphic(mut out, g, "fp") }
+    for p in f.pads { write_pad(mut out, p, f.rotation) }
+    for z in f.zones { write_zone(mut out, z) }
+    for g in f.groups { write_group(mut out, g) }
+    for m in f.models {
+        let o = m.offset
+        out.push(" (model ${quoted(m.path)}")
+        out.push(" (offset (xyz ${geom.format_mm(o.x)} ${geom.format_mm(o.y)} ${geom.format_mm(o.z)}))")
+        out.push(" (scale (xyz ${triple(m.scale)})) (rotate (xyz ${triple(m.rotate)}))")
+        finish(mut out, m.extra)
+    }
+    finish(mut out, f.extra)
+}

@@ -1,0 +1,169 @@
+namespace pcb
+
+/// Call after editing the net table directly. Sparse numeric IDs never size an array.
+pub fn Board.index_nets(mut b: Board) {
+    b.net_ids = Map.new<i64,u64>()
+    b.net_names = Map.new<str,i64>()
+    for i in 0..b.nets.len() {
+        b.net_ids.insert(b.nets[i].id, i)
+        b.net_names.insert(b.nets[i].name.clone(), b.nets[i].id)
+    }
+}
+
+pub fn Board.net_index(b: Board, id: i64) -> Option<u64> { b.net_ids.lookup(id) }
+pub fn Board.net_id(b: Board, name: str) -> Option<i64> { b.net_names.lookup(name) }
+pub fn Board.net_name(b: Board, id: i64) -> Option<view str> {
+    let .Some(i) = b.net_index(id) else { return .None }
+    .Some(b.nets[i].name)
+}
+
+fn named_id(b: Board, name: str) -> i64 fails { std.Malformed } {
+    if name.is_empty() { return 0 }
+    let .Some(id) = b.net_id(name) else { fail std.Malformed { at: 0 } }
+    id
+}
+
+fn route_net(b: Board, d: sexpr.Document, i: u64) -> i64 fails { std.Malformed, std.Overflow } {
+    if d.node(required(d, i, 1)?).kind == .Quoted { return named_id(b, first(d, i)?)? }
+    integer(d, i)?
+}
+
+fn read_route(mut b: Board, d: sexpr.Document, id: u64) fails { std.Malformed, std.Overflow } {
+    let start: Option<geom.Pt> = .None
+    let end: Option<geom.Pt> = .None
+    let mid: Option<geom.Pt> = .None
+    let width: Option<i64> = .None
+    let layer = ""
+    let net = 0i64
+    let uuid = ""
+    let locked = false
+    let extra = Vec.new<str>()
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "start" => start = .Some(point(d, i)?),
+            "mid" => mid = .Some(point(d, i)?),
+            "end" => end = .Some(point(d, i)?),
+            "width" => width = .Some(nm(d, i, 1)?),
+            "layer" => layer = first(d, i)?,
+            "net" => net = route_net(b, d, i)?,
+            "uuid" | "tstamp" => uuid = first(d, i)?,
+            "locked" => locked = flag(d, i)?,
+            _ => extra.push(d.raw(i).to_owned()),
+        }
+    }
+    let at = d.node(id).start
+    let .Some(a) = start else { fail std.Malformed { at } }
+    let .Some(c) = end else { fail std.Malformed { at } }
+    let .Some(w) = width else { fail std.Malformed { at } }
+    if layer.is_empty() { fail std.Malformed { at } }
+    if d.has_head(id, "arc") {
+        let .Some(m) = mid else { fail std.Malformed { at } }
+        b.arcs.push(Arc { start: a, mid: m, end: c, width: w, layer: move layer, net,
+                          uuid: move uuid, locked, extra: move extra })
+    } else {
+        b.segments.push(Segment { start: a, end: c, width: w, layer: move layer, net,
+                                uuid: move uuid, locked, extra: move extra })
+    }
+}
+
+fn read_via(b: Board, d: sexpr.Document, id: u64) -> Via fails { std.Malformed, std.Overflow } {
+    let v = Via { at: ORIGIN, size: 0, drill: 0 }
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "blind" => v.kind = .Blind,
+            "micro" => v.kind = .Micro,
+            "through" => v.kind = .Through,
+            "at" => v.at = point(d, i)?,
+            "size" => v.size = nm(d, i, 1)?,
+            "drill" => v.drill = nm(d, i, 1)?,
+            "layers" => v.layers = names(d, i)?,
+            "net" => v.net = route_net(b, d, i)?,
+            "uuid" | "tstamp" => v.uuid = first(d, i)?,
+            "locked" => v.locked = flag(d, i)?,
+            "free" => v.free = flag(d, i)?,
+            _ => v.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move v
+}
+
+fn read_nets(mut b: Board, d: sexpr.Document, nodes: Vec<u64>) fails { std.Malformed, std.Overflow } {
+    // Name-only net declarations use deterministic internal IDs. Resolve
+    // numeric declarations first so mixed input cannot shadow a numeric ID.
+    for i in nodes {
+        if !d.has_head(i, "net") { continue }
+        if d.node(required(d, i, 1)?).kind == .Quoted {
+            b.nets.push(Net { id: 0, name: first(d, i)?, named: true })
+        } else {
+            let n = integer(d, i)?
+            if b.net_ids.contains(n) { fail std.Malformed { at: d.node(i).start } }
+            b.net_ids.insert(n, b.nets.len())
+            b.nets.push(Net { id: n, name: value(d, i, 2)? })
+        }
+    }
+    let next = 1i64
+    for n in mut b.nets {
+        if n.named && !n.name.is_empty() {
+            while b.net_ids.contains(next) { next += 1 }
+            n.id = next
+            next += 1
+        }
+    }
+    b.index_nets()
+}
+
+pub fn from_sexpr(d: sexpr.Document) -> Board fails { std.Malformed, std.Overflow } {
+    if !d.has_head(0, "kicad_pcb") { fail std.Malformed { at: d.node(0).start } }
+    let b = Board {}
+    let nodes = fields(d, 0, 1)
+    read_nets(mut b, d, nodes)?
+    for i in nodes {
+        match key(d, i) {
+            "version" => b.version = integer(d, i)?,
+            "generator" => b.generator = first(d, i)?,
+            "generator_version" => b.generator_version = first(d, i)?,
+            "general" => {
+                for j in fields(d, i, 1) {
+                    match key(d, j) {
+                        "thickness" => b.general.thickness = nm(d, j, 1)?,
+                        "legacy_teardrops" => b.general.legacy_teardrops = flag(d, j)?,
+                        _ => b.general.extra.push(d.raw(j).to_owned()),
+                    }
+                }
+            },
+            "paper" => b.paper = read_paper(d, i)?,
+            "title_block" => b.title_block = read_title(d, i)?,
+            "layers" => {
+                for row in fields(d, i, 1) { b.layers.push(read_layer(d, row)?) }
+            },
+            "setup" => b.setup = read_setup(d, i)?,
+            "net" => {},
+            "footprint" => {
+                let f = read_footprint(d, i)?
+                for p in mut f.pads { if p.named_net { p.net = named_id(b, p.net_name)? } }
+                for z in mut f.zones { if z.named_net { z.net = named_id(b, z.net_name)? } }
+                b.footprints.push(move f)
+            },
+            "segment" | "arc" => read_route(mut b, d, i)?,
+            "via" => {
+                let v = read_via(b, d, i)?
+                b.vias.push(move v)
+            },
+            "zone" => {
+                let z = read_zone(d, i)?
+                if z.named_net { z.net = named_id(b, z.net_name)? }
+                b.zones.push(move z)
+            },
+            "group" => b.groups.push(read_group(d, i)?),
+            tag => {
+                if graphic_kind(tag) is .Some(kind) { b.graphics.push(read_graphic(d, i, kind)?) }
+                else { b.extra.push(d.raw(i).to_owned()) }
+            },
+        }
+    }
+    move b
+}
+
+pub fn parse_pcb(source: str) -> Board fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    from_sexpr(sexpr.parse(source.clone())?)?
+}

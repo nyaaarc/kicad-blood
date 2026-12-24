@@ -1,0 +1,203 @@
+namespace pcb
+
+@derive(Copy)
+pub struct Placement { at: geom.Pt, rotation: f64 }
+
+fn rounded(n: f64) -> i64 fails { std.Overflow } {
+    if !(n >= -9223372036854775808.0 && n < 9223372036854775808.0) { fail std.Overflow {} }
+    n.round().to_i64()
+}
+
+// Board Y grows downwards, so a positive KiCad angle maps +X toward -Y.
+// Embedded back-side geometry has already been mirrored by KiCad.
+fn world(p: geom.Pt, placement: Placement) -> geom.Pt fails { std.Overflow } {
+    let a = placement.rotation.rem_euclid(360.0)
+    if a == 0.0 || a == 90.0 || a == 180.0 || a == 270.0 {
+        let t = geom.Transform { turns: (4 - (a / 90.0).to_u8()) % 4,
+            offset: geom.Vec2 { x: placement.at.x, y: placement.at.y } }
+        return t.apply(p)?
+    }
+    let radians = a * 0.017453292519943295
+    let c = radians.cos()
+    let s = radians.sin()
+    let x = rounded(p.x.to_f64() * c + p.y.to_f64() * s)?
+    let y = rounded(p.y.to_f64() * c - p.x.to_f64() * s)?
+    geom.Pt { x: placement.at.x.checked_add(x)?, y: placement.at.y.checked_add(y)? }
+}
+
+pub fn pad_world(f: Footprint, p: Pad) -> Placement fails { std.Overflow } {
+    let at = world(p.at, Placement { at: f.at, rotation: f.rotation })?
+    Placement { at, rotation: (f.rotation + p.rotation).rem_euclid(360.0) }
+}
+
+/// Centerline geometry. A circle is one self-contained loop whose start
+/// and end coincide on the rim. An arc retains its on-curve middle point.
+@derive(Copy, Eq)
+pub enum EdgeKind { Line, Arc, Circle }
+@derive(Eq)
+pub struct Edge {
+    kind: EdgeKind = .Line
+    start: geom.Pt
+    end: geom.Pt
+    mid: geom.Pt = ORIGIN
+    center: geom.Pt = ORIGIN
+}
+
+pub struct OutlineLoop { edges: Vec<Edge> }
+
+fn edge_path(mut edges: Vec<Edge>, vertices: [geom.Pt], t: Placement) fails { std.Overflow } {
+    if vertices.len() < 2 { return }
+    let a = world(vertices[vertices.len() - 1], t)?
+    for v in vertices {
+        let b = world(v, t)?
+        if a != b { edges.push(Edge { start: a, end: b }) }
+        a = b
+    }
+}
+
+fn polygon_edges(mut edges: Vec<Edge>, p: Points, t: Placement) fails { std.Overflow } {
+    if p.inserts.is_empty() { edge_path(mut edges, p.vertices, t)?; return }
+    let start = edges.len()
+    let j = 0u64
+    let previous: Option<geom.Pt> = .None
+    for i in 0..=p.vertices.len() {
+        while j < p.inserts.len() && p.inserts[j].index <= i {
+            if p.inserts[j].arc is .Some(a) {
+                let first = world(a.start, t)?
+                let last = world(a.end, t)?
+                if previous is .Some(v) && v != first { edges.push(Edge { start: v, end: first }) }
+                edges.push(Edge { kind: .Arc, start: first, mid: world(a.mid, t)?, end: last })
+                previous = .Some(last)
+            }
+            j += 1
+        }
+        if i == p.vertices.len() { break }
+        let q = world(p.vertices[i], t)?
+        if previous is .Some(v) && v != q { edges.push(Edge { start: v, end: q }) }
+        previous = .Some(q)
+    }
+    if edges.len() > start && previous is .Some(v) && v != edges[start].start {
+        edges.push(Edge { start: v, end: edges[start].start })
+    }
+}
+
+fn collect_edges(mut edges: Vec<Edge>, graphics: Vec<Graphic>, t: Placement) fails { std.Overflow } {
+    for g in graphics {
+        if g.layer != "Edge.Cuts" { continue }
+        match g.kind {
+            .Line => edges.push(Edge { start: world(g.start, t)?, end: world(g.end, t)? }),
+            .Arc => edges.push(Edge { kind: .Arc, start: world(g.start, t)?,
+                                     mid: world(g.mid, t)?, end: world(g.end, t)? }),
+            .Circle => {
+                let p = world(g.end, t)?
+                edges.push(Edge { kind: .Circle, start: p, end: p, center: world(g.center, t)? })
+            },
+            .Rect => {
+                let vertices = [g.start, geom.Pt { x: g.end.x, y: g.start.y },
+                                g.end, geom.Pt { x: g.start.x, y: g.end.y }]
+                edge_path(mut edges, vertices, t)?
+            },
+            .Poly => polygon_edges(mut edges, g.points, t)?,
+            _ => {},
+        }
+    }
+}
+
+pub fn outline_edges(b: Board) -> Vec<Edge> fails { std.Overflow } {
+    let edges = Vec.new<Edge>()
+    collect_edges(mut edges, b.graphics, Placement { at: ORIGIN, rotation: 0.0 })?
+    for f in b.footprints {
+        collect_edges(mut edges, f.graphics, Placement { at: f.at, rotation: f.rotation })?
+    }
+    move edges
+}
+
+fn include(mut bounds: geom.BBox, point: geom.Pt) {
+    bounds.min = geom.BBox.new(bounds.min, point).min
+    bounds.max = geom.BBox.new(bounds.max, point).max
+}
+
+// Calculate the circumcenter relative to the first point. Only extrema
+// on the same side of the endpoint chord as the midpoint lie on this arc.
+fn curve_bounds(mut bounds: geom.BBox, e: Edge) fails { std.Overflow } {
+    let origin = if e.kind == .Circle { e.center } else { e.start }
+    let x = e.end.x.to_f64() - origin.x.to_f64()
+    let y = e.end.y.to_f64() - origin.y.to_f64()
+    let cx = 0.0
+    let cy = 0.0
+    let radius = (x*x + y*y).sqrt()
+    let side = 0.0
+    if e.kind == .Arc {
+        include(mut bounds, e.mid)
+        let u = e.mid.x.to_f64() - origin.x.to_f64()
+        let v = e.mid.y.to_f64() - origin.y.to_f64()
+        side = x*v - y*u
+        if side == 0.0 { return }
+        let a = x*x + y*y
+        let b = u*u + v*v
+        cx = (a*v - b*y) / (2.0*side)
+        cy = (b*x - a*u) / (2.0*side)
+        radius = (cx*cx + cy*cy).sqrt()
+    }
+    for i in 0u64..4 {
+        let dx = cx
+        let dy = cy
+        if i == 0 { dx += radius }
+        if i == 1 { dx -= radius }
+        if i == 2 { dy += radius }
+        if i == 3 { dy -= radius }
+        if e.kind == .Circle || (x*dy - y*dx)*side >= 0.0 {
+            include(mut bounds, geom.Pt { x: origin.x.checked_add(rounded(dx)?)?,
+                                         y: origin.y.checked_add(rounded(dy)?)? })
+        }
+    }
+}
+
+/// Unstroked Edge.Cuts bounds, including open paths and circular extrema.
+pub fn outline_bounds(b: Board) -> Option<geom.BBox> fails { std.Overflow } {
+    let edges = outline_edges(b)?
+    if edges.is_empty() { return .None }
+    let bounds = geom.BBox.new(edges[0].start, edges[0].end)
+    for e in edges {
+        include(mut bounds, e.start)
+        include(mut bounds, e.end)
+        if e.kind != .Line { curve_bounds(mut bounds, e)? }
+    }
+    .Some(bounds)
+}
+
+/// Join exact endpoints, reversing source edges where necessary. Exclude
+/// open chains. Valid KiCad loops have degree two at every vertex.
+pub fn outline_loops(b: Board) -> Vec<OutlineLoop> fails { std.Overflow } {
+    let remaining = outline_edges(b)?
+    let loops = Vec.new<OutlineLoop>()
+    while !remaining.is_empty() {
+        let seed = remaining.pop() ?? break
+        let edges = Vec.new<Edge>()
+        let tip = seed.end
+        let start = seed.start
+        let circle = seed.kind == .Circle
+        edges.push(move seed)
+        while tip != start {
+            let found = false
+            for i in 0..remaining.len() {
+                if remaining[i].kind == .Circle || (tip != remaining[i].start && tip != remaining[i].end) { continue }
+                let e = remaining.swap_remove(i) ?? break
+                if e.end == tip {
+                    let old = e.start
+                    e.start = tip
+                    e.end = old
+                }
+                tip = e.end
+                edges.push(move e)
+                found = true
+                break
+            }
+            if !found { break }
+        }
+        if tip == start && (edges.len() > 1 || circle) {
+            loops.push(OutlineLoop { edges: move edges })
+        }
+    }
+    move loops
+}

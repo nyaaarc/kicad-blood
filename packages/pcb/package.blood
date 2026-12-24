@@ -1,0 +1,4 @@
+Package {
+    name: "pcb"
+    deps: [Dep { name: "sexpr" }, Dep { name: "geom" }]
+}

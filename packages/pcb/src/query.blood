@@ -1,0 +1,153 @@
+namespace pcb
+
+pub fn Footprint.property(f: Footprint, name: str) -> Option<view str> {
+    for p in f.properties { if p.name == name { return .Some(p.value) } }
+    for g in f.graphics {
+        if g.kind != .Text { continue }
+        if (name == "Reference" && g.text_kind == "reference") ||
+           (name == "Value" && g.text_kind == "value") { return .Some(g.text) }
+    }
+    .None
+}
+
+pub fn Board.footprint_index(b: Board, reference: str) -> Option<u64> {
+    for i in 0..b.footprints.len() {
+        if b.footprints[i].property("Reference") is .Some(r) {
+            if r == reference { return .Some(i) }
+        }
+    }
+    .None
+}
+
+pub fn footprint_by_reference(b: Board, reference: str) -> Option<view Footprint> {
+    let .Some(i) = b.footprint_index(reference) else { return .None }
+    .Some(b.footprints[i])
+}
+
+@derive(Copy, Eq)
+pub struct Connectivity {
+    net: i64
+    pads: u64 = 0
+    tracks: u64 = 0
+    arcs: u64 = 0
+    vias: u64 = 0
+    zones: u64 = 0
+}
+
+/// Logical membership in declaration order, including net zero if declared.
+/// Keepouts are constraints, not conductive zones.
+pub fn connectivity(b: Board) -> Vec<Connectivity> {
+    let counts = Vec.with_capacity<Connectivity>(b.nets.len())
+    for n in b.nets { counts.push(Connectivity { net: n.id }) }
+    for f in b.footprints {
+        for p in f.pads { if b.net_index(p.net) is .Some(i) { counts[i].pads += 1 } }
+        count_zones(b, f.zones, mut counts)
+    }
+    for s in b.segments { if b.net_index(s.net) is .Some(i) { counts[i].tracks += 1 } }
+    for a in b.arcs { if b.net_index(a.net) is .Some(i) { counts[i].arcs += 1 } }
+    for v in b.vias { if b.net_index(v.net) is .Some(i) { counts[i].vias += 1 } }
+    count_zones(b, b.zones, mut counts)
+    move counts
+}
+
+fn count_zones(b: Board, zones: Vec<Zone>, mut counts: Vec<Connectivity>) {
+    for z in zones {
+        if z.keepout.is_none() && b.net_index(z.net) is .Some(i) { counts[i].zones += 1 }
+    }
+}
+
+pub fn net_connectivity(b: Board, id: i64) -> Option<Connectivity> {
+    let .Some(i) = b.net_index(id) else { return .None }
+    .Some(connectivity(b)[i])
+}
+
+pub fn move_footprint(mut b: Board, reference: str, at: geom.Pt) -> bool {
+    let .Some(i) = b.footprint_index(reference) else { return false }
+    b.footprints[i].at = at
+    true
+}
+
+/// Rotate about the footprint origin by a delta in KiCad degrees. Text
+/// angles are stored in board space. Pad angles in memory are local.
+pub fn rotate_footprint(mut b: Board, reference: str, degrees: f64) -> bool {
+    let .Some(i) = b.footprint_index(reference) else { return false }
+    if !degrees.is_finite() { return false }
+    b.footprints[i].rotation += degrees
+    for p in mut b.footprints[i].properties { p.rotation += degrees }
+    for g in mut b.footprints[i].graphics {
+        if g.kind == .Text { g.rotation += degrees }
+    }
+    true
+}
+
+pub fn set_footprint_property(mut b: Board, reference: str, name: str, value: str) -> bool {
+    let .Some(i) = b.footprint_index(reference) else { return false }
+    for p in mut b.footprints[i].properties {
+        if p.name == name { p.value = value.clone(); return true }
+    }
+    for g in mut b.footprints[i].graphics {
+        if g.kind != .Text { continue }
+        if (name == "Reference" && g.text_kind == "reference") ||
+           (name == "Value" && g.text_kind == "value") { g.text = value.clone(); return true }
+    }
+    let layer = if b.footprints[i].layer == "B.Cu" { "B.Fab" } else { "F.Fab" }
+    let rotation = b.footprints[i].rotation
+    b.footprints[i].properties.push(Property { name: name.clone(), value: value.clone(),
+                                              layer: move layer, rotation, hide: true })
+    true
+}
+
+pub fn add_segment(mut b: Board, move segment: Segment) { b.segments.push(move segment) }
+pub fn add_via(mut b: Board, move via: Via) { b.vias.push(move via) }
+
+fn prune_groups(mut groups: Vec<Group>, removed: Set<str>) {
+    for g in mut groups { g.members.retain { m => !removed.contains(m) } }
+}
+
+fn remember(mut removed: Set<str>, uuid: str) {
+    if !uuid.is_empty() { let _ = removed.insert(uuid.clone()) }
+}
+
+/// UUIDs identify items, including children inside footprints. Also
+/// remove group references to the item and any deleted descendants.
+pub fn delete_by_uuid(mut b: Board, uuid: str) -> bool {
+    if uuid.is_empty() { return false }
+    let removed = Set.new<str>()
+    let before = b.footprints.len() + b.graphics.len() + b.groups.len() + b.zones.len() +
+                 b.segments.len() + b.arcs.len() + b.vias.len()
+    let nested = false
+    for f in b.footprints {
+        if f.uuid == uuid {
+            for x in f.graphics { remember(mut removed, x.uuid) }
+            for x in f.properties { remember(mut removed, x.uuid) }
+            for x in f.pads { remember(mut removed, x.uuid) }
+            for x in f.zones { remember(mut removed, x.uuid) }
+            for x in f.groups { remember(mut removed, x.uuid) }
+        }
+    }
+    for f in mut b.footprints {
+        let count = f.graphics.len() + f.properties.len() + f.pads.len() + f.zones.len() + f.groups.len()
+        f.graphics.retain { x => x.uuid != uuid }
+        f.properties.retain { x => x.uuid != uuid }
+        f.pads.retain { x => x.uuid != uuid }
+        f.zones.retain { x => x.uuid != uuid }
+        f.groups.retain { x => x.uuid != uuid }
+        if count != f.graphics.len() + f.properties.len() + f.pads.len() + f.zones.len() + f.groups.len() {
+            nested = true
+        }
+    }
+    b.footprints.retain { x => x.uuid != uuid }
+    b.graphics.retain { x => x.uuid != uuid }
+    b.groups.retain { x => x.uuid != uuid }
+    b.zones.retain { x => x.uuid != uuid }
+    b.segments.retain { x => x.uuid != uuid }
+    b.arcs.retain { x => x.uuid != uuid }
+    b.vias.retain { x => x.uuid != uuid }
+    let after = b.footprints.len() + b.graphics.len() + b.groups.len() + b.zones.len() +
+                b.segments.len() + b.arcs.len() + b.vias.len()
+    if !nested && before == after { return false }
+    remember(mut removed, uuid)
+    prune_groups(mut b.groups, removed)
+    for f in mut b.footprints { prune_groups(mut f.groups, removed) }
+    true
+}

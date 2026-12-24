@@ -1,0 +1,214 @@
+namespace pcb
+
+// Construct from the typed values, then use sexpr's canonical escaping and
+// whitespace for both newly rendered fields and preserved extension nodes.
+fn quoted(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$escaped\""
+}
+
+fn decimal(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    move s
+}
+
+fn xy(p: geom.Pt) -> str { "${geom.format_mm(p.x)} ${geom.format_mm(p.y)}" }
+
+fn write_at(mut out: str, p: geom.Pt, a: f64) {
+    out.push(" (at ${xy(p)}")
+    if a != 0.0 { out.push(" ${decimal(a)}") }
+    out.push(")")
+}
+
+fn string_field(mut out: str, name: str, s: str) {
+    if !s.is_empty() { out.push(" ($name ${quoted(s)})") }
+}
+
+fn atom_field(mut out: str, name: str, s: str) {
+    if !s.is_empty() { out.push(" ($name $s)") }
+}
+
+fn bit(mut out: str, name: str, on: bool) {
+    if on { out.push(" ($name yes)") }
+}
+
+fn length(mut out: str, name: str, n: Option<i64>) {
+    if n is .Some(v) { out.push(" ($name ${geom.format_mm(v)})") }
+}
+
+fn ratio(mut out: str, name: str, n: Option<f64>) {
+    if n is .Some(v) { out.push(" ($name ${decimal(v)})") }
+}
+
+fn write_names(mut out: str, tag: str, values: Vec<str>) {
+    out.push(" ($tag")
+    for s in values { out.push(" ${quoted(s)}") }
+    out.push(")")
+}
+
+fn finish(mut out: str, extra: Vec<str>) {
+    for s in extra { out.push(" "); out.push(s) }
+    out.push(")")
+}
+
+fn header(mut out: str, version: i64, generator: str, generator_version: str) {
+    if version != 0 { out.push(" (version $version)") }
+    string_field(mut out, "generator", generator)
+    string_field(mut out, "generator_version", generator_version)
+}
+
+fn write_title(mut out: str, t: TitleBlock) {
+    if t.title.is_empty() && t.date.is_empty() && t.rev.is_empty() && t.company.is_empty() &&
+        t.comments.is_empty() && t.extra.is_empty() { return }
+    out.push(" (title_block")
+    string_field(mut out, "title", t.title)
+    string_field(mut out, "date", t.date)
+    string_field(mut out, "rev", t.rev)
+    string_field(mut out, "company", t.company)
+    for c in t.comments { out.push(" (comment ${c.number} ${quoted(c.text)})") }
+    finish(mut out, t.extra)
+}
+
+fn write_layers(mut out: str, layers: Vec<Layer>) {
+    if layers.is_empty() { return }
+    out.push(" (layers")
+    for l in layers {
+        let kind = match l.kind {
+            .Signal => "signal", .Power => "power", .Mixed => "mixed",
+            .User => "user", .Jumper => "jumper", .Other => l.other_kind.clone(),
+        }
+        out.push(" (${l.id} ${quoted(l.name)} $kind")
+        if !l.alias.is_empty() { out.push(" ${quoted(l.alias)}") }
+        finish(mut out, l.extra)
+    }
+    out.push(")")
+}
+
+fn write_stackup(mut out: str, s: Stackup) {
+    if s.layers.is_empty() && s.copper_finish.is_empty() && !s.dielectric_constraints && s.extra.is_empty() { return }
+    out.push(" (stackup")
+    for l in s.layers {
+        out.push(" (layer ${quoted(l.name)}")
+        string_field(mut out, "type", l.kind)
+        string_field(mut out, "color", l.color)
+        if l.thickness is .Some(t) {
+            out.push(" (thickness ${geom.format_mm(t)}")
+            if l.locked { out.push(" locked") }
+            out.push(")")
+        }
+        string_field(mut out, "material", l.material)
+        ratio(mut out, "epsilon_r", l.epsilon_r)
+        ratio(mut out, "loss_tangent", l.loss_tangent)
+        finish(mut out, l.extra)
+    }
+    string_field(mut out, "copper_finish", s.copper_finish)
+    bit(mut out, "dielectric_constraints", s.dielectric_constraints)
+    finish(mut out, s.extra)
+}
+
+fn write_setup(mut out: str, s: Setup) {
+    out.push(" (setup")
+    write_stackup(mut out, s.stackup)
+    length(mut out, "pad_to_mask_clearance", s.pad_to_mask_clearance)
+    length(mut out, "solder_mask_min_width", s.solder_mask_min_width)
+    if s.aux_axis_origin is .Some(p) { out.push(" (aux_axis_origin ${xy(p)})") }
+    if s.grid_origin is .Some(p) { out.push(" (grid_origin ${xy(p)})") }
+    if !s.pcbplotparams.is_empty() {
+        out.push(" (pcbplotparams")
+        for p in s.pcbplotparams { out.push(" (${p.name}"); finish(mut out, p.arguments) }
+        out.push(")")
+    }
+    finish(mut out, s.extra)
+}
+
+fn write_group(mut out: str, g: Group) {
+    out.push(" (group ${quoted(g.name)}")
+    string_field(mut out, "uuid", g.uuid)
+    bit(mut out, "locked", g.locked)
+    write_names(mut out, "members", g.members)
+    finish(mut out, g.extra)
+}
+
+fn write_route_net(mut out: str, b: Board, id: i64) {
+    if b.net_index(id) is .Some(i) {
+        if b.nets[i].named { out.push(" (net ${quoted(b.nets[i].name)})"); return }
+    }
+    out.push(" (net $id)")
+}
+
+fn write_routing(mut out: str, b: Board) {
+    for s in b.segments {
+        out.push(" (segment (start ${xy(s.start)}) (end ${xy(s.end)}) (width ${geom.format_mm(s.width)})")
+        bit(mut out, "locked", s.locked)
+        string_field(mut out, "layer", s.layer)
+        write_route_net(mut out, b, s.net)
+        string_field(mut out, "uuid", s.uuid)
+        finish(mut out, s.extra)
+    }
+    for a in b.arcs {
+        out.push(" (arc (start ${xy(a.start)}) (mid ${xy(a.mid)}) (end ${xy(a.end)}) (width ${geom.format_mm(a.width)})")
+        bit(mut out, "locked", a.locked)
+        string_field(mut out, "layer", a.layer)
+        write_route_net(mut out, b, a.net)
+        string_field(mut out, "uuid", a.uuid)
+        finish(mut out, a.extra)
+    }
+    for v in b.vias {
+        out.push(" (via")
+        if v.kind == .Blind { out.push(" blind") }
+        if v.kind == .Micro { out.push(" micro") }
+        out.push(" (at ${xy(v.at)}) (size ${geom.format_mm(v.size)}) (drill ${geom.format_mm(v.drill)})")
+        write_names(mut out, "layers", v.layers)
+        bit(mut out, "free", v.free)
+        bit(mut out, "locked", v.locked)
+        write_route_net(mut out, b, v.net)
+        string_field(mut out, "uuid", v.uuid)
+        finish(mut out, v.extra)
+    }
+}
+
+pub fn to_sexpr(b: Board) -> sexpr.Document fails { sexpr.SyntaxError } {
+    let out = "(kicad_pcb"
+    header(mut out, b.version, b.generator, b.generator_version)
+    out.push(" (general")
+    if b.general.thickness != 0 { out.push(" (thickness ${geom.format_mm(b.general.thickness)})") }
+    let legacy = if b.general.legacy_teardrops { "yes" } else { "no" }
+    out.push(" (legacy_teardrops $legacy)")
+    finish(mut out, b.general.extra)
+    if !b.paper.name.is_empty() {
+        out.push(" (paper ${quoted(b.paper.name)}")
+        if b.paper.name == "User" { out.push(" ${xy(b.paper.size)}") }
+        if b.paper.portrait { out.push(" portrait") }
+        out.push(")")
+    }
+    write_title(mut out, b.title_block)
+    write_layers(mut out, b.layers)
+    write_setup(mut out, b.setup)
+    for n in b.nets {
+        out.push(" (net")
+        if !n.named { out.push(" ${n.id}") }
+        out.push(" ${quoted(n.name)})")
+    }
+    for f in b.footprints { emit_footprint(mut out, f, true) }
+    for g in b.graphics { write_graphic(mut out, g, "gr") }
+    write_routing(mut out, b)
+    for z in b.zones { write_zone(mut out, z) }
+    for g in b.groups { write_group(mut out, g) }
+    finish(mut out, b.extra)
+    sexpr.parse(move out)?
+}
+
+pub fn write_pcb(b: Board) -> str fails { sexpr.SyntaxError, std.Malformed } {
+    to_sexpr(b)?.canonical()?
+}
+
+pub fn footprint_to_sexpr(f: Footprint) -> sexpr.Document fails { sexpr.SyntaxError } {
+    let out = ""
+    emit_footprint(mut out, f, false)
+    sexpr.parse(move out)?
+}
+
+pub fn write_footprint(f: Footprint) -> str fails { sexpr.SyntaxError, std.Malformed } {
+    footprint_to_sexpr(f)?.canonical()?
+}

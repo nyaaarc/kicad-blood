@@ -1,0 +1,208 @@
+namespace pcb
+
+// Preorder jumps keep traversal linear even for large copper pours.
+fn fields(d: sexpr.Document, id: u64, skip: u64) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    let i = id + 1
+    let n = 0u64
+    while i < d.node(id).after {
+        if n >= skip { ids.push(i) }
+        n += 1
+        i = d.node(i).after
+    }
+    ids
+}
+
+fn key(d: sexpr.Document, id: u64) -> view str {
+    if d.node(id).kind != .List { return d.raw(id) }
+    if id + 1 < d.node(id).after { return d.raw(id + 1) }
+    ""
+}
+
+fn required(d: sexpr.Document, id: u64, index: u64) -> u64 fails { std.Malformed } {
+    let .Some(i) = d.child(id, index) else { fail std.Malformed { at: d.node(id).start } }
+    i
+}
+
+fn value(d: sexpr.Document, id: u64, index: u64) -> str fails { std.Malformed } {
+    d.value(required(d, id, index)?)?
+}
+
+fn first(d: sexpr.Document, id: u64) -> str fails { std.Malformed } {
+    value(d, id, 1)?
+}
+
+fn names(d: sexpr.Document, id: u64) -> Vec<str> fails { std.Malformed } {
+    let result = Vec.new<str>()
+    for i in fields(d, id, 1) { result.push(d.value(i)?) }
+    result
+}
+
+fn scalar(d: sexpr.Document, id: u64, index: u64) -> bool {
+    if d.child(id, index) is .Some(i) { return d.node(i).kind != .List }
+    false
+}
+
+fn flag(d: sexpr.Document, id: u64) -> bool fails { std.Malformed } {
+    if !scalar(d, id, 1) { return true }
+    let s = first(d, id)?
+    if s == "yes" || s == "true" || s == "1" { return true }
+    if s == "no" || s == "false" || s == "0" { return false }
+    fail std.Malformed { at: d.node(id).start }
+}
+
+fn integer(d: sexpr.Document, id: u64) -> i64 fails { std.Malformed, std.Overflow } {
+    d.integer(required(d, id, 1)?)?
+}
+
+fn nm(d: sexpr.Document, id: u64, index: u64) -> i64 fails { std.Malformed, std.Overflow } {
+    let i = required(d, id, index)?
+    try { d.nm(i)? } catch {
+        std.Malformed { .. } => fail std.Malformed { at: d.node(i).start },
+        _ => ?
+    }
+}
+
+fn real(d: sexpr.Document, id: u64, index: u64) -> f64 fails { std.Malformed } {
+    let n = d.number(required(d, id, index)?)?
+    if !n.is_finite() { fail std.Malformed { at: d.node(id).start } }
+    n
+}
+
+fn point(d: sexpr.Document, id: u64) -> geom.Pt fails { std.Malformed, std.Overflow } {
+    geom.Pt { x: nm(d, id, 1)?, y: nm(d, id, 2)? }
+}
+
+fn angle(d: sexpr.Document, id: u64) -> f64 fails { std.Malformed } {
+    if scalar(d, id, 3) && value(d, id, 3)? != "unlocked" { return real(d, id, 3)? }
+    0.0
+}
+
+fn field_point(d: sexpr.Document, id: u64, tag: str) -> geom.Pt fails { std.Malformed, std.Overflow } {
+    let .Some(i) = d.find_child(id, tag) else { fail std.Malformed { at: d.node(id).start } }
+    point(d, i)?
+}
+
+fn read_points(d: sexpr.Document, id: u64) -> Points fails { std.Malformed, std.Overflow } {
+    let pts = Points {}
+    let i = id + 2
+    while i < d.node(id).after {
+        if d.has_head(i, "xy") { pts.vertices.push(point(d, i)?) }
+        else if d.has_head(i, "arc") {
+            let arc = geom.Arc { start: field_point(d, i, "start")?, mid: field_point(d, i, "mid")?,
+                                 end: field_point(d, i, "end")? }
+            pts.inserts.push(Insert { index: pts.vertices.len(), arc: .Some(arc) })
+        }
+        else { pts.inserts.push(Insert { index: pts.vertices.len(), raw: d.raw(i).to_owned() }) }
+        i = d.node(i).after
+    }
+    pts
+}
+
+fn read_layer(d: sexpr.Document, id: u64) -> Layer fails { std.Malformed, std.Overflow } {
+    let tag = value(d, id, 2)?
+    let kind: LayerKind = match tag {
+        "signal" => .Signal, "power" => .Power, "mixed" => .Mixed,
+        "user" => .User, "jumper" => .Jumper, _ => .Other,
+    }
+    let l = Layer { id: d.integer(required(d, id, 0)?)?, name: first(d, id)?, kind }
+    if kind == .Other { l.other_kind = move tag }
+    for i in fields(d, id, 3) {
+        if d.node(i).kind == .Quoted { l.alias = d.value(i)? }
+        else { l.extra.push(d.raw(i).to_owned()) }
+    }
+    l
+}
+
+fn read_stack_layer(d: sexpr.Document, id: u64) -> StackLayer fails { std.Malformed, std.Overflow } {
+    let s = StackLayer { name: first(d, id)? }
+    let sublayer = false
+    for i in fields(d, id, 2) {
+        // A second dielectric sublayer has its own material and thickness.
+        if key(d, i) == "addsublayer" { sublayer = true }
+        if sublayer { s.extra.push(d.raw(i).to_owned()); continue }
+        match key(d, i) {
+            "type" => s.kind = first(d, i)?,
+            "material" => s.material = first(d, i)?,
+            "color" => s.color = first(d, i)?,
+            "thickness" => {
+                s.thickness = .Some(nm(d, i, 1)?)
+                s.locked = scalar(d, i, 2) && value(d, i, 2)? == "locked"
+            },
+            "epsilon_r" => s.epsilon_r = .Some(real(d, i, 1)?),
+            "loss_tangent" => s.loss_tangent = .Some(real(d, i, 1)?),
+            _ => s.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move s
+}
+
+fn read_stackup(d: sexpr.Document, id: u64) -> Stackup fails { std.Malformed, std.Overflow } {
+    let s = Stackup {}
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "layer" => s.layers.push(read_stack_layer(d, i)?),
+            "copper_finish" => s.copper_finish = first(d, i)?,
+            "dielectric_constraints" => s.dielectric_constraints = flag(d, i)?,
+            _ => s.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move s
+}
+
+fn read_setup(d: sexpr.Document, id: u64) -> Setup fails { std.Malformed, std.Overflow } {
+    let s = Setup {}
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "stackup" => s.stackup = read_stackup(d, i)?,
+            "pad_to_mask_clearance" => s.pad_to_mask_clearance = .Some(nm(d, i, 1)?),
+            "solder_mask_min_width" => s.solder_mask_min_width = .Some(nm(d, i, 1)?),
+            "aux_axis_origin" => s.aux_axis_origin = .Some(point(d, i)?),
+            "grid_origin" => s.grid_origin = .Some(point(d, i)?),
+            "pcbplotparams" => {
+                for j in fields(d, i, 1) {
+                    let args = Vec.new<str>()
+                    for a in fields(d, j, 1) { args.push(d.raw(a).to_owned()) }
+                    s.pcbplotparams.push(PlotParam { name: key(d, j).to_owned(), arguments: move args })
+                }
+            },
+            _ => s.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move s
+}
+
+fn read_title(d: sexpr.Document, id: u64) -> TitleBlock fails { std.Malformed, std.Overflow } {
+    let t = TitleBlock {}
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "title" => t.title = first(d, i)?,
+            "date" => t.date = first(d, i)?,
+            "company" => t.company = first(d, i)?,
+            "rev" => t.rev = first(d, i)?,
+            "comment" => t.comments.push(Comment { number: integer(d, i)?, text: value(d, i, 2)? }),
+            _ => t.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move t
+}
+
+fn read_paper(d: sexpr.Document, id: u64) -> Paper fails { std.Malformed, std.Overflow } {
+    let p = Paper { name: first(d, id)? }
+    if p.name == "User" { p.size = geom.Pt { x: nm(d, id, 2)?, y: nm(d, id, 3)? } }
+    for i in fields(d, id, 2) { if d.raw(i) == "portrait" { p.portrait = true } }
+    move p
+}
+
+fn read_group(d: sexpr.Document, id: u64) -> Group fails { std.Malformed } {
+    let g = Group { name: first(d, id)? }
+    for i in fields(d, id, 2) {
+        match key(d, i) {
+            "uuid" | "id" => g.uuid = first(d, i)?,
+            "members" => g.members = names(d, i)?,
+            "locked" => g.locked = flag(d, i)?,
+            _ => g.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move g
+}

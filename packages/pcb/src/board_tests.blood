@@ -1,0 +1,70 @@
+namespace pcb
+
+fn verify_kvm(b: Board) needs { std.r#test.Asserts } fails { std.Overflow } {
+    assert b.version == 20241229 && b.generator == "pcbnew" && b.generator_version == "9.0"
+    assert b.general.thickness == 1600000 && !b.general.legacy_teardrops
+    assert b.title_block.title == "ReferenceBoard" && b.title_block.rev == "2.1"
+    assert b.paper.name == "A4"
+    assert b.layers.len() == 22 && b.layers[2].kind == .Mixed
+    assert b.setup.stackup.layers.len() == 13
+    assert b.setup.stackup.layers[4].thickness == .Some(210400)
+    assert b.setup.stackup.layers[6].material == "FR4"
+    assert b.setup.stackup.copper_finish == "HAL lead-free"
+    assert b.setup.aux_axis_origin == .Some(geom.Pt { x: 0, y: 94000000 })
+    assert b.nets.len() == 253 && b.net_id("+5V_SYS") == .Some(6)
+    assert b.footprints.len() == 262
+    assert b.net_id("GND") == .Some(142)
+    assert net_connectivity(b, 142) == .Some(Connectivity { net: 142, pads: 260, tracks: 400, vias: 211, zones: 3 })
+    assert b.segments.len() == 2345 && b.arcs.is_empty() && b.vias.len() == 513
+    assert b.segments[0].locked && b.vias[0].locked
+    assert b.graphics.len() == 120 && b.zones.len() == 43
+    let pads = 0u64
+    let models = 0u64
+    let local_zones = 0u64
+    let pours = 0u64
+    let keepouts = 0u64
+    for f in b.footprints {
+        pads += f.pads.len()
+        models += f.models.len()
+        local_zones += f.zones.len()
+    }
+    for z in b.zones {
+        pours += z.filled_polygons.len()
+        if z.keepout.is_some() { keepouts += 1 }
+    }
+    assert pads == 958 && models == 241 && local_zones == 1
+    let bounds = geom.BBox.new(ORIGIN, geom.Pt { x: 100000000, y: 94000000 })
+    assert outline_bounds(b)? == .Some(bounds)
+    let loops = outline_loops(b)?
+    assert loops.len() == 1 && loops[0].edges.len() == 8
+    let f = b.footprints[0]
+    assert f.property("Reference") == .Some("R713")
+    assert f.property("LCSC") == .Some("C25104")
+    let p = pad_world(f, f.pads[0])?
+    assert p.at == geom.Pt { x: 65900000, y: 88290000 } && p.rotation == 270.0
+    assert pours == 100 && keepouts == 22
+}
+
+test "custom-kvm real board integration and round trip" {
+    provide { std.sys.Host } {
+        let local = r#""#
+        let configured = std.sys.Env.var_non_empty("KICAD_BLOOD_KVM_BOARD")
+        if configured.is_none() && !std.sys.Fs.exists(local)? {
+            std.sys.Stdio.eprintln("custom-kvm fixture absent. Set KICAD_BLOOD_KVM_BOARD to run integration.")
+            return
+        }
+        let path = configured ?? local
+        let b = parse_pcb(std.sys.Fs.read_text(path)?)?
+        verify_kvm(b)?
+        let output = write_pcb(b)?
+        let doc = sexpr.parse(output.clone())?
+        assert doc.find_all(0, "xy").len() == 96561
+        assert doc.find_all(0, "uuid").len() == 9055
+        assert doc.find_all(0, "property").len() == 1592
+        assert doc.find_all(0, "effects").len() == 1869
+        assert doc.find_all(0, "pinfunction").len() == 515
+        let again = from_sexpr(doc)?
+        verify_kvm(again)?
+        assert write_pcb(again)? == output
+    }
+}

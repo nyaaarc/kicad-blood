@@ -1,0 +1,282 @@
+namespace pcb
+
+fn read_keepout(d: sexpr.Document, id: u64) -> Keepout fails { std.Malformed } {
+    let k = Keepout {}
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "tracks" => k.tracks = first(d, i)?,
+            "vias" => k.vias = first(d, i)?,
+            "pads" => k.pads = first(d, i)?,
+            "copperpour" => k.copperpour = first(d, i)?,
+            "footprints" => k.footprints = first(d, i)?,
+            _ => k.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move k
+}
+
+fn read_fill(d: sexpr.Document, id: u64) -> Fill fails { std.Malformed, std.Overflow } {
+    let f = Fill {}
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "yes" => f.enabled = true,
+            "no" => f.enabled = false,
+            "mode" => f.mode = first(d, i)?,
+            "smoothing" => f.smoothing = first(d, i)?,
+            "thermal_gap" => f.thermal_gap = .Some(nm(d, i, 1)?),
+            "thermal_bridge_width" => f.thermal_bridge_width = .Some(nm(d, i, 1)?),
+            "radius" => f.radius = .Some(nm(d, i, 1)?),
+            "island_removal_mode" => f.island_removal_mode = .Some(integer(d, i)?),
+            _ => f.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move f
+}
+
+fn read_polygon(d: sexpr.Document, id: u64) -> Polygon fails { std.Malformed, std.Overflow } {
+    let p = Polygon {}
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "layer" => p.layer = first(d, i)?,
+            "island" => p.island = flag(d, i)?,
+            "pts" => p.points = read_points(d, i)?,
+            _ => p.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move p
+}
+
+fn read_zone(d: sexpr.Document, id: u64) -> Zone fails { std.Malformed, std.Overflow } {
+    let z = Zone {}
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "net" => {
+                z.named_net = d.node(required(d, i, 1)?).kind == .Quoted
+                if z.named_net { z.net_name = first(d, i)? }
+                else { z.net = integer(d, i)? }
+            },
+            "net_name" => z.net_name = first(d, i)?,
+            "name" => z.name = first(d, i)?,
+            "layer" | "layers" => z.layers = names(d, i)?,
+            "uuid" | "tstamp" => z.uuid = first(d, i)?,
+            "hatch" => {
+                z.hatch = first(d, i)?
+                z.hatch_pitch = nm(d, i, 2)?
+            },
+            "priority" => z.priority = .Some(integer(d, i)?),
+            "connect_pads" => {
+                for j in fields(d, i, 1) {
+                    if d.node(j).kind != .List { z.connect_pads = d.value(j)? }
+                    else if d.has_head(j, "clearance") { z.clearance = .Some(nm(d, j, 1)?) }
+                    else { z.connect_extra.push(d.raw(j).to_owned()) }
+                }
+            },
+            "min_thickness" => z.min_thickness = .Some(nm(d, i, 1)?),
+            "keepout" => z.keepout = .Some(read_keepout(d, i)?),
+            "fill" => z.fill = .Some(read_fill(d, i)?),
+            "polygon" => z.polygons.push(read_polygon(d, i)?),
+            "filled_polygon" => z.filled_polygons.push(read_polygon(d, i)?),
+            _ => z.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move z
+}
+
+fn graphic_kind(tag: str) -> Option<GraphicKind> {
+    match tag {
+        "gr_line" | "fp_line" => .Some(.Line),
+        "gr_rect" | "fp_rect" => .Some(.Rect),
+        "gr_circle" | "fp_circle" => .Some(.Circle),
+        "gr_arc" | "fp_arc" => .Some(.Arc),
+        "gr_poly" | "fp_poly" => .Some(.Poly),
+        "gr_curve" | "fp_curve" => .Some(.Curve),
+        "gr_text" | "fp_text" => .Some(.Text),
+        "gr_text_box" | "fp_text_box" => .Some(.TextBox),
+        "dimension" => .Some(.Dimension),
+        _ => .None,
+    }
+}
+
+fn read_graphic(d: sexpr.Document, id: u64, kind: GraphicKind) -> Graphic fails { std.Malformed, std.Overflow } {
+    let g = Graphic { kind }
+    let skip = 1u64
+    if d.has_head(id, "fp_text") { g.text_kind = first(d, id)?; skip += 1 }
+    if kind == .Text || kind == .TextBox { g.text = value(d, id, skip)?; skip += 1 }
+    for i in fields(d, id, skip) {
+        match key(d, i) {
+            "layer" => {
+                g.layer = first(d, i)?
+                g.knockout = scalar(d, i, 2) && value(d, i, 2)? == "knockout"
+            },
+            "unlocked" => g.unlocked = flag(d, i)?,
+            "angle" if kind == .TextBox => g.rotation = real(d, i, 1)?,
+            "uuid" | "tstamp" => g.uuid = first(d, i)?,
+            "locked" => g.locked = flag(d, i)?,
+            "type" => g.dimension_type = first(d, i)?,
+            "fill" => g.fill = first(d, i)?,
+            "start" => g.start = point(d, i)?,
+            "mid" => g.mid = point(d, i)?,
+            "end" => g.end = point(d, i)?,
+            "center" => g.center = point(d, i)?,
+            "at" => {
+                g.at = point(d, i)?
+                g.rotation = angle(d, i)?
+                for j in fields(d, i, 3) { if d.raw(j) == "unlocked" { g.unlocked = true } }
+            },
+            "pts" => g.points = read_points(d, i)?,
+            "width" => g.width = .Some(nm(d, i, 1)?),
+            "stroke" => {
+                for j in fields(d, i, 1) {
+                    match key(d, j) {
+                        "width" => g.width = .Some(nm(d, j, 1)?),
+                        "type" => g.stroke_type = first(d, j)?,
+                        _ => g.stroke_extra.push(d.raw(j).to_owned()),
+                    }
+                }
+            },
+            _ => g.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move g
+}
+
+fn read_attr(d: sexpr.Document, id: u64) -> Attributes {
+    let a = Attributes {}
+    for i in fields(d, id, 1) {
+        match key(d, i) {
+            "smd" => a.smd = true,
+            "through_hole" => a.through_hole = true,
+            "exclude_from_pos_files" => a.exclude_from_pos_files = true,
+            "exclude_from_bom" => a.exclude_from_bom = true,
+            "board_only" => a.board_only = true,
+            "dnp" => a.dnp = true,
+            _ => a.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move a
+}
+
+fn read_property(d: sexpr.Document, id: u64) -> Property fails { std.Malformed, std.Overflow } {
+    let p = Property { name: first(d, id)?, value: value(d, id, 2)? }
+    for i in fields(d, id, 3) {
+        match key(d, i) {
+            "at" => {
+                p.at = point(d, i)?
+                p.rotation = angle(d, i)?
+                for j in fields(d, i, 3) { if d.raw(j) == "unlocked" { p.unlocked = true } }
+            },
+            "layer" => p.layer = first(d, i)?,
+            "hide" => p.hide = flag(d, i)?,
+            "unlocked" => p.unlocked = flag(d, i)?,
+            "uuid" | "tstamp" => p.uuid = first(d, i)?,
+            _ => p.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move p
+}
+
+fn read_drill(d: sexpr.Document, id: u64) -> Drill fails { std.Malformed, std.Overflow } {
+    let oval = first(d, id)? == "oval"
+    let x = if oval { nm(d, id, 2)? } else { nm(d, id, 1)? }
+    let y = if oval { nm(d, id, 3)? } else { x }
+    let drill = Drill { oval, size: geom.Pt { x, y } }
+    let skip = if oval { 4u64 } else { 2u64 }
+    for i in fields(d, id, skip) {
+        if d.has_head(i, "offset") { drill.offset = point(d, i)? }
+        else { drill.extra.push(d.raw(i).to_owned()) }
+    }
+    move drill
+}
+
+fn read_pad(d: sexpr.Document, id: u64, parent_rotation: f64) -> Pad fails { std.Malformed, std.Overflow } {
+    let kind: PadKind = match value(d, id, 2)? {
+        "smd" => .Smd, "thru_hole" => .ThruHole, "np_thru_hole" => .NpThruHole,
+        "connect" => .Connect, _ => fail std.Malformed { at: d.node(id).start },
+    }
+    let shape: PadShape = match value(d, id, 3)? {
+        "circle" => .Circle, "rect" => .Rect, "oval" => .Oval, "trapezoid" => .Trapezoid,
+        "roundrect" => .RoundRect, "custom" => .Custom,
+        _ => fail std.Malformed { at: d.node(id).start },
+    }
+    let p = Pad { number: first(d, id)?, kind, shape, at: ORIGIN, size: ORIGIN }
+    for i in fields(d, id, 4) {
+        match key(d, i) {
+            "at" => { p.at = point(d, i)?; p.rotation = angle(d, i)? - parent_rotation },
+            "size" => p.size = point(d, i)?,
+            "drill" => p.drill = .Some(read_drill(d, i)?),
+            "layers" => p.layers = names(d, i)?,
+            "net" => {
+                p.named_net = d.node(required(d, i, 1)?).kind == .Quoted
+                if p.named_net { p.net_name = first(d, i)? }
+                else {
+                    p.net = integer(d, i)?
+                    if scalar(d, i, 2) { p.net_name = value(d, i, 2)? }
+                }
+            },
+            "uuid" | "tstamp" => p.uuid = first(d, i)?,
+            "zone_connect" => p.zone_connect = .Some(integer(d, i)?),
+            "roundrect_rratio" => p.roundrect_rratio = .Some(real(d, i, 1)?),
+            "solder_paste_margin_ratio" | "solder_paste_ratio" => p.solder_paste_margin_ratio = .Some(real(d, i, 1)?),
+            "clearance" => p.clearance = .Some(nm(d, i, 1)?),
+            "solder_mask_margin" => p.solder_mask_margin = .Some(nm(d, i, 1)?),
+            "solder_paste_margin" => p.solder_paste_margin = .Some(nm(d, i, 1)?),
+            "thermal_bridge_width" => p.thermal_bridge_width = .Some(nm(d, i, 1)?),
+            "thermal_gap" => p.thermal_gap = .Some(nm(d, i, 1)?),
+            _ => p.extra.push(d.raw(i).to_owned()),
+        }
+    }
+    move p
+}
+
+fn read_model(d: sexpr.Document, id: u64) -> Model fails { std.Malformed, std.Overflow } {
+    let m = Model { path: first(d, id)? }
+    for i in fields(d, id, 2) {
+        let .Some(j) = d.find_child(i, "xyz") else { m.extra.push(d.raw(i).to_owned()); continue }
+        if d.has_head(i, "offset") {
+            m.offset = Offset { x: nm(d, j, 1)?, y: nm(d, j, 2)?, z: nm(d, j, 3)? }
+        } else if d.has_head(i, "scale") || d.has_head(i, "rotate") {
+            let v = Triple { x: real(d, j, 1)?, y: real(d, j, 2)?, z: real(d, j, 3)? }
+            if d.has_head(i, "scale") { m.scale = v } else { m.rotate = v }
+        } else { m.extra.push(d.raw(i).to_owned()) }
+    }
+    move m
+}
+
+fn read_footprint(d: sexpr.Document, id: u64) -> Footprint fails { std.Malformed, std.Overflow } {
+    let f = Footprint { library_link: first(d, id)? }
+    if d.find_child(id, "at") is .Some(i) { f.at = point(d, i)?; f.rotation = angle(d, i)? }
+    for i in fields(d, id, 2) {
+        match key(d, i) {
+            "at" => {},
+            "version" => f.version = integer(d, i)?,
+            "generator" => f.generator = first(d, i)?,
+            "generator_version" => f.generator_version = first(d, i)?,
+            "layer" => f.layer = first(d, i)?,
+            "uuid" | "tstamp" => f.uuid = first(d, i)?,
+            "locked" => f.locked = flag(d, i)?,
+            "placed" => f.placed = flag(d, i)?,
+            "descr" => f.descr = first(d, i)?,
+            "tags" => f.tags = first(d, i)?,
+            "attr" => f.attr = read_attr(d, i),
+            "property" => f.properties.push(read_property(d, i)?),
+            "pad" => f.pads.push(read_pad(d, i, f.rotation)?),
+            "model" => f.models.push(read_model(d, i)?),
+            "zone" => f.zones.push(read_zone(d, i)?),
+            "group" => f.groups.push(read_group(d, i)?),
+            tag => {
+                if graphic_kind(tag) is .Some(kind) { f.graphics.push(read_graphic(d, i, kind)?) }
+                else { f.extra.push(d.raw(i).to_owned()) }
+            },
+        }
+    }
+    move f
+}
+
+pub fn footprint_from_sexpr(d: sexpr.Document) -> Footprint fails { std.Malformed, std.Overflow } {
+    if !d.has_head(0, "footprint") { fail std.Malformed { at: d.node(0).start } }
+    read_footprint(d, 0)?
+}
+
+pub fn parse_footprint(source: str) -> Footprint fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    footprint_from_sexpr(sexpr.parse(source.clone())?)?
+}

@@ -1,0 +1,324 @@
+namespace pcb
+
+// Coordinates, distances and model offsets use integer nanometres. Angles
+// use KiCad degrees. Optional overrides distinguish inheritance from zero.
+// 'extra' stores unrecognized child expressions, including nested settings.
+pub const ORIGIN: geom.Pt = geom.Pt { x: 0, y: 0 }
+
+pub struct General {
+    thickness: i64 = 0
+    legacy_teardrops: bool = false
+    extra: Vec<str> = []
+}
+
+pub struct Paper {
+    name: str = ""
+    size: geom.Pt = ORIGIN
+    portrait: bool = false
+}
+
+pub struct TitleBlock {
+    title: str = ""
+    date: str = ""
+    rev: str = ""
+    company: str = ""
+    comments: Vec<Comment> = []
+    extra: Vec<str> = []
+}
+
+pub struct Comment { number: i64, text: str }
+
+@derive(Copy, Eq)
+pub enum LayerKind { Signal, Power, Mixed, User, Jumper, Other }
+
+pub struct Layer {
+    id: i64
+    name: str
+    kind: LayerKind
+    alias: str = ""
+    other_kind: str = ""
+    extra: Vec<str> = []
+}
+
+pub struct StackLayer {
+    name: str
+    kind: str = ""
+    thickness: Option<i64> = .None
+    locked: bool = false
+    material: str = ""
+    color: str = ""
+    epsilon_r: Option<f64> = .None
+    loss_tangent: Option<f64> = .None
+    extra: Vec<str> = []
+}
+
+pub struct Stackup {
+    layers: Vec<StackLayer> = []
+    copper_finish: str = ""
+    dielectric_constraints: bool = false
+    extra: Vec<str> = []
+}
+
+pub struct Setup {
+    stackup: Stackup = Stackup {}
+    pad_to_mask_clearance: Option<i64> = .None
+    solder_mask_min_width: Option<i64> = .None
+    aux_axis_origin: Option<geom.Pt> = .None
+    grid_origin: Option<geom.Pt> = .None
+    pcbplotparams: Vec<PlotParam> = []
+    extra: Vec<str> = []
+}
+
+// Values include their original token quoting, e.g. layer masks or paths.
+pub struct PlotParam { name: str, arguments: Vec<str> }
+
+pub struct Net { id: i64, name: str, named: bool = false }
+
+pub struct Board {
+    version: i64 = 0
+    generator: str = ""
+    generator_version: str = ""
+    general: General = General {}
+    paper: Paper = Paper {}
+    title_block: TitleBlock = TitleBlock {}
+    layers: Vec<Layer> = []
+    setup: Setup = Setup {}
+    nets: Vec<Net> = []
+    footprints: Vec<Footprint> = []
+    segments: Vec<Segment> = []
+    arcs: Vec<Arc> = []
+    vias: Vec<Via> = []
+    graphics: Vec<Graphic> = []
+    zones: Vec<Zone> = []
+    groups: Vec<Group> = []
+    extra: Vec<str> = []
+    priv net_ids: Map<i64,u64> = Map.new<i64,u64>()
+    priv net_names: Map<str,i64> = Map.new<str,i64>()
+}
+
+pub struct Segment {
+    start: geom.Pt
+    end: geom.Pt
+    width: i64
+    layer: str
+    net: i64 = 0
+    uuid: str = ""
+    locked: bool = false
+    extra: Vec<str> = []
+}
+
+pub struct Arc {
+    start: geom.Pt
+    mid: geom.Pt
+    end: geom.Pt
+    width: i64
+    layer: str
+    net: i64 = 0
+    uuid: str = ""
+    locked: bool = false
+    extra: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum ViaKind { Through, Blind, Micro }
+
+pub struct Via {
+    kind: ViaKind = .Through
+    at: geom.Pt
+    size: i64
+    drill: i64
+    layers: Vec<str> = ["F.Cu", "B.Cu"]
+    net: i64 = 0
+    free: bool = false
+    locked: bool = false
+    uuid: str = ""
+    extra: Vec<str> = []
+}
+
+pub struct Group {
+    name: str
+    uuid: str = ""
+    locked: bool = false
+    members: Vec<str> = []
+    extra: Vec<str> = []
+}
+
+pub struct Attributes {
+    smd: bool = false
+    through_hole: bool = false
+    exclude_from_pos_files: bool = false
+    exclude_from_bom: bool = false
+    board_only: bool = false
+    dnp: bool = false
+    extra: Vec<str> = []
+}
+
+pub struct Property {
+    name: str
+    value: str
+    at: geom.Pt = ORIGIN
+    rotation: f64 = 0.0
+    layer: str = ""
+    hide: bool = false
+    unlocked: bool = false
+    uuid: str = ""
+    extra: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum PadKind { Smd, ThruHole, NpThruHole, Connect }
+@derive(Copy, Eq)
+pub enum PadShape { Circle, Rect, Oval, Trapezoid, RoundRect, Custom }
+
+pub struct Drill {
+    oval: bool = false
+    size: geom.Pt = ORIGIN
+    offset: geom.Pt = ORIGIN
+    extra: Vec<str> = []
+}
+
+pub struct Pad {
+    number: str
+    kind: PadKind
+    shape: PadShape
+    at: geom.Pt
+    // Local angle. Embedded KiCad pads store the global angle on disk.
+    rotation: f64 = 0.0
+    size: geom.Pt
+    drill: Option<Drill> = .None
+    layers: Vec<str> = []
+    net: i64 = 0
+    net_name: str = ""
+    named_net: bool = false
+    roundrect_rratio: Option<f64> = .None
+    clearance: Option<i64> = .None
+    solder_mask_margin: Option<i64> = .None
+    solder_paste_margin: Option<i64> = .None
+    solder_paste_margin_ratio: Option<f64> = .None
+    thermal_bridge_width: Option<i64> = .None
+    thermal_gap: Option<i64> = .None
+    zone_connect: Option<i64> = .None
+    uuid: str = ""
+    extra: Vec<str> = []
+}
+
+@derive(Copy)
+pub struct Triple { x: f64, y: f64, z: f64 }
+@derive(Copy)
+pub struct Offset { x: i64, y: i64, z: i64 }
+pub struct Model {
+    path: str
+    offset: Offset = Offset { x: 0, y: 0, z: 0 }
+    scale: Triple = Triple { x: 1.0, y: 1.0, z: 1.0 }
+    rotate: Triple = Triple { x: 0.0, y: 0.0, z: 0.0 }
+    extra: Vec<str> = []
+}
+
+pub struct Footprint {
+    library_link: str
+    version: i64 = 0
+    generator: str = ""
+    generator_version: str = ""
+    layer: str = ""
+    uuid: str = ""
+    at: geom.Pt = ORIGIN
+    rotation: f64 = 0.0
+    locked: bool = false
+    placed: bool = false
+    descr: str = ""
+    tags: str = ""
+    attr: Attributes = Attributes {}
+    properties: Vec<Property> = []
+    graphics: Vec<Graphic> = []
+    pads: Vec<Pad> = []
+    models: Vec<Model> = []
+    zones: Vec<Zone> = []
+    groups: Vec<Group> = []
+    extra: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum GraphicKind { Line, Rect, Circle, Arc, Poly, Curve, Text, TextBox, Dimension }
+
+pub struct Graphic {
+    kind: GraphicKind
+    layer: str = ""
+    uuid: str = ""
+    locked: bool = false
+    start: geom.Pt = ORIGIN
+    mid: geom.Pt = ORIGIN
+    end: geom.Pt = ORIGIN
+    center: geom.Pt = ORIGIN
+    points: Points = Points {}
+    width: Option<i64> = .None
+    stroke_type: str = ""
+    stroke_extra: Vec<str> = []
+    fill: str = ""
+    text: str = ""
+    text_kind: str = ""
+    at: geom.Pt = ORIGIN
+    rotation: f64 = 0.0
+    knockout: bool = false
+    unlocked: bool = false
+    dimension_type: str = ""
+    extra: Vec<str> = []
+}
+
+// Arc and extension nodes are interleaved at the indicated vertex indices.
+pub struct Points {
+    vertices: Vec<geom.Pt> = []
+    inserts: Vec<Insert> = []
+}
+
+pub struct Insert {
+    index: u64
+    arc: Option<geom.Arc> = .None
+    raw: str = ""
+}
+pub struct Polygon {
+    layer: str = ""
+    island: bool = false
+    points: Points = Points {}
+    extra: Vec<str> = []
+}
+
+pub struct Keepout {
+    tracks: str = ""
+    vias: str = ""
+    pads: str = ""
+    copperpour: str = ""
+    footprints: str = ""
+    extra: Vec<str> = []
+}
+
+pub struct Fill {
+    enabled: bool = false
+    mode: str = ""
+    thermal_gap: Option<i64> = .None
+    thermal_bridge_width: Option<i64> = .None
+    smoothing: str = ""
+    radius: Option<i64> = .None
+    island_removal_mode: Option<i64> = .None
+    extra: Vec<str> = []
+}
+
+pub struct Zone {
+    net: i64 = 0
+    net_name: str = ""
+    named_net: bool = false
+    name: str = ""
+    layers: Vec<str> = []
+    uuid: str = ""
+    hatch: str = ""
+    hatch_pitch: i64 = 0
+    priority: Option<i64> = .None
+    connect_pads: str = ""
+    clearance: Option<i64> = .None
+    connect_extra: Vec<str> = []
+    min_thickness: Option<i64> = .None
+    keepout: Option<Keepout> = .None
+    fill: Option<Fill> = .None
+    polygons: Vec<Polygon> = []
+    filled_polygons: Vec<Polygon> = []
+    extra: Vec<str> = []
+}

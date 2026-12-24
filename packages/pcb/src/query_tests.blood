@@ -1,0 +1,118 @@
+namespace pcb
+
+test "sparse nets connectivity mutations nested UUID deletion and group cleanup" {
+    let b = parse_pcb(r#"(kicad_pcb
+        (footprint "Lib:F" (at 5 6 90) (layer "F.Cu") (uuid "fp")
+            (property "Reference" "R1" (at 1 0 90))
+            (property "Value" "10k" (uuid "prop"))
+            (pad "1" smd rect (at 1 2 105) (size 1 2) (layers "F.Cu") (net 1000000000 "N") (uuid "pad"))
+            (pad "2" smd rect (at -1 0 90) (size 1 2) (layers "F.Cu") (net 3 "A") (uuid "other"))
+            (group "pins" (uuid "local") (members "pad" "other")))
+        (net 3 "A") (net 1000000000 "N")
+        (arc (start 1 2) (mid 2 3) (end 3 2) (width 0.2) (layer "F.Cu") (net 3) (uuid "arc"))
+        (via micro (at 1 2) (size 0.4) (drill 0.2) (layers "F.Cu" "In1.Cu") (net 3) (free yes))
+        (zone (net 3) (net_name "A") (layer "F.Cu") (uuid "zone"))
+        (zone (net 3) (layer "F.Cu") (keepout (tracks not_allowed)))
+        (group "selected" (id "group") (members "seg" "fp" "other" "arc")))"#)?
+    assert b.net_name(1000000000) == .Some("N") && b.net_id("A") == .Some(3)
+    assert b.net_name(1).is_none() && b.footprint_index("missing").is_none()
+    let f = b.footprints[0]
+    assert f.pads[0].rotation == 15.0
+    let pos = pad_world(f, f.pads[0])?
+    assert pos.at == geom.Pt { x: 7000000, y: 5000000 } && pos.rotation == 105.0
+    assert !move_footprint(mut b, "missing", ORIGIN)
+    assert move_footprint(mut b, "R1", geom.Pt { x: 10000000, y: 0 })
+    assert rotate_footprint(mut b, "R1", -180.0)
+    assert set_footprint_property(mut b, "R1", "Value", "33k")
+    assert set_footprint_property(mut b, "R1", "MPN", "a \"part\"")
+    assert set_footprint_property(mut b, "R1", "Reference", "R5")
+    assert b.footprint_index("R1").is_none()
+    add_segment(mut b, Segment { start: ORIGIN, end: pos.at, width: 250000, layer: "B.Cu",
+                                net: 3, locked: true, uuid: "seg" })
+    add_via(mut b, Via { kind: .Blind, at: pos.at, size: 500000, drill: 200000, net: 3, uuid: "via" })
+    let r = parse_pcb(write_pcb(b)?)?
+    let .Some(fp) = footprint_by_reference(r, "R5") else { assert false; return }
+    assert fp.property("Value") == .Some("33k") && fp.property("MPN") == .Some("a \"part\"")
+    let moved = pad_world(fp, fp.pads[0])?
+    assert moved.at == geom.Pt { x: 8000000, y: 1000000 } && moved.rotation == 285.0
+    assert r.arcs[0].mid.y == 3000000 && r.vias[0].kind == .Micro && r.vias[0].free
+    assert r.vias[1].kind == .Blind && r.segments[0].locked
+    assert net_connectivity(r, 3) == .Some(Connectivity { net: 3, pads: 1, tracks: 1, arcs: 1, vias: 2, zones: 1 })
+    assert net_connectivity(r, 1000000000) == .Some(Connectivity { net: 1000000000, pads: 1 })
+    assert net_connectivity(r, 4).is_none()
+    assert !delete_by_uuid(mut r, "") && !delete_by_uuid(mut r, "missing")
+    assert delete_by_uuid(mut r, "pad")
+    assert r.footprints[0].groups[0].members.len() == 1
+    assert delete_by_uuid(mut r, "fp") && delete_by_uuid(mut r, "seg")
+    assert delete_by_uuid(mut r, "zone") && delete_by_uuid(mut r, "via")
+    assert r.groups[0].members.len() == 1 && r.groups[0].members[0] == "arc"
+    assert delete_by_uuid(mut r, "arc") && delete_by_uuid(mut r, "group")
+    let final_board = parse_pcb(write_pcb(r)?)?
+    assert net_connectivity(final_board, 3) == .Some(Connectivity { net: 3, vias: 1 })
+}
+
+test "name-only nets resolve even when declared after references" {
+    let b = parse_pcb(r#"(kicad_pcb
+        (segment (start 0 0) (end 1 1) (width 0.2) (layer "F.Cu") (net "signal"))
+        (footprint "x" (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "signal")))
+        (zone (net "signal") (layer "B.Cu"))
+        (net "signal") (net 1 "other"))"#)?
+    assert b.net_id("signal") == .Some(2)
+    let r = from_sexpr(to_sexpr(b)?)?
+    assert net_connectivity(r, 2) == .Some(Connectivity { net: 2, tracks: 1, pads: 1, zones: 1 })
+}
+
+test "fractional and exact quarter turns with checked translation" {
+    let f = parse_footprint(r#"(footprint "f" (layer "B.Cu") (at 0 0 45)
+        (pad "1" smd rect (at 1 0 65) (size 1 1) (layers "B.Cu")))"#)?
+    let p = pad_world(f, f.pads[0])?
+    assert p.at == geom.Pt { x: 707107, y: -707107 } && p.rotation == 65.0
+    f.at.x = std.i64.MAX
+    f.rotation = 0.0
+    assert (try pad_world(f, f.pads[0])).is_err()
+    f.rotation = 180.0
+    assert pad_world(f, f.pads[0])?.at.x == std.i64.MAX - 1000000
+}
+
+test "outline loops reverse edges and exclude stray lines while retaining holes" {
+    let b = parse_pcb(r#"(kicad_pcb
+        (gr_line (start 0 0) (end 2 0) (layer "Edge.Cuts"))
+        (gr_line (start 1 1) (end 2 0) (layer "Edge.Cuts"))
+        (gr_line (start 1 1) (end 0 0) (layer "Edge.Cuts"))
+        (gr_rect (start 4 0) (end 5 1) (layer "Edge.Cuts"))
+        (gr_poly (pts (xy 10 0) (xy 10 1) (xy 11 0) (xy 10 0)) (layer "Edge.Cuts"))
+        (gr_line (start 6 0) (end 7 0) (layer "Edge.Cuts"))
+        (gr_circle (center 99 99) (end 100 100) (layer "F.SilkS"))
+        (footprint "cut" (at 0 5 90) (fp_circle (center 1 0) (end 1 2) (layer "Edge.Cuts"))))"#)?
+    let loops = outline_loops(b)?
+    assert loops.len() == 4 && outline_edges(b)?.len() == 12
+    for path in loops {
+        let p = path.edges[path.edges.len() - 1].end
+        for edge in path.edges { assert edge.start == p; p = edge.end }
+    }
+    assert outline_bounds(b)? == .Some(geom.BBox.new(geom.Pt { x: -2000000, y: 0 }, geom.Pt { x: 11000000, y: 6000000 }))
+    assert outline_bounds(Board {})?.is_none()
+}
+
+test "major arc includes extrema between its start middle and end" {
+    let b = parse_pcb(r#"(kicad_pcb
+        (gr_arc (start 3 4) (mid -3 -4) (end 4 3) (layer "Edge.Cuts"))
+        (gr_line (start 3 4) (end 4 3) (layer "Edge.Cuts")))"#)?
+    let low = geom.Pt { x: -5000000, y: -5000000 }
+    let high = geom.Pt { x: 5000000, y: 5000000 }
+    assert outline_bounds(b)? == .Some(geom.BBox.new(low, high))
+    assert outline_loops(b)?.len() == 1
+}
+
+test "polygon arcs remain on the outline through a board rewrite" {
+    let b = parse_pcb(r#"(kicad_pcb
+        (gr_poly (pts (xy 0 0) (arc (start 0 0) (mid 1 -1) (end 2 0)) (xy 2 1) (xy 0 1))
+            (layer "Edge.Cuts"))
+        (gr_text "knockout" (at 1 2 30 unlocked) (layer "F.Cu" knockout))
+        (gr_text_box "rotated" (start 3 4) (end 4 5) (angle 35) (layer "F.SilkS")))"#)?
+    let r = parse_pcb(write_pcb(b)?)?
+    let loops = outline_loops(r)?
+    assert loops.len() == 1 && loops[0].edges.len() == 4
+    assert outline_bounds(r)? == .Some(geom.BBox.new(geom.Pt { x: 0, y: -1000000 }, geom.Pt { x: 2000000, y: 1000000 }))
+    assert r.graphics[1].knockout && r.graphics[1].unlocked && r.graphics[2].rotation == 35.0
+}
