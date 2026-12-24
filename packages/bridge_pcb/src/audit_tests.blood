@@ -19,7 +19,8 @@ test "annulus activation agrees across clearance, plot and pour" {
         let plot = export_gerbers(b,["In1.Cu"])?
         assert plot[0].text.contains("X5000000Y-5000000D03*") == connected
         assert reported(run_drc(b,.None,.None)?,"clearance") == connected
-        let obstacles = obstacles_for(b,stack(b),PourRules {},active_via_layers(b)?)?
+        let shared: Vec<SharedCopper> = []
+        let obstacles = obstacles_for(mut shared,b,stack(b),PourRules {},active_via_layers(b)?)?
         let found = false
         for o in obstacles {
             if o.layer == 1 && o.feature is .Via { diameter, .. } {

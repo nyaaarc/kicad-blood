@@ -22,6 +22,7 @@ fn save_document(s: Live, args: std.json.Value) -> std.json.Value needs { std.sy
 
 fn design_file(name: str) -> bool {
     let lower = std.text.ascii_lower_str(name)
+    if lower == "fp-lib-table" || lower == "sym-lib-table" { return true }
     // Include truncated 8.3 extensions and future KiCad file types.
     let ext = lower.split(".")
     ext.len() > 1 && ext[ext.len()-1].starts_with("kic")

@@ -80,15 +80,34 @@ fn custom_rules(mut rules: drc.DrcRules, b: pcb.Board, names: Vec<str>, classes:
         }
     }
 }
-fn pad_item(b: pcb.Board, names: Vec<str>, f: pcb.Footprint, p: pcb.Pad) -> drc.Item fails { std.Overflow } {
+fn tie_group(f: pcb.Footprint, number: str) -> u64 {
+    if number.is_empty() { return 0 }
+    for i in 0..f.net_tie_pad_groups.len() {
+        for name in f.net_tie_pad_groups[i].split(",") {
+            if name.trim() == number { return i+1 }
+        }
+    }
+    0
+}
+
+fn tie_partners(f: pcb.Footprint, group: u64, net: i64) -> Vec<i64> {
+    if group == 0 { return [] }
+    [p.net for p in f.pads if p.net > 0 && p.net != net && tie_group(f,p.number) == group]
+}
+
+fn pad_item(b: pcb.Board, names: Vec<str>, f: pcb.Footprint, p: pcb.Pad, owner: u64) -> drc.Item fails { std.Overflow } {
     let origin = pcb.pad_world(f,p)?
     let t = land(origin,p)
     let masks = if on(p.layers,"F.Mask") { 1u64 } else { 0u64 }
     if on(p.layers,"B.Mask") { masks |= bit(names.len()-1) }
-    let item = drc.Item { uuid: p.uuid.clone(), description: "${field(f,"Reference")}.${p.number}",
+    let item = drc.Item { owner, uuid: p.uuid.clone(), description: "${field(f,"Reference")}.${p.number}",
         kind: if p.kind == .NpThruHole { .Npth } else { .Pad }, shape: .Point(t.at), net: p.net,
         plated: p.kind == .ThruHole, center: .Some(t.at), layers: mask(names,p.layers), mask_layers: masks, drill: drill(p), slot: slot(origin,p),
         mask_expansion: p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0 }
+    if item.kind == .Pad {
+        item.tie_group = tie_group(f,p.number)
+        item.contact_nets = tie_partners(f,item.tie_group,p.net)
+    }
     if p.shape is .Custom | .Trapezoid {
         if pad_polygon(p) is .Some(poly) {
             item.shape = .Area(geom.Poly { vertices: [world(t,pt(q.x,q.y)) for q in poly.outer.points] })
@@ -269,8 +288,7 @@ fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kic
         let allow = bridges || f.attr.extra.contains("allow_soldermask_bridges")
         for p in f.pads {
             if p.kind != .NpThruHole && mask(names,p.layers) == 0 { continue }
-            let pad = pad_item(b,names,f,p)?
-            pad.owner = owner
+            let pad = pad_item(b,names,f,p,owner)?
             pad.allow_mask_bridges = allow
             out.items.push(move pad)
             if p.clearance is .Some(m) && m > 0 && !p.uuid.is_empty() {
@@ -315,7 +333,7 @@ fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kic
             layers, ring_layers: annuli(v,names,layers), microvia: v.kind == .Micro, shape: .Point(v.at) })
     }
     zone_items(mut out,names,b.zones,0)
-    for item in move copper_art(b,names) { out.items.push(move item) }
+    for item in move copper_art(b,names)? { out.items.push(move item) }
     if !b.vias.is_empty() { drc.resolve_rings(mut out) }
     if !full { return DrcInput { board: move out, rules: move rules } }
     surfaces(mut out,names,b.graphics,identity(),owner+1)

@@ -168,6 +168,11 @@ fn too_close(a: Item, b: Item, clearance: i64, inclusive: bool) -> bool {
     near(a.shape,a.holes,b.shape,b.holes,gap,inclusive)
 }
 
+/// Physical contact on a shared copper layer, including exact tangency.
+fn touching(a: Item, b: Item) -> bool {
+    (a.layers & b.layers) != 0 && too_close(a,b,0,true)
+}
+
 fn shape_box(s: Shape) -> geom.BBox {
     match s {
         .Point(p) => geom.BBox.new(p,p),

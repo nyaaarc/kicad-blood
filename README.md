@@ -81,7 +81,7 @@ Choose one of these commands for your client session.
 
 - **KiCad IPC** implements a subset of the API using varint-framed protobuf. The optional `--json` mode accepts one command per line. `SaveDocument` writes the open document back to disk.
 - **MCP** exposes 25 live tools. Open a design with `kicad_open_project`, inspect nets and items, edit tracks and vias, run checks, render previews or export files. Use `kicad_commit_transaction` to group and commit edits, then `kicad_save_project` to persist them to the open design.
-- **File safety** applies separately to exports and saves. Give MCP tools a relative output name such as `preview.svg`. Exports and renders stay under the output root (default `out/` beside the design) and cannot overwrite KiCad design files. Output paths reject DOS short names and extensions beginning with `.kic`. An explicit save updates the open source file. Work on a copy when testing edits.
+- **File safety** applies separately to exports and saves. Give MCP tools a relative output name such as `preview.svg`. Exports and renders stay under the output root (default `out/` beside the design) and cannot overwrite KiCad design files. Output paths reject `fp-lib-table`, `sym-lib-table`, DOS short names and extensions beginning with `.kic`. An explicit save updates the open source file. Work on a copy when testing edits.
 
 ### Optional fixtures
 
@@ -140,6 +140,9 @@ The [root executable](src/app.blood) supplies host capabilities to `kicad-cli`. 
 
 ## Roadmap and current limits
 
+- **Pad geometry.** The parser rejects boards containing KiCad 9 non-uniform per-layer `padstack` definitions or chamfered pads. It never silently flattens these shapes.
+- **Knockout text.** Plots show plain text strokes without the inverted cutout box.
+- **Zone clearance.** `pcb fill-zones` honors project netclass clearances. DRC checks custom `.kicad_dru` zone-clearance rules, but the zone filler does not apply them.
 - **KiCad compatibility.** Expand comparisons of round trips, rule reports and fabrication files across more designs. A successful syntax check alone cannot establish connectivity or manufacturability.
 - **Automation.** Extend IPC command coverage and test saved edits by reopening designs in KiCad. Check [input limits](ARCHITECTURE.md#input-and-output-boundaries) before processing large hierarchies.
 - **Interactive editor.** The [viewport](packages/gui/HOST.md) needs a window and rendering host. Interactive track placement does not enforce clearances or avoid obstacles.

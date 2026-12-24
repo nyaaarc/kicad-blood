@@ -45,8 +45,9 @@ fn world_ring(ring: zone.ZRing, t: pcb.Placement) -> zone.ZRing {
     zone.ZRing { points: [zp(world(t,pt(q.x,q.y))) for q in ring.points] }
 }
 
-fn pad_connection(p: pcb.Pad) -> Option<zone.Connection> {
-    match p.zone_connect ?? -1 {
+fn pad_connection(f: pcb.Footprint, p: pcb.Pad) -> Option<zone.Connection> {
+    let mode = p.zone_connect ?? -1
+    match if mode == -1 { f.zone_connect ?? -1 } else { mode } {
         0 => .Some(.None), 1 => .Some(.Thermal), 2 => .Some(.Solid),
         3 => if p.kind == .ThruHole { .Some(.Thermal) } else { .Some(.Solid) },
         _ => .None,
@@ -67,9 +68,9 @@ fn polygon_reliefs(mut z: zone.Zone, b: pcb.Board, layer: str, thru_only: bool) 
         for p in f.pads {
             if p.net != z.net || !on(p.layers,layer) || p.kind == .NpThruHole { continue }
             let polygon = p.shape is .Custom | .Trapezoid
-            let inherited_thru = thru_only && p.kind == .ThruHole && pad_connection(p).is_none()
+            let inherited_thru = thru_only && p.kind == .ThruHole && pad_connection(f,p).is_none()
             if !polygon && !inherited_thru { continue }
-            let style = if inherited_thru { zone.Connection.Thermal } else { pad_connection(p) ?? z.connection }
+            let style = if inherited_thru { zone.Connection.Thermal } else { pad_connection(f,p) ?? z.connection }
             if style == .Solid { continue }
             let t = land(pcb.pad_world(f,p)?,p)
             let gap = p.thermal_gap ?? z.thermal_gap
@@ -111,7 +112,7 @@ fn fixed_copper(mut out: Vec<zone.Obstacle>, zones: Vec<pcb.Zone>, names: Vec<st
     }
 }
 
-fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64>) -> Vec<zone.Obstacle> fails { std.Overflow } {
+fn obstacles_for(mut shared: Vec<SharedCopper>, b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64>) -> Vec<zone.Obstacle> fails { std.Overflow } {
     let out: Vec<zone.Obstacle> = []
     let loops = pcb.outline_loops(b)?
     if !loops.is_empty() {
@@ -125,6 +126,7 @@ fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64
         keepouts(mut out,f.zones,identity(),names)
         fixed_copper(mut out,f.zones,names,rules)
         for p in f.pads {
+            let start = out.len()
             let origin = pcb.pad_world(f,p)?
             let t = land(origin,p)
             // An offset or slotted drill has its own centreline. NPTH
@@ -148,11 +150,13 @@ fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64
                     },
                 }
                 out.push(zone.Obstacle { layer: i.to_i64(), net: p.net, clearance,
-                    feature: .Land(zone.Pad { center: zp(t.at), width: p.size.x, height: p.size.y, shape, degrees: -t.rotation, zone_connect: pad_connection(p) }) })
+                    feature: .Land(zone.Pad { center: zp(t.at), width: p.size.x, height: p.size.y, shape, degrees: -t.rotation, zone_connect: pad_connection(f,p) }) })
             }
+            let partners = tie_partners(f,tie_group(f,p.number),p.net)
+            if !partners.is_empty() { shared.push(SharedCopper { start, end: out.len(), nets: move partners }) }
         }
     }
-    for o in move art_obstacles(b,names,rules)? { out.push(move o) }
+    art_obstacles(mut out,mut shared,b,names,rules)?
     for s in b.segments {
         out.push(zone.Obstacle { layer: index(names,s.layer).to_i64(), net: s.net, clearance: rules.gap(s.net),
             feature: .Track { a: zp(s.start), b: zp(s.end), width: s.width } })
@@ -177,6 +181,29 @@ fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64
         }
     }
     move out
+}
+
+// The filler accepts a single net per obstacle. For shared copper, omit
+// just the matching ranges while preserving the normal zone priority order.
+fn fill_shared(zones: Vec<zone.Zone>, move obstacles: Vec<zone.Obstacle>, shared: Vec<SharedCopper>) -> Vec<zone.ZMultiPoly> {
+    if shared.is_empty() { return zone.fill_zones(zones,obstacles) }
+    let order = [i for i in 0..zones.len()]
+    order.sort_by { a,b => zones[b].priority.cmp(zones[a].priority) }
+    let results = [zone.ZMultiPoly {} for _ in zones]
+    // Layer -1 means all layers. Temporarily park shared obstacles on an
+    // unused layer so large fixed polygons need not be cloned per pour.
+    let layers = [o.layer for o in obstacles]
+    for i in order {
+        let z: view zone.Zone = zones[i]
+        for part in shared {
+            let skip = part.nets.contains(z.net)
+            for j in part.start..part.end { obstacles[j].layer = if skip { -2 } else { layers[j] } }
+        }
+        results[i] = zone.fill(z,obstacles)
+        obstacles.push(zone.Obstacle { layer: z.layer, net: z.net, clearance: z.clearance,
+            feature: .Pour { copper: results[i].clone(), priority: z.priority } })
+    }
+    move results
 }
 
 fn leftmost(h: zone.ZRing) -> u64 {
@@ -267,11 +294,12 @@ pub fn refill_zones_with_project(mut b: pcb.Board, project: Option<kicad_pro.Pro
     // Newly connected same-net islands can enable additional annuli.
     // Retain each required obstacle until the fill reaches a fixed point.
     loop {
-        let obstacles = obstacles_for(b,names,rules,rings)?
+        let shared: Vec<SharedCopper> = []
+        let obstacles = obstacles_for(mut shared,b,names,rules,rings)?
         for feature in mut obstacles {
             if feature.clearance > 0 { feature.clearance = feature.clearance.checked_add(2)? }
         }
-        let count = save_fills(mut b,names,zones,owners,zone.fill_zones(zones,obstacles))
+        let count = save_fills(mut b,names,zones,owners,fill_shared(zones,move obstacles,shared))
         let current = active_via_layers(b)?
         let changed = false
         for i in 0..rings.len() {

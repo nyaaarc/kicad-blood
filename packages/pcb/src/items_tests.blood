@@ -4,6 +4,7 @@ test "standalone footprint properties drills shapes graphics and models" {
     let input = r#"(footprint "Lib:Conn"
         (version 20241229) (generator "pcbnew") (generator_version "9.0")
         (layer "B.Cu") (locked yes) (placed yes) (descr "test") (tags "tag 1")
+        (net_tie_pad_groups "1,2" "3, 4") (zone_connect 0)
         (attr through_hole board_only exclude_from_bom exclude_from_pos_files dnp extra_attr)
         (property "Reference" "J1" (layer "B.Fab") (at 1 -1 15) (hide yes) (uuid "ref"))
         (property "Footprint" "Lib:Conn") (property "Datasheet" "ds")
@@ -32,6 +33,7 @@ test "standalone footprint properties drills shapes graphics and models" {
     let f = footprint_from_sexpr(sexpr.parse(output.clone())?)?
     assert write_footprint(f)? == output
     assert f.library_link == "Lib:Conn" && f.layer == "B.Cu" && f.locked && f.placed
+    assert f.net_tie_pad_groups == ["1,2","3, 4"] && f.zone_connect == .Some(0)
     assert f.attr.dnp && f.attr.board_only && f.attr.through_hole && !f.attr.smd
     assert f.attr.exclude_from_pos_files && f.attr.exclude_from_bom
     assert f.property("Reference") == .Some("J1") && f.property("Value") == .Some("CONN")

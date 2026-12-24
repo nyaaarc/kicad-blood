@@ -178,6 +178,8 @@ fn emit_footprint(mut out: str, f: Footprint, embedded: bool) {
         finish(mut out, p.extra)
     }
     write_attr(mut out, f.attr)
+    if !f.net_tie_pad_groups.is_empty() { write_names(mut out, "net_tie_pad_groups", f.net_tie_pad_groups) }
+    if f.zone_connect is .Some(v) { out.push(" (zone_connect $v)") }
     length(mut out, "solder_paste_margin", f.solder_paste_margin)
     ratio(mut out, "solder_paste_margin_ratio", f.solder_paste_margin_ratio)
     for g in f.graphics { write_graphic(mut out, g, "fp") }

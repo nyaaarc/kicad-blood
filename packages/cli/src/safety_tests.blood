@@ -66,11 +66,15 @@ test "MCP project directory rejects DOS aliases and preserves open files" {
         provide { std.sys.MemFs } {
             std.sys.Fs.make_dir_all("project")?
             std.sys.write_text("project/board.kicad_pcb",BOARD)?
+            std.sys.write_text("project/fp-lib-table","(fp_lib_table)")?
+            std.sys.write_text("project/sym-lib-table","(sym_lib_table)")?
             let a = parse_args(["mcp","serve","--output-root","project"])?
             let s = Live { output_root: a.output_root }
             let m = ready(mut s)
             let _ = tool(mut m,mut s,"open_project",r#"{"path":"project/board.kicad_pcb"}"#)?
             for target in ["CUSTOM~1.KIC","BOARD~1.KIC","sub/FILE~2.KIC","sub~12/ok.svg","A~0.svg",
+                "fp-lib-table","FP-Lib-Table","fp-lib-table.","fp-lib-table:stream","FP-LIB~1",
+                "sym-lib-table","project/SYM-LIB-TABLE","sym-lib-table. ","sym-lib-table:stream","SYM-LI~1",
                 "plain.KiC","board.kicad_","board.kicad_pcb","project/BOARD.KICAD_PCB"] {
                 let encoded = std.json.encode(target)
                 let reply = request_tool(mut m,mut s,"render_svg","{\"output\":$encoded}")?
@@ -78,6 +82,8 @@ test "MCP project directory rejects DOS aliases and preserves open files" {
             }
             assert !std.sys.Fs.exists("project/sub")?
             assert std.sys.Fs.read_text("project/board.kicad_pcb")? == BOARD
+            assert std.sys.Fs.read_text("project/fp-lib-table")? == "(fp_lib_table)"
+            assert std.sys.Fs.read_text("project/sym-lib-table")? == "(sym_lib_table)"
             std.sys.write_text("project/existing.svg","old")?
             let _ = tool(mut m,mut s,"render_svg",r#"{"output":"existing.svg"}"#)?
             assert std.sys.Fs.read_text("project/existing.svg")?.contains("<svg")
@@ -124,7 +130,38 @@ test "fabrication filenames use the board stem and preserve a freeform title" {
     }
 }
 
-test "extreme file geometry fails before render and MCP remains usable" {
+test "all PCB commands reject extreme pads and tracks before processing or writing" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let path = "extreme.kicad_pcb"
+            let commands: Vec<str> = ["pcb info","pcb drc","pcb route","pcb fill-zones","pcb import ses","bench",
+                "pcb export gerbers","pcb export drill","pcb export ipc356","pcb export fab-zip","pcb export dsn",
+                "pcb export step","pcb export pos","pcb export svg","pcb export png"]
+            for mm in ["5000000000000","9000000000000"] {
+                let pad = BOARD.replace("(at 0 0)","(at $mm 0)")
+                let track = "(kicad_pcb (segment (start -$mm 0) (end $mm 0) (width 0.2) (layer F.Cu) (net 0)))"
+                for board in [pad,track] {
+                    std.sys.write_text(path,board)?
+                    for command in commands {
+                        let args = command.split(" ")
+                        args.push(path.clone())
+                        if command == "pcb import ses" { args.push("missing.ses") }
+                        let a = parse_args(args)?
+                        provide { std.sys.Stdio.Capture } {
+                            assert run(args) == 1
+                            assert std.sys.Stdio.Capture.stderr_text()?.contains("$command: Coordinate or dimension exceeds 10000000 mm")
+                            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+                        }
+                        assert a.output.is_empty() || !std.sys.Fs.exists(a.output)?
+                    }
+                    assert std.sys.Fs.read_text(path)? == board
+                }
+            }
+        }
+    }
+}
+
+test "extreme file geometry fails before DRC and export and MCP remains usable" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
             let track = r#"(kicad_pcb (segment (start -5000000000000 0) (end 5000000000000 0)
@@ -147,14 +184,17 @@ test "extreme file geometry fails before render and MCP remains usable" {
                 assert opened.get("result")?.get("isError")? == .Bool(true)
                 assert opened.encode().contains("exceeds 10000000 mm")
                 if kind == "pcb" {
-                    // Also exercise rendering a pre-existing, unvalidated snapshot.
+                    // Also exercise a pre-existing, unvalidated snapshot.
                     let board = pcb.parse_pcb(std.sys.Fs.read_text(input)?)?
                     let scene = bridge_pcb.to_svg_scene(board,bridge_pcb.RenderOptions {})?
                     assert (try svg.render_svg_checked(scene,svg.Options {})).is_err()
                     assert (try svg.render_png(scene,svg.Options {},32,32)).is_err()
                     s.board_path = input.clone()
                     s.current = .Some(Snapshot { board: move board })
-                    for name in ["render_svg","render_png"] {
+                    let drc_result = request_tool(mut m,mut s,"run_drc","{}")?
+                    assert drc_result.get("result")?.get("isError")? == .Bool(true)
+                    assert drc_result.encode().contains("exceeds 10000000 mm")
+                    for name in ["export_gerbers","export_drill","export_ipc356","export_step","export_pos","render_svg","render_png"] {
                         let result = request_tool(mut m,mut s,name,r#"{"output":"bad.out"}"#)?
                         assert result.get("result")?.get("isError")? == .Bool(true)
                         assert result.encode().contains("exceeds 10000000 mm")

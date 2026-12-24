@@ -98,7 +98,6 @@ fn export_board(b: pcb.Board, a: Args, s: Live) needs { std.sys.Fs }
             std.sys.Fs.write_atomic(path,text)?
         },
         "pcb export svg" | "pcb export png" => {
-            check_board_geometry(b)?
             let opts = render_options(a)?
             let scene = bridge_pcb.to_svg_scene(b,opts)?
             if a.action == "pcb export svg" {

@@ -15,9 +15,8 @@ fn bench(a: Args) -> str needs { std.sys.Clock, std.sys.Fs }
     let out = "Engine                  us    Result\n-----------------------------------------------\n"
     let text = std.sys.Fs.read_text(a.input)?
     let t = std.time.Timer.start()
-    let b = pcb.parse_pcb(text)?
+    let b = parse_board(text)?
     timing(mut out,"PCB parse",t,text.len(),"bytes")
-    check_board_geometry(b)?
     t = std.time.Timer.start()
     timing(mut out,"Gerber",t,bridge_pcb.export_gerbers(b,[])?.len(),"layers")
     t = std.time.Timer.start()

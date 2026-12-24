@@ -29,8 +29,7 @@ fn open_project(path: str) -> Live needs { std.sys.Fs, std.sys.Random }
     }
     if path.ends_with(".kicad_pcb") || std.sys.Fs.exists("$base.kicad_pcb")? {
         s.board_path = "$base.kicad_pcb"
-        let board = pcb.parse_pcb(std.sys.Fs.read_text(s.board_path)?)?
-        check_board_geometry(board)?
+        let board = parse_board(std.sys.Fs.read_text(s.board_path)?)?
         ensure_ids(mut board)?
         s.current = .Some(Snapshot { board: move board })
     }
@@ -132,11 +131,11 @@ fn export_tool(s: Live, b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value ne
         "ExportPos" => "pcb export pos", "RenderPng" => "pcb export png", "RenderSvg" => "pcb export svg",
         _ => fail Problem { message: "Unknown command ${cmd.name}" },
     }
+    check_board_geometry(b)?
     let a = Args { action, input: s.board_path.clone(), format: "csv", output: safe_output(s,field(cmd.args,"output"))?,
         layers: strings(cmd.args,"layers") }
     if (cmd.args.get("dpi") ?? .Null).as_u64() is .Some(dpi) {
         let opts = render_options(a)?
-        check_board_geometry(b)?
         let bounds = bridge_pcb.to_svg_scene(b,opts)?.checked_view_box(opts.style)?
         let scale = dpi.to_f64()/25400000.0
         let w = (bounds.width.to_f64()*scale).ceil()
@@ -209,8 +208,7 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
         "CreateItems" | "UpdateItems" | "DeleteItems" | "SetSelection" | "Autoroute" | "RefillZones" => return modify(mut s,cmd)?,
         "RevertDocument" => {
             if s.board_path.is_empty() { fail Problem { message: "No active board" } }
-            let board = pcb.parse_pcb(std.sys.Fs.read_text(s.board_path)?)?
-            check_board_geometry(board)?
+            let board = parse_board(std.sys.Fs.read_text(s.board_path)?)?
             ensure_ids(mut board)?
             publish(mut s,Snapshot { board: move board })
             return std.json.object().finish()
@@ -226,6 +224,7 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
         "GetItems" | "GetSelection" => query(b,args,doc.selection,name == "GetSelection")?,
         "Ratsnest" => ratsnest(b,field(args,"net"))?,
         "RunDrc" => {
+            check_board_geometry(b)?
             let a = Args { action: "pcb drc", input: s.board_path.clone(), format: "json" }
             std.json.Value.parse(board_report(b,a,field(args,"severity"))?)?
         },

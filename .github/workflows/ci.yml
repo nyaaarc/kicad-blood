@@ -58,8 +58,7 @@ jobs:
       - run: clang --version
       - run: blood --version
       - run: blood check
-      # Leave local fixture overrides unset. The custom-kvm tests guard their
-      # file reads, so hosted runners only exercise the self-contained cases.
+      # Leave optional external fixture tests disabled on hosted runners.
       - run: blood test
       - run: blood lint
       - run: blood build --release

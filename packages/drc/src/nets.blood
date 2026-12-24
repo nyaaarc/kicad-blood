@@ -98,6 +98,41 @@ fn join_touching(mut sets: Forest, board: DrcBoard, trees: Vec<EdgeTree>, rings:
     if indexed_near(a.shape,a.holes,trees[i],b.shape,b.holes,trees[j],gap,true) { sets.join(i,j) }
 }
 
+// Only unassigned graphics participate in the flood. A pad can give
+// several strokes a net, but cannot connect two nets through the forest.
+fn artwork_pair(a: Item, b: Item) -> bool {
+    a.owner != 0 && a.owner == b.owner && a.kind == .Graphic && a.net == 0 &&
+        (b.kind == .Pad || (b.kind == .Graphic && b.net == 0)) && (a.layers & b.layers) != 0
+}
+
+/// Collect pad nets per connected footprint drawing. Assign single-net
+/// artwork normally. A shared bridge retains separate logical nets.
+pub fn resolve_artwork(mut board: DrcBoard) {
+    let sets = forest(board.items.len())
+    let contacts: Vec<Pair> = []
+    for pair in candidates(board,DrcRules {}) {
+        let a: view Item = board.items[pair.a]
+        let b: view Item = board.items[pair.b]
+        if !(artwork_pair(a,b) || artwork_pair(b,a)) || !touching(a,b) { continue }
+        if a.kind == .Graphic && b.kind == .Graphic { sets.join(pair.a,pair.b) }
+        else if a.kind == .Graphic { contacts.push(pair) }
+        else { contacts.push(Pair { a: pair.b, b: pair.a }) }
+    }
+    let nets = Map.new<u64,Vec<i64>>()
+    for pair in contacts {
+        let net = board.items[pair.b].net
+        if net <= 0 { continue }
+        let root = sets.root(pair.a)
+        let ids = nets.lookup(root) ?? []
+        if !ids.contains(net) { ids.push(net); nets.insert(root,move ids) }
+    }
+    for i in 0..board.items.len() {
+        let .Some(ids) = nets.lookup(sets.root(i)) else { continue }
+        if ids.len() == 1 { board.items[i].net = ids[0] }
+        board.items[i].contact_nets = move ids
+    }
+}
+
 /// One-based connected component IDs in board order. Non-copper and
 /// unassigned items have no electrical component.
 pub fn components(board: DrcBoard) -> Vec<u64> {

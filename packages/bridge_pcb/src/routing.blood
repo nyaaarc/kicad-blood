@@ -44,7 +44,10 @@ fn nets(b: pcb.Board, names: Vec<str>, rules: router.Rules) -> Vec<router.Net> f
             island += 1
             for layer in 0..names.len() {
                 if on(p.layers,names[layer]) {
-                    result[id].pads.push(router.Terminal { at: rp(t.at,layer), island, diameter: std.num.min(p.size.x,p.size.y) })
+                    // The router audits terminal disks across all nets. A tie's
+                    // full land is already enforced by its owned pad blocks.
+                    let diameter = if tie_group(f,p.number) != 0 { 1 } else { std.num.min(p.size.x,p.size.y) }
+                    result[id].pads.push(router.Terminal { at: rp(t.at,layer), island, diameter })
                 }
             }
         }
@@ -219,7 +222,7 @@ fn zone_blocks(mut grid: router.Board, zones: Vec<pcb.Zone>, names: Vec<str>) {
     }
 }
 
-fn board_blocks(mut grid: router.Board, b: pcb.Board, names: Vec<str>, hole_gap: i64) fails { std.Overflow } {
+fn board_blocks(mut grid: router.Board, mut shared: Vec<SharedCopper>, b: pcb.Board, names: Vec<str>, hole_gap: i64) fails { std.Overflow } {
     for f in b.footprints {
         zone_blocks(mut grid,f.zones,names)
         for p in f.pads {
@@ -252,7 +255,12 @@ fn board_blocks(mut grid: router.Board, b: pcb.Board, names: Vec<str>, hole_gap:
         }
     }
     zone_blocks(mut grid,b.zones,names)
-    for art in art_obstacles(b,names,PourRules {})? {
+    let drawings: Vec<zone.Obstacle> = []
+    let contacts: Vec<SharedCopper> = []
+    art_obstacles(mut drawings,mut contacts,b,names,PourRules {})?
+    let offsets: Vec<u64> = []
+    for art in drawings {
+        offsets.push(grid.blocks.len())
         let layer = art.layer.to_u64()
         match art.feature {
             .Pour { copper, .. } => {
@@ -262,7 +270,97 @@ fn board_blocks(mut grid: router.Board, b: pcb.Board, names: Vec<str>, hole_gap:
             _ => {},
         }
     }
+    offsets.push(grid.blocks.len())
+    for contact in contacts {
+        if contact.nets.len() > 1 {
+            shared.push(SharedCopper { start: offsets[contact.start], end: offsets[contact.end], nets: contact.nets.clone() })
+        }
+    }
 }
+
+// Scan the complement of the board. Pairing all crossings with the two
+// bounding-box sides gives even/odd nesting regardless of winding. The
+// router tests the swept diameter of each segment and via against these
+// closed rectangles, including diagonal steps and optimized paths.
+fn edge_blocks(mut grid: router.Board, b: pcb.Board, box: geom.BBox, gap: i64) -> bool fails { std.Overflow } {
+    let loops = pcb.outline_loops(b)?
+    if loops.is_empty() { return false }
+    let outside = zone.ZPolyWithHoles { outer: zr(corners(identity(),box.min,box.max),identity()) }
+    let closed = 0u64
+    let curved = false
+    for contour in loops {
+        closed += contour.edges.len()
+        for edge in contour.edges { if edge.kind != .Line { curved = true } }
+        outside.holes.push(zr(loop_points(contour),identity()))
+    }
+    if closed != pcb.outline_edges(b)?.len() { return false }
+    // Horizontal boundaries at the two extreme scanlines have no exterior
+    // strip in the box. Cover them explicitly, including a plain rectangle.
+    let clearance = if curved { gap.checked_add(2002)? } else { gap }
+    let start = grid.blocks.len()
+    block_area(mut grid,outside,0,0,clearance)
+    for y in [box.min.y,box.max.y] {
+        grid.blocks.push(router.Block { lo: rp(pt(box.min.x,y),0), hi: rp(pt(box.max.x,y),0), clearance })
+    }
+    for i in start..grid.blocks.len() { grid.blocks[i].hi.layer = grid.layers-1 }
+    true
+}
+
+// A router block has one owner. Group nets with identical permission
+// to enter shared artwork, and reserve completed paths for later groups.
+fn reserve(mut grid: router.Board, a: router.Point, b: router.Point, rules: router.Rules, net: i64) {
+    if a.layer == b.layer {
+        block_stroke(mut grid,xy(a),xy(b),rules.width,a.layer,net,rules.clearance)
+    } else {
+        for layer in 0..grid.layers { block_stroke(mut grid,xy(a),xy(a),rules.via_diameter,layer,net,rules.clearance) }
+    }
+}
+
+fn route_shared(grid: router.Board, shared: Vec<SharedCopper>) -> Option<router.Solution> {
+    if shared.is_empty() { return router.route(grid) }
+    let groups = Map.new<Vec<u64>,Vec<u64>>()
+    let omit = Set.new<u64>()
+    for part in shared { for j in part.start..part.end { let _ = omit.insert(j) } }
+    for i in 0..grid.nets.len() {
+        let id = grid.nets[i].id.to_i64()
+        let key = [j for j in 0..shared.len() if !shared[j].nets.contains(id)]
+        let members = groups.lookup(key) ?? []
+        members.push(i)
+        groups.insert(move key,move members)
+    }
+    let base = grid.clone()
+    base.blocks = [grid.blocks[j].clone() for j in 0..grid.blocks.len() if !omit.contains(j)]
+    let result = router.Solution { routes: [], audit: router.Audit {}, iterations: 0, initial_conflicts: 0, history_cells: 0 }
+    for denied in groups.keys_view() {
+        let .Some(members) = groups.lookup(denied) else { continue }
+        let stage = base.clone()
+        stage.nets = [grid.nets[i].clone() for i in members]
+        for k in denied {
+            for j in shared[k].start..shared[k].end { stage.blocks.push(grid.blocks[j].clone()) }
+        }
+        if members.len() == grid.nets.len() { return router.route(stage) }
+        for i in 0..grid.nets.len() {
+            if members.contains(i) { continue }
+            let n: view router.Net = grid.nets[i]
+            for edge in n.copper { reserve(mut stage,edge.a,edge.b,n.rules,n.id.to_i64()) }
+            for p in n.pads { block_stroke(mut stage,xy(p.at),xy(p.at),p.diameter,p.at.layer,n.id.to_i64(),n.rules.clearance) }
+        }
+        for path in result.routes {
+            for j in 1..path.points.len() { reserve(mut stage,path.points[j-1],path.points[j],path.rules,path.wire.net.to_i64()) }
+        }
+        let .Some(part) = router.route(stage) else { return .None }
+        result.iterations += part.iterations
+        result.initial_conflicts += part.initial_conflicts
+        result.history_cells += part.history_cells
+        result.audit.blocked += part.audit.blocked
+        for path in move part.routes { result.routes.push(move path) }
+    }
+    let audit = router.audit(base,result.routes)
+    audit.blocked += result.audit.blocked
+    result.audit = audit
+    .Some(move result)
+}
+
 /// Return None for invalid grids. Incomplete PathFinder results are returned
 /// for inspection. Only an audited, complete solution mutates the board.
 pub fn autoroute_board(mut b: pcb.Board, rules: router.Rules) -> Option<router.Solution> fails { std.Overflow } {
@@ -285,14 +383,18 @@ pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, proje
         nets: move connections }
     if !router.valid(grid) { return .None }
     let hole_gap = rules.clearance
+    let edge_gap = rules.clearance
     if project is .Some(p) {
         let limits: view kicad_pro.DesignRules = p.board.design_settings.rules
+        edge_gap = std.num.max(0,limits.min_copper_edge_clearance ?? rules.clearance)
         hole_gap = std.num.max(hole_gap,limits.min_hole_clearance ?? 0)
         // A routed via must respect drill-to-drill clearance too.
         hole_gap = std.num.max(hole_gap,(limits.min_hole_to_hole ?? 0)-(rules.via_diameter-rules.drill)/2)
     }
-    board_blocks(mut grid,b,names,hole_gap)?
-    let .Some(solution) = router.route(grid) else { return .None }
+    if !edge_blocks(mut grid,b,box,edge_gap)? { return .None }
+    let shared: Vec<SharedCopper> = []
+    board_blocks(mut grid,mut shared,b,names,hole_gap)?
+    let .Some(solution) = route_shared(grid,shared) else { return .None }
     if solution.audit.clean() {
         for route in solution.routes {
             let net = route.wire.net.to_i64()

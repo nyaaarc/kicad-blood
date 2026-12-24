@@ -1,0 +1,174 @@
+namespace bridge_pcb
+
+test "net tie pad groups scope clearance and preserve the entire solid rim" {
+    let b = fixture()?
+    b.footprints[1].pads[0].net = 17
+    b.footprints.push(pcb.parse_footprint(r#"(footprint "NetTie-2_SMD_Pad0.5mm" (layer "F.Cu") (at 5 4)
+        (net_tie_pad_groups "1, 2" "3,4")
+        (pad "1" smd rect (at -0.25 0) (size 0.5 0.5) (layers "F.Cu") (net 7))
+        (pad "2" smd rect (at 0.25 0) (size 0.5 0.5) (layers "F.Cu") (net 17))
+        (fp_poly (pts (xy -0.4 -0.25) (xy 0.4 -0.25) (xy 0.4 0.25) (xy -0.4 0.25))
+            (width 0) (fill solid) (layer "F.Cu")))"#)?)
+    let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_clearance":0.15}}}}"#)?
+    assert !reported(run_drc(b,.Some(project.clone()),.None)?,"clearance")
+    b.footprints[2].pads[1].number = "3"
+    assert reported(run_drc(b,.Some(project.clone()),.None)?,"clearance")
+    b.footprints[2].pads[1].number = "2"
+    let info = copper_art(b,stack(b))?
+    assert info.len() == 1
+    assert info[0].owner == 3
+    assert info[0].contact_nets.len() == 2
+    let routed = b.clone()
+    route_around(mut routed,.Some(project.clone()))?
+    assert routed.segments.len() >= 2
+    for net in [7i64,17i64] {
+        let z = test_zone()
+        z.net = net
+        b.zones = [move z]
+        assert refill_zones_with_project(mut b,.Some(project.clone()))? == 1
+        let ring = zr(b.zones[0].filled_polygons[0].points.vertices,identity())
+        let x = if net == 7 { 4750000i64 } else { 5250000i64 }
+        for step in 0i64..=50 {
+            let offset = step*10000-250000
+            for side in [-250000i64,250000i64] {
+                assert ring.locate(zone.pt(x+offset,4000000+side)) == .Inside
+                assert ring.locate(zone.pt(x+side,4000000+offset)) == .Inside
+            }
+        }
+        assert !reported(run_drc(b,.Some(project.clone()),.None)?,"clearance")
+    }
+}
+
+test "antenna joins plated stitching hole and feed without blocking the routed feed" {
+    let b = fixture()?
+    b.footprints[1] = pcb.parse_footprint(r#"(footprint "Texas_SWRA117D_2.4GHz_Left" (layer "F.Cu") (at 8 4)
+        (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net 7))
+        (pad "2" thru_hole circle (at 0 -2) (size 0.8 0.8) (drill 0.4) (layers "*.Cu") (net 17))
+        (fp_line (start 0 0) (end 1 0) (width 0.3) (layer "F.Cu"))
+        (fp_line (start 1 0) (end 1 -2) (width 0.3) (layer "F.Cu"))
+        (fp_poly (pts (xy -0.3 -2.2) (xy 1.1 -2.2) (xy 1.1 -1.8) (xy -0.3 -1.8))
+            (width 0) (fill solid) (layer "F.Cu")))"#)?
+    let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_clearance":0.15,"min_hole_clearance":0.25}}}}"#)?
+    let report = run_drc(b,.Some(project.clone()),.None)?
+    assert !reported(report,"clearance") && !reported(report,"hole_to_copper")
+    route_around(mut b,.Some(project.clone()))?
+    b.segments.push(pcb.Segment { start: pt(8500000,3000000), end: pt(9500000,3000000), width: 150000, layer: "F.Cu", net: 99 })
+    assert reported(run_drc(b,.Some(move project),.None)?,"clearance")
+}
+
+test "joined footprint copper strokes still obstruct a foreign crossing" {
+    let b = fixture()?
+    b.footprints.push(pcb.parse_footprint(r#"(footprint "Trace" (layer "F.Cu") (at 5 4)
+        (fp_line (start 0 -1) (end 0 0) (width 0.25) (layer "F.Cu"))
+        (fp_line (start 0 0) (end 0 1) (width 0.25) (layer "F.Cu"))
+        (fp_arc (start 0 1) (mid 0.5 1.5) (end 1 1) (width 0.25) (layer "F.Cu"))
+        (fp_circle (center 1 1) (end 1.2 1) (width 0.25) (layer "F.Cu"))
+        (fp_rect (start 1 1) (end 1.5 1.5) (width 0.25) (layer "F.Cu")))"#)?)
+    assert !reported(run_drc(b,.None,.None)?,"clearance")
+    b.segments.push(pcb.Segment { start: pt(2000000,4000000), end: pt(8000000,4000000), width: 150000, layer: "F.Cu", net: 7 })
+    assert reported(run_drc(b,.None,.None)?,"clearance")
+    b.segments.clear()
+    route_around(mut b,.None)?
+}
+
+test "footprint zone connection supplies none thermal and solid until overridden" {
+    let b = fixture()?
+    b.zones.push(test_zone())
+    b.zones[0].fill = .Some(pcb.Fill { thermal_gap: .Some(400000), thermal_bridge_width: .Some(200000), island_removal_mode: .Some(2) })
+    for mode in [0i64,1i64,2i64,3i64] {
+        b.footprints[0].zone_connect = .Some(std.num.min(mode,2))
+        if mode == 3 { b.footprints[0].pads[0].zone_connect = .Some(0) }
+        let board = pcb.parse_pcb(pcb.write_pcb(b)?)?
+        assert refill_zones(mut board)? == 1
+        let ring = zr(board.zones[0].filled_polygons[0].points.vertices,identity())
+        assert (ring.locate(zone.pt(2420000,4000000)) != .Outside) == (mode == 1 || mode == 2)
+        assert (ring.locate(zone.pt(2400000,4400000)) != .Outside) == (mode == 2)
+    }
+}
+
+fn route_outline(mut b: pcb.Board, project: kicad_pro.Project) needs { std.r#test.Asserts } fails { std.Overflow } {
+    for f in mut b.footprints {
+        f.graphics.push(pcb.Graphic { kind: .Rect, layer: "F.CrtYd", start: pt(-400000,-400000), end: pt(400000,400000) })
+    }
+    route_around(mut b,.Some(project.clone()))?
+    assert run_drc(b,.Some(project.clone()),.None)?.violations.is_empty()
+    assert b.segments.len() > 1
+}
+
+test "routing avoids rectangular and circular internal cutouts on all layers" {
+    let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.4}}}}"#)?
+    for kind in [pcb.GraphicKind.Rect,pcb.GraphicKind.Circle] {
+        let b = fixture()?
+        b.graphics.push(pcb.Graphic { kind, layer: "Edge.Cuts", start: pt(4000000,3000000), center: pt(5000000,4000000), end: pt(6000000,5000000) })
+        route_outline(mut b,project)?
+    }
+}
+
+test "routing stays inside the concave corner of an L board" {
+    let b = fixture()?
+    b.graphics = [pcb.Graphic { kind: .Poly, layer: "Edge.Cuts", points: pcb.Points {
+        vertices: [pt(0,0),pt(10000000,0),pt(10000000,3000000),pt(3000000,3000000),pt(3000000,8000000),pt(0,8000000)] } }]
+    b.footprints[0].at = pt(1500000,6500000)
+    b.footprints[1].at = pt(8500000,1500000)
+    route_outline(mut b,kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.35}}}}"#)?)?
+}
+
+test "project edge clearance closes the narrow passage above a cutout" {
+    let b = fixture()?
+    for f in mut b.footprints { f.at.y = 1250000 }
+    b.graphics.push(pcb.Graphic { kind: .Rect, layer: "Edge.Cuts", start: pt(4000000,1500000), end: pt(6000000,3500000) })
+    route_outline(mut b,kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.7}}}}"#)?)?
+    let below = false
+    for s in b.segments { if s.start.y >= 4275000 || s.end.y >= 4275000 { below = true } }
+    assert below
+}
+
+test "shared bridge blocks a third net during routing and filling" {
+    let b = fixture()?
+    b.nets.push(pcb.Net { id: 23, name: "C" })
+    b.index_nets()
+    b.footprints.push(pcb.parse_footprint(r#"(footprint "Bridge" (at 5 4) (layer "F.Cu")
+        (net_tie_pad_groups "A,B")
+        (pad "A" smd rect (at 0 -1) (size 0.5 0.5) (layers "F.Cu") (net 17))
+        (pad "B" smd rect (at 0 1) (size 0.5 0.5) (layers "F.Cu") (net 23))
+        (fp_line (start 0 -1) (end 0 1) (layer "F.Cu") (width 0.2)))"#)?)
+    b.zones.push(test_zone())
+    assert refill_zones(mut b)? == 1
+    assert zr(b.zones[0].filled_polygons[0].points.vertices,identity()).locate(zone.pt(5000000,4000000)) == .Outside
+    b.zones.clear()
+    let left = b.footprints[0].clone()
+    left.at.y = 1500000
+    left.pads[0].net = 17
+    b.footprints.push(move left)
+    route_around(mut b,.None)?
+    assert b.segments.len() > 2
+}
+
+test "routing avoids reversed arc cutout and stays on its own board island" {
+    let b = fixture()?
+    b.graphics.push(pcb.Graphic { kind: .Rect, layer: "Edge.Cuts", start: pt(12000000,0), end: pt(20000000,8000000) })
+    for y in [2500000i64,5500000i64] {
+        b.graphics.push(pcb.Graphic { kind: .Arc, layer: "Edge.Cuts", start: pt(3500000,4000000), mid: pt(5000000,y), end: pt(6500000,4000000) })
+    }
+    let other = b.clone()
+    other.footprints[1].at.x = 14000000
+    let .Some(result) = autoroute_board(mut other,router.Rules {})? else { assert false; return }
+    assert result.audit.missing > 0 && other.segments.is_empty() && other.vias.is_empty()
+    route_outline(mut b,kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.25}}}}"#)?)?
+}
+
+test "pad ownership stops at disconnected artwork and never exempts a foreign drill" {
+    let b = fixture()?
+    let f = pcb.parse_footprint(r#"(footprint "Stub" (at 8 4) (layer "F.Cu")
+        (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net 7))
+        (fp_line (start 0 0) (end -1 0) (width 0.2) (layer "F.Cu"))
+        (fp_line (start -1 0) (end -2 0) (width 0.2) (layer "F.Cu"))
+        (fp_line (start -3 -1) (end -3 1) (width 0.2) (layer "F.Cu")))"#)?
+    b.footprints[1] = move f
+    let drawings = copper_art(b,stack(b))?
+    assert drawings[0].net == 7 && drawings[1].net == 7 && drawings[2].net == 0
+    route_around(mut b,.None)?
+    b.footprints.push(pcb.parse_footprint(r#"(footprint "Hole" (at 5 3.5) (layer "F.Cu")
+        (pad "" np_thru_hole circle (at 0 0) (size 0.4 0.4) (drill 0.4) (layers "*.Cu")))"#)?)
+    assert reported(run_drc(b,.None,.None)?,"hole_to_copper")
+}

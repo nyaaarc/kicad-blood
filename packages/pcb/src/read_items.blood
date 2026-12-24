@@ -292,6 +292,8 @@ fn read_footprint(d: sexpr.Document, id: u64) -> Footprint fails { sexpr.SyntaxE
             "descr" => f.descr = first(d, i)?,
             "tags" => f.tags = first(d, i)?,
             "attr" => f.attr = read_attr(d, i),
+            "net_tie_pad_groups" => f.net_tie_pad_groups = names(d, i)?,
+            "zone_connect" => f.zone_connect = .Some(integer(d, i)?),
             "pad_to_paste_clearance" | "solder_paste_margin" => f.solder_paste_margin = .Some(nm(d, i, 1)?),
             "pad_to_paste_clearance_ratio" | "solder_paste_margin_ratio" | "solder_paste_ratio" =>
                 f.solder_paste_margin_ratio = .Some(real(d, i, 1)?),

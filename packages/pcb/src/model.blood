@@ -230,6 +230,8 @@ pub struct Footprint {
     descr: str = ""
     tags: str = ""
     attr: Attributes = Attributes {}
+    net_tie_pad_groups: Vec<str> = []
+    zone_connect: Option<i64> = .None
     solder_paste_margin: Option<i64> = .None
     solder_paste_margin_ratio: Option<f64> = .None
     properties: Vec<Property> = []

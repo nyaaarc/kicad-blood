@@ -55,6 +55,10 @@ pub struct Item {
     owner: u64 = 0
     /// Strokes and regions that form one drawing share a nonzero ID.
     artwork: u64 = 0
+    /// One-based net-tie group local to owner. Zero means no group.
+    tie_group: u64 = 0
+    /// Local exceptions for artwork contacts or a tied pad's partner pours.
+    contact_nets: Vec<i64> = []
     allow_mask_bridges: bool = false
     mask_layers: u64 = 0
     mask_expansion: i64 = 0

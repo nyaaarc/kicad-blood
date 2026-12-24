@@ -44,13 +44,26 @@ fn copper_drawing(mut out: Vec<drc.Item>, names: Vec<str>, g: pcb.Graphic, t: pc
     }
 }
 
-fn copper_art(b: pcb.Board, names: Vec<str>) -> Vec<drc.Item> {
+fn copper_art(b: pcb.Board, names: Vec<str>) -> Vec<drc.Item> fails { std.Overflow } {
     let out: Vec<drc.Item> = []
     for g in b.graphics { copper_drawing(mut out,names,g,identity(),0) }
     let owner = 0u64
     for f in b.footprints {
         owner += 1
-        for g in f.graphics { copper_drawing(mut out,names,g,pose(f),owner) }
+        let local = drc.DrcBoard {}
+        for g in f.graphics { copper_drawing(mut local.items,names,g,pose(f),owner) }
+        if !local.items.is_empty() {
+            for p in f.pads {
+                if p.kind != .NpThruHole { local.items.push(pad_item(b,names,f,p,owner)?) }
+            }
+            drc.resolve_artwork(mut local)
+            let offset = out.len()
+            for item in move local.items {
+                if item.kind != .Graphic { continue }
+                item.artwork += offset
+                out.push(move item)
+            }
+        }
         for p in f.properties {
             if p.hide || !p.layer.ends_with(".Cu") { continue }
             copper_drawing(mut out,names,pcb.Graphic { kind: .Text, at: p.at, rotation: p.rotation,
@@ -74,9 +87,11 @@ fn art_path(shape: drc.Shape) -> Vec<geom.Pt> {
     }
 }
 
-fn art_obstacles(b: pcb.Board, names: Vec<str>, rules: PourRules) -> Vec<zone.Obstacle> fails { std.Overflow } {
-    let out: Vec<zone.Obstacle> = []
-    for art in copper_art(b,names) {
+struct SharedCopper { start: u64, end: u64, nets: Vec<i64> }
+
+fn art_obstacles(mut out: Vec<zone.Obstacle>, mut shared: Vec<SharedCopper>, b: pcb.Board, names: Vec<str>, rules: PourRules) fails { std.Overflow } {
+    for art in copper_art(b,names)? {
+        let start = out.len()
         let points = art_path(art.shape)
         for i in 0..names.len() {
             if (art.layers & bit(i)) == 0 { continue }
@@ -96,6 +111,8 @@ fn art_obstacles(b: pcb.Board, names: Vec<str>, rules: PourRules) -> Vec<zone.Ob
                     feature: .Track { a: zp(points[j-1]), b: zp(points[j]), width } })
             }
         }
+        if !art.contact_nets.is_empty() {
+            shared.push(SharedCopper { start, end: out.len(), nets: art.contact_nets.clone() })
+        }
     }
-    move out
 }

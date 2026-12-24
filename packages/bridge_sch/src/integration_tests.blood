@@ -5,39 +5,49 @@ fn save_text(name: str, contents: str) fails { std.sys.IoError } {
     if contents.is_empty() { fail std.sys.IoError { path: name.clone(), kind: .Invalid } }
 }
 
-test "custom-kvm eight-sheet schematic exports" {
+test "external schematic project exports" {
     provide { std.sys.Host } {
         let sample = sch.parse("(kicad_sch (uuid root))")?
         assert sch.parse(sch.write(sample))?.uuid == "root"
         let .Some(dir) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
-        let base = "$dir/custom-kvm"
-        let file = "$base.kicad_sch"
-        if !std.sys.Fs.exists(file)? || !std.sys.Fs.exists("$base.kicad_pro")? { return }
-        let timer = std.time.Timer.start()
-        let project = try { sch.load_project(file)? } catch {
-            std.sys.IoError { kind: .NotFound, .. } => return
-            _ => ?
+        if !std.sys.Fs.exists(dir)? { return }
+        let suffix = ".kicad_pro"
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind != .File || !entry.name.ends_with(suffix) { continue }
+            let name = entry.name[0..entry.name.len()-suffix.len()]
+            let file = std.path.join(dir,"$name.kicad_sch")
+            if !std.sys.Fs.exists(file)? { continue }
+            let timer = std.time.Timer.start()
+            let project = try { sch.load_project(file)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue
+                _ => ?
+            }
+            std.sys.Stdio.eprintln("Loaded ${project.pages.len()} sheets in ${timer.elapsed_ms()} ms")
+            let pro = kicad_pro.parse(std.sys.Fs.read_text(std.path.join(dir,entry.name))?)?
+            // Only the benchmark hierarchy has the exact counts and named signals below.
+            if !sch.write(project.pages[0].schematic).contains("H1_I2S_BCLK") {
+                assert export_bom_csv(project)?.starts_with("Reference,Value,Footprint,Qty,")
+                continue
+            }
+            assert project.pages.len() == 8
+            verify_erc(project, .Some(move pro))?
+            verify_bom(project)?
+            verify_netlist(project)?
+            let start = std.time.Timer.start()
+            let cir = export_spice(project)?
+            assert cir.starts_with(".title ") && cir.ends_with(".op\n.end\n")
+            assert cir.contains("\nR101 ") && cir.contains("\nC101 ") && cir.contains("\nD101 ")
+            assert cir.contains("\nMQ101 +5V_AUX ") && cir.contains("\nQ102 ") && cir.contains(" 0 ")
+            assert cir.count("\nR") == 82 && cir.count("\nC") == 105
+            assert cir.count("\nD") == 12 && cir.count("\nMQ") == 6 && cir.count("\nQ") == 1
+            std.sys.Stdio.eprintln("SPICE ${cir.len()} bytes in ${start.elapsed_ms()} ms")
+            verify_sheet(project.pages[0], name, "01_power.kicad_sch")?
+            let power = for i in 1u64..project.pages.len() {
+                if project.pages[i].file.ends_with("/01_power.kicad_sch") { break i }
+            } else { 0u64 }
+            assert power != 0
+            verify_sheet(project.pages[power], "01_power", "R101")?
         }
-        assert project.pages.len() == 8
-        std.sys.Stdio.eprintln("Loaded 8 sheets in ${timer.elapsed_ms()} ms")
-        let pro = kicad_pro.parse(std.sys.Fs.read_text("$base.kicad_pro")?)?
-        verify_erc(project, .Some(move pro))?
-        verify_bom(project)?
-        verify_netlist(project)?
-        let start = std.time.Timer.start()
-        let cir = export_spice(project)?
-        assert cir.starts_with(".title ") && cir.ends_with(".op\n.end\n")
-        assert cir.contains("\nR101 ") && cir.contains("\nC101 ") && cir.contains("\nD101 ")
-        assert cir.contains("\nMQ101 +5V_AUX ") && cir.contains("\nQ102 ") && cir.contains(" 0 ")
-        assert cir.count("\nR") == 82 && cir.count("\nC") == 105
-        assert cir.count("\nD") == 12 && cir.count("\nMQ") == 6 && cir.count("\nQ") == 1
-        std.sys.Stdio.eprintln("SPICE ${cir.len()} bytes in ${start.elapsed_ms()} ms")
-        verify_sheet(project.pages[0], "custom-kvm", "01_power.kicad_sch")?
-        let power = for i in 1u64..project.pages.len() {
-            if project.pages[i].file.ends_with("/01_power.kicad_sch") { break i }
-        } else { 0u64 }
-        assert power != 0
-        verify_sheet(project.pages[power], "01_power", "R101")?
     }
 }
 

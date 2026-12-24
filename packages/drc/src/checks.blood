@@ -195,9 +195,22 @@ fn copper_width(item: Item, flashed: u64, layers: u64) -> i64 {
     if item.kind == .Via && (flashed & layers) == 0 { item.drill } else { item.width }
 }
 
+// A tie joins copper locally. Never merge the two logical nets or
+// waive spacing for unrelated tracks elsewhere on the board.
+fn local_contact(a: Item, b: Item) -> bool {
+    if a.owner != 0 && a.owner == b.owner {
+        if a.kind == .Pad && b.kind == .Pad { return a.tie_group != 0 && a.tie_group == b.tie_group }
+        if a.kind == .Graphic && (a.net == 0 || !a.contact_nets.is_empty()) {
+            if b.kind == .Graphic && (b.net == 0 || !b.contact_nets.is_empty()) { return true }
+            if b.kind == .Pad && (b.tie_group != 0 || touching(a,b)) { return true }
+        }
+    }
+    b.net > 0 && (a.kind == .Graphic || (a.kind == .Pad && b.kind == .Zone)) && a.contact_nets.contains(b.net)
+}
+
 fn drill_copper(a: Item, b: Item, tree: EdgeTree, width: i64, margin: i64) -> bool {
     if a.drill == 0 || !copper(b.kind) { return false }
-    if !(a.kind is .Npth) && a.net > 0 && a.net == b.net { return false }
+    if a.kind != .Npth && ((a.net > 0 && a.net == b.net) || local_contact(a,b) || local_contact(b,a)) { return false }
     indexed_near(.Line(drill_path(a)),[],EdgeTree {},b.shape,b.holes,tree,separation(a.drill,width,margin),false)
 }
 
@@ -272,7 +285,7 @@ fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: V
     }
     if copper(a.kind) && copper(c.kind) && a.net > 0 && a.net == c.net {
         join_touching(mut sets,b,trees,rings,pair)
-    } else if copper(a.kind) && copper(c.kind) {
+    } else if copper(a.kind) && copper(c.kind) && !local_contact(a,c) && !local_contact(c,a) {
         let remaining = a.layers & c.layers
         // Group shared layers by the two effective copper diameters. Apply
         // layer-specific clearance overrides only to the group they cover.
