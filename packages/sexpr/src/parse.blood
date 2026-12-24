@@ -1,0 +1,128 @@
+namespace sexpr
+
+@derive(Copy, Eq)
+pub enum Kind { List, Atom, Quoted }
+
+/// Byte spans and subtree intervals are half open. Node 0 is the root.
+@derive(Copy)
+pub struct Node {
+    kind: Kind
+    start: u64
+    end: u64
+    after: u64
+}
+
+pub struct Document {
+    priv source: str
+    priv nodes: Vec<Node>
+    max_depth: u64
+}
+
+pub struct SyntaxError {
+    offset: u64
+    line: u64
+    column: u64
+    message: str
+}
+
+// Only walk the prefix on failure. Columns count Unicode scalars, starting at 1.
+fn diagnostic(src: str, offset: u64, message: str) -> SyntaxError {
+    let line = 1u64
+    let column = 1u64
+    let cr = false
+    for ch in src[0..offset].chars() {
+        if ch == 13 || ch == 10 {
+            if ch != 10 || !cr { line += 1 }
+            column = 1
+        } else { column += 1 }
+        cr = ch == 13
+    }
+    SyntaxError { offset, line, column, message: message.clone() }
+}
+
+fn space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+fn skip_trivia(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if space(b) { i += 1 }
+        else if b == '#' || b == ';' {
+            while i < s.len() && s.byte(i) != 10 && s.byte(i) != 13 { i += 1 }
+        } else { break }
+    }
+    i
+}
+
+fn scan_string(s: str, start: u64) -> u64 fails { SyntaxError } {
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { return i + 1 }
+        if b == '\\' {
+            i += 1
+            if i == s.len() { fail diagnostic(s, i - 1, "unfinished escape") }
+        }
+        i += 1
+    }
+    fail diagnostic(s, start, "unterminated string")
+}
+
+fn scan_atom(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if space(b) || b == '(' || b == ')' || b == '"' { break }
+        i += 1
+    }
+    i
+}
+
+/// Take ownership of UTF-8 input. No recursion or per-token string allocations.
+pub fn parse(move source: str) -> Document fails { SyntaxError } {
+    let nodes = Vec.with_capacity<Node>(source.len() / 8)
+    let stack = Vec.new<u64>()
+    let max_depth = 0u64
+    let i = if source.starts_with("﻿") { 3u64 } else { 0u64 }
+    while i < source.len() {
+        i = skip_trivia(source, i)
+        if i == source.len() { break }
+        let b = source.byte(i)
+        if b == ')' {
+            if stack.is_empty() { fail diagnostic(source, i, "unexpected ')'") }
+            let id = stack.pop() ?? 0
+            nodes[id].end = i + 1
+            nodes[id].after = nodes.len()
+            i += 1
+            continue
+        }
+        if stack.is_empty() && !nodes.is_empty() {
+            fail diagnostic(source, i, "expected only one expression")
+        }
+        let start = i
+        let kind = Kind.Atom
+        if b == '(' {
+            kind = .List
+            stack.push(nodes.len())
+            max_depth = std.num.max(max_depth, stack.len())
+            i += 1
+        } else if b == '"' {
+            kind = .Quoted
+            i = scan_string(source, start)?
+        } else { i = scan_atom(source, start) }
+        nodes.push(Node { kind, start, end: i, after: nodes.len() + 1 })
+    }
+    if !stack.is_empty() {
+        fail diagnostic(source, nodes[stack[stack.len() - 1]].start, "unclosed list")
+    }
+    if nodes.is_empty() { fail diagnostic(source, i, "expected expression") }
+    Document { source: move source, nodes: move nodes, max_depth }
+}
+
+pub fn Document.len(d: Document) -> u64 { d.nodes.len() }
+pub fn Document.node(d: Document, id: u64) -> Node { d.nodes[id] }
+pub fn Document.lossless(d: Document) -> view str { d.source }
+pub fn Document.raw(d: Document, id: u64) -> view str {
+    let n = d.nodes[id]
+    d.source[n.start..n.end]
+}

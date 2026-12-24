@@ -1,0 +1,67 @@
+namespace geom
+
+pub const NM_PER_MM: i64 = 1000000
+
+pub fn nm_to_mm(nm: i64) -> f64 { nm.to_f64() / 1000000.0 }
+
+/// Decimal millimetres to exact nm. Reject fractional nm instead of silently rounding.
+pub fn parse_mm(s: str) -> i64 fails { std.Malformed, std.Overflow } {
+    let i = 0u64
+    let negative = s.starts_with("-")
+    if negative || s.starts_with("+") { i += 1 }
+    let seen_dot = false
+    let digits = 0u64
+    let places = 0i64
+    let zeroes = 0i64
+    let value = 0u64
+    let limit = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '.' && !seen_dot { seen_dot = true }
+        else if b >= '0' && b <= '9' {
+            digits += 1
+            if seen_dot { places += 1 }
+            if b == '0' { zeroes += 1 }
+            else {
+                if value != 0 {
+                    while zeroes > 0 {
+                        if value > limit / 10 { fail std.Overflow {} }
+                        value *= 10
+                        zeroes -= 1
+                    }
+                }
+                zeroes = 0
+                let digit = (b - '0').to_u64()
+                if value > (limit - digit) / 10 { fail std.Overflow {} }
+                value = value * 10 + digit
+            }
+        } else { break }
+        i += 1
+    }
+    if digits == 0 { fail std.Malformed { at: i } }
+    let exponent = 0i64
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        let minus = i < s.len() && s.byte(i) == '-'
+        if minus || (i < s.len() && s.byte(i) == '+') { i += 1 }
+        if i == s.len() { fail std.Malformed { at: i } }
+        while i < s.len() {
+            let b = s.byte(i)
+            if b < '0' || b > '9' { fail std.Malformed { at: i } }
+            if exponent <= s.len().to_i64() + 20 { exponent = exponent * 10 + (b - '0').to_i64() }
+            i += 1
+        }
+        if minus { exponent = -exponent }
+    }
+    if i != s.len() { fail std.Malformed { at: i } }
+    if value == 0 { return 0 }
+    let power = 6 + exponent + zeroes - places
+    if power < 0 { fail std.Malformed { at: s.len() } }
+    while power > 0 {
+        if value > limit / 10 { fail std.Overflow {} }
+        value *= 10
+        power -= 1
+    }
+    if value == 9223372036854775808u64 { return std.i64.MIN }
+    if negative { -value.to_i64() } else { value.to_i64() }
+}

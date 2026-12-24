@@ -1,0 +1,89 @@
+namespace sexpr
+
+test "source spans, descendants and direct children" {
+    let source = "﻿ # header\r\n(board ; ignored )\n (at -0.000001 2.5) (group (at 3 4)) () \"ä\")\r\n"
+    let d = parse(source.clone())?
+    assert d.lossless() == source
+    assert d.raw(0) == "(board ; ignored )\n (at -0.000001 2.5) (group (at 3 4)) () \"ä\")"
+    assert d.has_head(0, "board")
+    assert d.find_child(0, "at") == .Some(2)
+    assert d.find_child(0, "absent").is_none()
+    assert d.find_all(0, "at") == [2u64, 8u64]
+    assert d.child(0, 3) == .Some(12)
+    assert d.child(0, 5).is_none()
+    assert d.child(1, 0).is_none()
+    assert d.value(13)? == "ä"
+    assert d.value(1)? == "board"
+    assert d.nm(4)? == -1
+    assert d.number(5)? == 2.5
+    assert d.integer(10)? == 3
+    assert d.max_depth == 3
+    let s = d.stats()
+    assert s.lists == 5 && s.atoms == 8 && s.strings == 1 && d.len() == 14
+    assert d.canonical()? == "(board (at -0.000001 2.5) (group (at 3 4)) () \"ä\")\n"
+}
+
+test "quoted delimiters, UTF-8, control and legacy escapes" {
+    let d = parse(r#"(x "a\\b\"c\n\r\t\x21\101\q(;)λ" "")"#)?
+    assert d.value(2)? == "a\\b\"c\n\r\t!A\\q(;)λ"
+    assert d.value(3)? == ""
+    let round = parse(d.canonical()?)?
+    assert d.value(2)? == round.value(2)?
+    assert d.canonical()? == round.canonical()?
+}
+
+fn expect_error(s: str, line: u64, col: u64) -> bool {
+    try { let _ = parse(s.clone())?; false }
+    catch { SyntaxError { line: l, column: c, .. } => l == line && c == col }
+}
+
+test "syntax diagnostics use one-based Unicode positions" {
+    assert expect_error("", 1, 1)
+    assert expect_error("; only comment\n", 2, 1)
+    assert expect_error("(\r\n  (abc", 2, 3)
+    assert expect_error("() )", 1, 4)
+    assert expect_error("λ (a)", 1, 3)
+    assert expect_error("(x \"unfinished", 1, 4)
+    assert expect_error("(x \"\\", 1, 5)
+}
+
+test "numeric conversion errors are recoverable" {
+    let d = parse("(p 1.2e-4 +12 1e-7 x 9223372036854775808)")?
+    assert d.nm(2)? == 120
+    assert d.integer(3)? == 12
+    assert (d.nm(4) ?? -1) == -1
+    assert (d.number(5) ?? -1.0) == -1.0
+    assert (d.integer(6) ?? -1) == -1
+}
+
+test "canonical round trip for generated trees" {
+    for n in 0u64..96 {
+        let input = "(root\n"
+        for i in 0u64..n {
+            input.push("  (row $i \"λ\\n$i\" () (x -$i)) ;comment\n")
+        }
+        input.push(")")
+        let d = parse(input.clone())?
+        let compact = d.canonical()?
+        let r = parse(compact.clone())?
+        assert r.canonical()? == compact
+        assert d.lossless() == input
+        assert r.len() == d.len()
+        assert r.find_all(0, "row").len() == n
+        for i in 0..d.len() {
+            assert d.node(i).kind == r.node(i).kind
+            assert d.node(i).after == r.node(i).after
+            if d.node(i).kind != Kind.List { assert d.value(i)? == r.value(i)? }
+        }
+    }
+}
+
+test "deep nesting uses heap stacks in both directions" {
+    let text = ""
+    for _ in 0u64..20000 { text.push("(") }
+    for _ in 0u64..20000 { text.push(")") }
+    text.push("\n")
+    let d = parse(text.clone())?
+    assert d.max_depth == 20000
+    assert d.canonical()? == text
+}

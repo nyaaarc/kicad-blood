@@ -1,0 +1,67 @@
+namespace sexpr
+
+/// Zero-based direct child, including a list's head at index 0.
+pub fn Document.child(d: Document, id: u64, index: u64) -> Option<u64> {
+    let stop = d.nodes[id].after
+    let i = id + 1
+    let count = 0u64
+    while i < stop {
+        if count == index { return .Some(i) }
+        i = d.nodes[i].after
+        count += 1
+    }
+    .None
+}
+
+pub fn Document.has_head(d: Document, id: u64, name: str) -> bool {
+    id + 1 < d.nodes[id].after && d.nodes[id + 1].kind == Kind.Atom && d.raw(id + 1) == name
+}
+
+pub fn Document.find_child(d: Document, id: u64, name: str) -> Option<u64> {
+    let i = id + 1
+    while i < d.nodes[id].after {
+        if d.has_head(i, name) { return .Some(i) }
+        i = d.nodes[i].after
+    }
+    .None
+}
+
+/// All descendant lists with this head in source order.
+pub fn Document.find_all(d: Document, id: u64, name: str) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    for i in (id + 1)..d.nodes[id].after {
+        if d.has_head(i, name) { found.push(i) }
+    }
+    found
+}
+
+pub fn Document.integer(d: Document, id: u64) -> i64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_i64(d.raw(id))?
+}
+
+pub fn Document.number(d: Document, id: u64) -> f64 fails { std.Malformed } {
+    std.num.parse_f64(d.raw(id))?
+}
+
+pub fn Document.nm(d: Document, id: u64) -> i64 fails { std.Malformed, std.Overflow } {
+    geom.parse_mm(d.raw(id))?
+}
+
+@derive(Copy)
+pub struct Stats {
+    lists: u64 = 0
+    atoms: u64 = 0
+    strings: u64 = 0
+}
+
+pub fn Document.stats(d: Document) -> Stats {
+    let counts = Stats {}
+    for n in d.nodes {
+        match n.kind {
+            .List => { counts.lists += 1 },
+            .Atom => { counts.atoms += 1 },
+            .Quoted => { counts.strings += 1 },
+        }
+    }
+    counts
+}
