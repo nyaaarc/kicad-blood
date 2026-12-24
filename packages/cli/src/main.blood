@@ -1,0 +1,11 @@
+namespace kicad
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "version") {
+        try { std.sys.Stdio.write_out("kicad-blood 0.1.0\n")?; 0 }
+        catch { std.sys.IoError { .. } => 1 }
+    } else {
+        std.sys.Stdio.eprintln("usage: kicad-blood --version")
+        2
+    }
+}

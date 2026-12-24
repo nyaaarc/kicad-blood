@@ -1,0 +1,5 @@
+Package {
+    name: "kicad-blood"
+    entry: "app.main"
+    deps: [Dep { name: "kicad-cli" }]
+}
