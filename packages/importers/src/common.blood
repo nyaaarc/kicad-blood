@@ -1,0 +1,23 @@
+namespace importers
+
+fn arg(d: sexpr.Document, id: u64, index: u64) -> u64 fails { std.Malformed } {
+    let .Some(n) = d.child(id, index) else { fail std.Malformed { at: d.node(id).start } }
+    n
+}
+
+fn token(d: sexpr.Document, id: u64, index: u64) -> str fails { std.Malformed } {
+    d.value(arg(d, id, index)?)?
+}
+
+fn field(d: sexpr.Document, id: u64, key: str, fallback: str) -> str fails { std.Malformed } {
+    let .Some(n) = d.find_child(id, key) else { return fallback.clone() }
+    token(d, n, 1)?
+}
+
+fn quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$escaped\""
+}
+
+fn mm(v: i64) -> str { geom.format_mm(v) }
+fn xy(p: geom.Pt) -> str { "${mm(p.x)} ${mm(p.y)}" }

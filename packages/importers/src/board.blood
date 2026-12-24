@@ -1,0 +1,168 @@
+namespace importers
+
+/// All positions are absolute nm in KiCad axes, including pad centres. Pad
+/// orientations are absolute counterclockwise degrees. Component transforms
+/// have already been applied, so writers only subtract the placement origin.
+pub struct Pad {
+    number: str
+    at: geom.Pt
+    size: geom.Pt
+    layer: str = "F.Cu"
+    shape: str = "rect"
+    drill: i64 = 0
+    angle: i64 = 0
+    net: str = ""
+}
+
+pub struct Component {
+    reference: str
+    package_name: str
+    at: geom.Pt
+    value: str = ""
+    back: bool = false
+    pads: Vec<Pad> = []
+}
+
+pub struct Layer {
+    id: i64
+    name: str
+    copper: str = ""
+}
+
+pub struct Track {
+    segment: geom.Seg
+    width: i64
+    layer: str
+    net: str = ""
+}
+
+pub struct Via {
+    at: geom.Pt
+    diameter: i64
+    drill: i64
+    net: str = ""
+    stack: str = ""
+    from_layer: str = "F.Cu"
+    to_layer: str = "B.Cu"
+}
+
+pub struct ImportedBoard {
+    layers: Vec<Layer> = []
+    outline: Vec<geom.Seg> = []
+    components: Vec<Component> = []
+    nets: Vec<str> = []
+    tracks: Vec<Track> = []
+    vias: Vec<Via> = []
+    warnings: Vec<str> = []
+}
+
+fn add_net(mut b: ImportedBoard, name: str) {
+    if !name.is_empty() && !b.nets.contains(name) { b.nets.push(name.clone()) }
+}
+
+fn add_layer(mut b: ImportedBoard, id: i64, name: str, copper: str) {
+    for layer in b.layers { if layer.id == id { return } }
+    b.layers.push(Layer { id, name: name.clone(), copper: copper.clone() })
+}
+
+fn relative(p: geom.Pt, origin: geom.Pt) -> geom.Pt fails { std.Overflow } {
+    geom.Pt { x: p.x.checked_sub(origin.x)?, y: p.y.checked_sub(origin.y)? }
+}
+
+fn flip(y: i64) -> i64 fails { std.Overflow } { 0i64.checked_sub(y)? }
+
+fn copper_layers(b: ImportedBoard) -> Vec<str> {
+    let layers = Vec.new<str>()
+    layers.push("F.Cu")
+    let active = Set.new<str>()
+    for layer in b.layers { let _ = active.insert(layer.copper.clone()) }
+    for t in b.tracks { let _ = active.insert(t.layer.clone()) }
+    for v in b.vias {
+        let _ = active.insert(v.from_layer.clone())
+        let _ = active.insert(v.to_layer.clone())
+    }
+    for i in 1u64..31 {
+        let name = "In${i}.Cu"
+        if active.contains(name) { layers.push(move name) }
+    }
+    layers.push("B.Cu")
+    layers
+}
+
+fn net_id(ids: Map<str, u64>, name: str) -> u64 fails { std.Malformed } {
+    if name.is_empty() { return 0 }
+    let .Some(id) = ids.lookup(name) else { fail std.Malformed { at: 0 } }
+    id
+}
+
+fn write_pad(mut out: str, ids: Map<str, u64>, c: Component, p: Pad) fails { std.Overflow, std.Malformed } {
+    if p.size.x <= 0 || p.size.y <= 0 || p.drill < 0 || (p.drill == 0 && p.layer != "F.Cu" && p.layer != "B.Cu") {
+        fail std.Malformed { at: 0 }
+    }
+    let pos = relative(p.at, c.at)?
+    let kind = if p.drill > 0 { "thru_hole" } else { "smd" }
+    out.push("\n    (pad ${quote(p.number)} $kind ${p.shape} (at ${xy(pos)} ${p.angle}) (size ${xy(p.size)})")
+    if p.drill > 0 { out.push(" (drill ${mm(p.drill)}) (layers \"*.Cu\" \"*.Mask\")") }
+    else {
+        let side = if p.layer == "B.Cu" { "B" } else { "F" }
+        out.push(" (layers ${quote(p.layer)} \"${side}.Paste\" \"${side}.Mask\")")
+    }
+    if !p.net.is_empty() { out.push(" (net ${net_id(ids, p.net)?} ${quote(p.net)})") }
+    out.push(")")
+}
+
+/// KiCad 8 board. Imported footprints carry fully transformed pad geometry.
+pub fn write_kicad_pcb(b: ImportedBoard) -> str fails { std.Overflow, std.Malformed } {
+    let ids = Map.new<str, u64>()
+    for i in 0..b.nets.len() {
+        if b.nets[i].is_empty() || ids.contains(b.nets[i]) { fail std.Malformed { at: i } }
+        ids.insert(b.nets[i].clone(), i + 1)
+    }
+    let out = "(kicad_pcb (version 20240108) (generator \"kicad-blood\")\n  (layers"
+    let layers = copper_layers(b)
+    for i in 0..layers.len() {
+        let id = if layers[i] == "B.Cu" { 31u64 } else { i }
+        out.push(" ($id ${quote(layers[i])} signal)")
+    }
+    out.push(" (34 \"B.Paste\" user) (35 \"F.Paste\" user) (36 \"B.SilkS\" user) (37 \"F.SilkS\" user) (38 \"B.Mask\" user) (39 \"F.Mask\" user) (44 \"Edge.Cuts\" user))")
+    out.push("\n  (net 0 \"\")")
+    for i in 0..b.nets.len() { out.push("\n  (net ${i + 1} ${quote(b.nets[i])})") }
+    for edge in b.outline {
+        out.push("\n  (gr_line (start ${xy(edge.a)}) (end ${xy(edge.b)}) (stroke (width 0.05) (type default)) (layer \"Edge.Cuts\"))")
+    }
+    for c in b.components {
+        let side = if c.back { "B" } else { "F" }
+        out.push("\n  (footprint ${quote(c.package_name)} (layer \"${side}.Cu\") (at ${xy(c.at)})")
+        out.push("\n    (property \"Reference\" ${quote(c.reference)} (at 0 -1) (layer \"${side}.SilkS\") (effects (font (size 1 1) (thickness 0.15))))")
+        out.push("\n    (property \"Value\" ${quote(c.value)} (at 0 1) (layer \"${side}.SilkS\") (effects (font (size 1 1) (thickness 0.15))))")
+        for p in c.pads { write_pad(mut out, ids, c, p)? }
+        out.push(")")
+    }
+    for t in b.tracks {
+        if t.width <= 0 || !layers.contains(t.layer) { fail std.Malformed { at: 0 } }
+        out.push("\n  (segment (start ${xy(t.segment.a)}) (end ${xy(t.segment.b)}) (width ${mm(t.width)}) (layer ${quote(t.layer)}) (net ${net_id(ids, t.net)?}))")
+    }
+    for v in b.vias {
+        if v.drill <= 0 || v.diameter <= v.drill || !layers.contains(v.from_layer) || !layers.contains(v.to_layer) {
+            fail std.Malformed { at: 0 }
+        }
+        let kind = if v.from_layer == "F.Cu" && v.to_layer == "B.Cu" { "" } else { " blind" }
+        out.push("\n  (via$kind (at ${xy(v.at)}) (size ${mm(v.diameter)}) (drill ${mm(v.drill)}) (layers ${quote(v.from_layer)} ${quote(v.to_layer)}) (net ${net_id(ids, v.net)?}))")
+    }
+    out.push("\n)\n")
+    out
+}
+
+// Decimal device units to exact nm, reducing the rational conversion before
+// multiplication. A fractional nm is an error, never a truncated coordinate.
+fn scaled(text: str, unit_nm: i64, resolution: i64) -> i64 fails { std.Malformed, std.Overflow } {
+    if resolution <= 0 { fail std.Malformed { at: 0 } }
+    let value = geom.parse_mm(text)?
+    let divisor = resolution.checked_mul(1000000)?
+    let a = unit_nm
+    let b = divisor
+    while b != 0 { let rest = a % b; a = b; b = rest }
+    divisor /= a
+    if value % divisor != 0 { fail std.Malformed { at: 0 } }
+    (value / divisor).checked_mul(unit_nm / a)?
+}

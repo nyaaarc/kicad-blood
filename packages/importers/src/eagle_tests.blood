@@ -1,0 +1,40 @@
+namespace importers
+
+test "Eagle board links transformed pads, contactrefs and copper; KiCad output is readable" {
+    let xml = r#"<?xml version="1.0"?>
+<!DOCTYPE eagle SYSTEM "eagle.dtd">
+<eagle><drawing><layers><layer number="1" name="Top"/><layer number="16" name="Bottom"/>
+<layer number="20" name="Dimension"/></layers><board>
+<plain><!-- <wire/> --><rectangle x1="0" y1="0" x2="20" y2="10" layer="20"/></plain>
+<libraries><library name="parts"><packages><package name="Demo">
+  <wire x1="0" y1="0" x2="3" y2="0" layer="20"/>
+  <smd name="1" x="1" y="2" dx="1.2" dy="0.6" layer="1"/>
+  <pad name="2" x="0" y="0" drill=".4" diameter=".9" shape="square"/>
+</package></packages></library></libraries>
+<elements><element name="R1" library="parts" package="Demo" x="4" y="6" rot="R90" value='A &amp; B &#x3a9;'/>
+<element name="R2" library="parts" package="Demo" x="0" y="0" rot="MR0"/></elements>
+<signals><signal name="A&amp;B"><contactref element="R1" pad="1"/>
+<wire x1="2" y1="7" x2="4.000001" y2="8" width=".2" layer="1"/>
+<via x="4.000001" y="8" extent="1-16" drill="0.3" diameter=".6"/></signal></signals>
+</board></drawing></eagle>"#
+    let b = import_eagle(xml)?
+    assert b.layers.len() == 3 && b.outline.len() == 4 && b.nets[0] == "A&B"
+    assert b.components.len() == 2 && b.components[0].value == "A & B Ω"
+    assert b.components[0].pads[0].at == b.tracks[0].segment.a
+    assert b.components[0].pads[0].net == "A&B" && b.components[0].pads[1].net == ""
+    assert b.components[1].pads[0].layer == "B.Cu" && b.components[1].pads[0].at.x == -1000000
+    assert b.components[1].pads[0].at.y == -2000000
+    assert b.vias[0].at.x == 4000001 && b.vias[0].at == b.tracks[0].segment.b
+    let d = sexpr.parse(write_kicad_pcb(b)?)?
+    assert d.has_head(0, "kicad_pcb") && d.find_all(0, "gr_line").len() == 4
+    assert d.find_all(0, "footprint").len() == 2 && d.find_all(0, "pad").len() == 4
+    assert d.find_all(0, "segment").len() == 1 && d.find_all(0, "via").len() == 1
+    assert d.lossless().contains("(at -2 -1 90)") && d.lossless().contains("(net 1 \"A&B\")")
+}
+
+test "Eagle rejects invalid XML, external entities and off-grid numbers" {
+    for source in ["<board><plain></board>", "<board x='&unknown;'/>", "<!DOCTYPE eagle [<!ENTITY a SYSTEM 'foo'>]><board/>", "<board><plain><wire layer='20' x1='1e-7' y1='1' x2='1' y2='2'/></plain></board>", "<eagle/>", "<board a="] {
+        let result: Option<ImportedBoard> = try import_eagle(source)
+        assert result.is_none()
+    }
+}

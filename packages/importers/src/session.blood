@@ -1,0 +1,139 @@
+namespace importers
+
+@derive(Copy)
+struct Scale { unit: i64, steps: i64 }
+
+fn router_unit(name: str) -> i64 fails { std.Malformed } {
+    if name == "um" { return 1000 }
+    if name == "mm" { return 1000000 }
+    if name == "cm" { return 10000000 }
+    if name == "mil" { return 25400 }
+    if name == "inch" { return 25400000 }
+    fail std.Malformed { at: 0 }
+}
+
+fn resolution(d: sexpr.Document, routes: u64) -> Scale fails { std.Malformed, std.Overflow } {
+    let placement = d.find_child(0, "placement") ?? 0
+    for id in [routes, 0u64, placement] {
+        if d.find_child(id, "resolution") is .Some(r) {
+            let steps = d.integer(arg(d, r, 2)?)?
+            if steps < 1 { fail std.Malformed { at: d.node(r).start } }
+            return Scale { unit: router_unit(token(d, r, 1)?)?, steps }
+        }
+        if d.find_child(id, "unit") is .Some(u) {
+            return Scale { unit: router_unit(token(d, u, 1)?)?, steps: 1 }
+        }
+    }
+    Scale { unit: 1000, steps: 1 }
+}
+
+fn length(d: sexpr.Document, id: u64, sc: Scale) -> i64 fails { std.Malformed, std.Overflow } {
+    scaled(d.raw(id), sc.unit, sc.steps)?
+}
+
+fn read_wire(mut b: ImportedBoard, d: sexpr.Document, wire: u64, net: str, sc: Scale) fails { std.Malformed, std.Overflow } {
+    let path = d.find_child(wire, "path") ?? d.find_child(wire, "polyline_path") ?? 0
+    if path == 0 { fail std.Malformed { at: d.node(wire).start } }
+    let layer = token(d, path, 1)?
+    let width = length(d, arg(d, path, 2)?, sc)?
+    if width <= 0 { fail std.Malformed { at: d.node(path).start } }
+    let i = arg(d, path, 3)?
+    let stop = d.node(path).after
+    let prev = geom.Pt { x: 0, y: 0 }
+    let count = 0u64
+    while i < stop && d.node(i).kind != sexpr.Kind.List {
+        if i + 1 >= stop { fail std.Malformed { at: d.node(i).start } }
+        let p = geom.Pt { x: length(d, i, sc)?, y: flip(length(d, i+1, sc)?)? }
+        if count > 0 {
+            b.tracks.push(Track { segment: geom.Seg { a: prev, b: p }, width, layer: layer.clone(), net: net.clone() })
+        }
+        prev = p
+        count += 1
+        i += 2
+    }
+    if count < 2 { fail std.Malformed { at: d.node(path).start } }
+}
+
+// KiCad encodes drill diameter in the stack name independently of route resolution.
+fn via_name(mut v: Via) fails { std.Malformed, std.Overflow } {
+    let parts = v.stack.split("_")
+    if parts.len() != 3 || !parts[0].starts_with("Via[") { return }
+    let sizes = parts[1].split(":")
+    if sizes.len() != 2 { return }
+    let unit = router_unit(parts[2])?
+    if v.diameter == 0 { v.diameter = scaled(sizes[0], unit, 1)? }
+    if v.drill == 0 { v.drill = scaled(sizes[1], unit, 1)? }
+}
+
+fn read_via(mut b: ImportedBoard, d: sexpr.Document, n: u64, net: str, sc: Scale, stacks: Map<str, u64>) fails { std.Malformed, std.Overflow } {
+    let at = geom.Pt { x: length(d, arg(d, n, 2)?, sc)?, y: flip(length(d, arg(d, n, 3)?, sc)?)? }
+    let v = Via { at, stack: token(d, n, 1)?, diameter: 0, drill: 0, net: net.clone() }
+    if stacks.lookup(v.stack) is .Some(stack) {
+        let shapes = d.find_all(stack, "circle")
+        if !shapes.is_empty() {
+            v.diameter = length(d, arg(d, shapes[0], 2)?, sc)?
+            if shapes.len() > 1 {
+                v.from_layer = token(d, shapes[0], 1)?
+                v.to_layer = token(d, shapes[shapes.len() - 1], 1)?
+            }
+        }
+        if d.find_child(stack, "hole") is .Some(hole) { v.drill = length(d, arg(d, hole, 1)?, sc)? }
+    }
+    via_name(mut v)?
+    if v.diameter <= 0 || v.drill <= 0 { b.warnings.push("Incomplete via dimensions for ${v.stack}") }
+    b.vias.push(move v)
+}
+
+// A bare double quote in a parser declaration is a delimiter, not
+// the start of a quoted S-expression. Allow router-specific whitespace.
+fn session_source(source: str) -> str {
+    let key = "(string_quote"
+    let i = 0u64
+    let start = 0u64
+    let out = ""
+    while i < source.len() {
+        let pos = source.find_from(key, i) ?? source.len()
+        if pos == source.len() { break }
+        i = pos + key.len()
+        while i < source.len() && source.byte(i) <= 32 { i += 1 }
+        if i == source.len() || source.byte(i) != '"' { continue }
+        let end = i + 1
+        while end < source.len() && source.byte(end) <= 32 { end += 1 }
+        if end < source.len() && source.byte(end) == ')' {
+            out.push(source[start..i])
+            out.push("34")
+            start = i + 1
+        }
+    }
+    out.push(source[start..source.len()])
+    out
+}
+
+/// Read routed copper only. A missing via dimension is zero with a warning
+/// so a host can resolve proprietary stacks against the original design.
+pub fn import_ses(source: str) -> ImportedBoard fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    let d = sexpr.parse(session_source(source))?
+    if !d.has_head(0, "session") { fail std.Malformed { at: 0 } }
+    let .Some(routes) = d.find_child(0, "routes") else { fail std.Malformed { at: 0 } }
+    let sc = resolution(d, routes)?
+    let stacks = Map.new<str, u64>()
+    for id in d.find_all(routes, "padstack") { stacks.insert(token(d, id, 1)?, id) }
+    let network = d.find_child(routes, "network_out") ?? routes
+    let b = ImportedBoard {}
+    let id = network + 2
+    while id < d.node(network).after {
+        if d.has_head(id, "net") {
+            let name = token(d, id, 1)?
+            add_net(mut b, name)
+            for w in d.find_all(id, "wire") { read_wire(mut b, d, w, name, sc)? }
+            for v in d.find_all(id, "via") { read_via(mut b, d, v, name, sc, stacks)? }
+        } else if d.has_head(id, "wire") || d.has_head(id, "via") {
+            let name = field(d, id, "net", "")?
+            add_net(mut b, name)
+            if d.has_head(id, "wire") { read_wire(mut b, d, id, name, sc)? }
+            else { read_via(mut b, d, id, name, sc, stacks)? }
+        }
+        id = d.node(id).after
+    }
+    b
+}

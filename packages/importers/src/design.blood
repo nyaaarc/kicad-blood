@@ -1,0 +1,156 @@
+namespace importers
+
+@derive(Copy)
+pub struct RoutingRules {
+    width: i64 = 250000
+    clearance: i64 = 200000
+    via_diameter: i64 = 600000
+    via_drill: i64 = 300000
+}
+
+fn um(n: i64) -> str fails { std.Overflow } { mm(n.checked_mul(1000)?) }
+
+fn router_xy(p: geom.Pt) -> str fails { std.Overflow } {
+    "${um(p.x)?} ${um(flip(p.y)?)?}"
+}
+
+fn via_id(diameter: i64, drill: i64, last: u64) -> str fails { std.Overflow } {
+    "Via[0-${last}]_${um(diameter)?}:${um(drill)?}_um"
+}
+
+fn pad_shape(p: Pad, layer: str) -> str fails { std.Overflow } {
+    if p.shape == "circle" {
+        return "(shape (circle ${quote(layer)} ${um(p.size.x)?}))"
+    }
+    let x = mm(p.size.x.checked_mul(500)?)
+    let y = mm(p.size.y.checked_mul(500)?)
+    if p.shape == "oval" {
+        let w = std.num.min(p.size.x, p.size.y)
+        let dx = mm(p.size.x.checked_sub(w)?.checked_mul(500)?)
+        let dy = mm(p.size.y.checked_sub(w)?.checked_mul(500)?)
+        return "(shape (path ${quote(layer)} ${um(w)?} -$dx -$dy $dx $dy))"
+    }
+    "(shape (rect ${quote(layer)} -$x -$y $x $y))"
+}
+
+// Specctra treats the hyphen as syntax. Quote each half independently.
+fn pin_part(name: str) -> str {
+    if name.is_empty() { return quote(name) }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+            return quote(name)
+        }
+    }
+    name.clone()
+}
+
+fn boundaries(mut out: str, edges: Vec<geom.Seg>) fails { std.Overflow } {
+    let used = Set.new<u64>()
+    for i in 0..edges.len() {
+        if used.contains(i) { continue }
+        let _ = used.insert(i)
+        let start = edges[i].a
+        let tip = edges[i].b
+        out.push("\n    (boundary (path pcb 0 ${router_xy(start)?} ${router_xy(tip)?}")
+        while tip != start {
+            let found = for j in 0..edges.len() {
+                if used.contains(j) { continue }
+                if edges[j].a == tip { tip = edges[j].b }
+                else if edges[j].b == tip { tip = edges[j].a }
+                else { continue }
+                let _ = used.insert(j)
+                out.push(" ${router_xy(tip)?}")
+                break true
+            } else { false }
+            if !found { break }
+        }
+        out.push("))")
+    }
+}
+
+/// Design units are decimal micrometres with 1 nm resolution. Each instance
+/// gets its own image because the neutral model stores transformed pad centres.
+pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails { std.Overflow, std.Malformed } {
+    if rules.width <= 0 || rules.clearance < 0 || rules.via_drill <= 0 || rules.via_diameter <= rules.via_drill {
+        fail std.Malformed { at: 0 }
+    }
+    let layers = copper_layers(b)
+    let last = layers.len() - 1
+    let default_via = via_id(rules.via_diameter, rules.via_drill, last)?
+    let stacks = Map.new<str, i64>()
+    stacks.insert(default_via.clone(), rules.via_diameter)
+    for v in b.vias {
+        if v.drill <= 0 || v.diameter <= v.drill || v.from_layer != "F.Cu" || v.to_layer != "B.Cu" { fail std.Malformed { at: 0 } }
+        stacks.insert(via_id(v.diameter, v.drill, last)?, v.diameter)
+    }
+    let out = "(pcb ${quote(name)}\n  (parser (space_in_quoted_tokens on))\n  (resolution um 1000) (unit um)\n  (structure"
+    for layer in layers { out.push("\n    (layer ${quote(layer)} (type signal))") }
+    boundaries(mut out, b.outline)?
+    out.push("\n    (via")
+    for key in stacks.keys_view() { out.push(" ${quote(key)}") }
+    out.push(")\n    (rule (width ${um(rules.width)?}) (clearance ${um(rules.clearance)?})))")
+    out.push("\n  (placement")
+    let library = "\n  (library"
+    let pads = ""
+    for i in 0..b.components.len() {
+        let c = b.components[i]
+        let side = if c.back { "back" } else { "front" }
+        out.push("\n    (component img$i (place ${quote(c.reference)} ${router_xy(c.at)?} $side 0))")
+        library.push("\n    (image img$i")
+        for j in 0..c.pads.len() {
+            let p = c.pads[j]
+            let r = relative(p.at, c.at)?
+            // A router mirrors the image and its layer stack on back placement.
+            let angle = if c.back { flip(p.angle)? } else { p.angle }
+            if c.back { r.x = flip(r.x)? }
+            let id = "pad${i}_$j"
+            library.push(" (pin $id")
+            if angle != 0 { library.push(" (rotate $angle)") }
+            library.push(" ${quote(p.number)} ${router_xy(r)?})")
+            pads.push("\n    (padstack $id")
+            for k in 0..layers.len() {
+                let target = if c.back { last - k } else { k }
+                if p.drill > 0 || layers[target] == p.layer { pads.push(" ${pad_shape(p, layers[k])?}") }
+            }
+            pads.push(" (attach off))")
+        }
+        library.push(")")
+    }
+    out.push(")")
+    out.push(library)
+    out.push(pads)
+    for key in stacks.keys_view() {
+        let diameter = stacks.get(key) ?? 0
+        out.push("\n    (padstack ${quote(key)}")
+        for layer in layers { out.push(" (shape (circle ${quote(layer)} ${um(diameter)?}))") }
+        out.push(" (attach off))")
+    }
+    out.push(")\n  (network")
+    for net in b.nets {
+        out.push("\n    (net ${quote(net)} (pins")
+        for c in b.components {
+            for p in c.pads {
+                if p.net == net {
+                    out.push(" ${pin_part(c.reference)}-${pin_part(p.number)}")
+                }
+            }
+        }
+        out.push("))")
+    }
+    if !b.nets.is_empty() {
+        out.push("\n    (class default")
+        for net in b.nets { out.push(" ${quote(net)}") }
+        out.push(" (circuit (use_via ${quote(default_via)})) (rule (width ${um(rules.width)?}) (clearance ${um(rules.clearance)?})))")
+    }
+    out.push(")\n  (wiring")
+    for t in b.tracks {
+        out.push("\n    (wire (path ${quote(t.layer)} ${um(t.width)?} ${router_xy(t.segment.a)?} ${router_xy(t.segment.b)?}) (net ${quote(t.net)}) (type protect))")
+    }
+    for v in b.vias {
+        let key = via_id(v.diameter, v.drill, last)?
+        out.push("\n    (via ${quote(key)} ${router_xy(v.at)?} (net ${quote(v.net)}) (type protect))")
+    }
+    out.push("))\n")
+    out
+}

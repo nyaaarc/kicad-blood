@@ -1,0 +1,98 @@
+namespace importers
+
+/// One pass. Unknown keys, incomplete references and dollar signs in replacement
+/// values are kept literally. The caller controls the environment.
+pub fn expand_uri(source: str, variables: Map<str, str>) -> str {
+    let result = ""
+    let start = 0u64
+    while start < source.len() {
+        let i = source.find_from(r#"${"#, start) ?? source.len()
+        if i == source.len() { break }
+        let end = source.find_from("}", i + 2) ?? source.len()
+        if end == source.len() { break }
+        result.push(source[start..i])
+        let key: view str = source[i+2..end]
+        result.push(variables.get(key) ?? source[i..end+1].clone())
+        start = end + 1
+    }
+    result.push(source[start..source.len()])
+    result
+}
+
+@derive(Copy, Eq)
+pub enum TableKind { Footprints, Symbols }
+
+pub struct Library {
+    name: str
+    kind: str
+    uri: str
+    options: str = ""
+    descr: str = ""
+    disabled: bool = false
+    extra: str = ""
+}
+
+pub struct LibraryTable {
+    kind: TableKind
+    version: i64 = 7
+    libraries: Vec<Library> = []
+    extra: str = ""
+}
+
+fn extras(d: sexpr.Document, id: u64, skip: u64, known: Vec<str>) -> str {
+    let out = ""
+    let i = id + 1
+    let count = 0u64
+    while i < d.node(id).after {
+        let keep = count >= skip
+        for key in known {
+            if d.has_head(i, key) { keep = false; break }
+        }
+        if keep { out.push(" "); out.push(d.raw(i)) }
+        count += 1
+        i = d.node(i).after
+    }
+    out
+}
+
+pub fn parse_library_table(source: str) -> LibraryTable fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    let d = sexpr.parse(source.clone())?
+    let kind = if d.has_head(0, "fp_lib_table") { TableKind.Footprints }
+        else if d.has_head(0, "sym_lib_table") { TableKind.Symbols }
+        else { fail std.Malformed { at: 0 } }
+    let table = LibraryTable { kind, version: std.num.parse_i64(field(d, 0, "version", "0")?)?,
+        extra: extras(d, 0, 1, ["lib", "version"]) }
+    let i = 2u64
+    while i < d.len() {
+        if d.has_head(i, "lib") {
+            let name = field(d, i, "name", "")?
+            let uri = field(d, i, "uri", "")?
+            let plugin = field(d, i, "type", "")?
+            if name.is_empty() || uri.is_empty() || plugin.is_empty() { fail std.Malformed { at: d.node(i).start } }
+            let disabled = false
+            if d.find_child(i, "disabled") is .Some(n) {
+                disabled = d.child(n, 1).is_none() || token(d, n, 1)? == "yes" || token(d, n, 1)? == "true"
+            }
+            table.libraries.push(Library { name: move name, kind: move plugin, uri: move uri,
+                options: field(d, i, "options", "")?, descr: field(d, i, "descr", "")?, disabled,
+                extra: extras(d, i, 1, ["name", "type", "uri", "options", "descr", "disabled"]) })
+        }
+        i = d.node(i).after
+    }
+    table
+}
+
+pub fn write_library_table(table: LibraryTable) -> str {
+    let out = if table.kind == .Footprints { "(fp_lib_table" } else { "(sym_lib_table" }
+    if table.version != 0 { out.push(" (version ${table.version})") }
+    for lib in table.libraries {
+        out.push("\n  (lib (name ${quote(lib.name)}) (type ${quote(lib.kind)}) (uri ${quote(lib.uri)})")
+        out.push(" (options ${quote(lib.options)}) (descr ${quote(lib.descr)})")
+        if lib.disabled { out.push(" (disabled)") }
+        out.push(lib.extra)
+        out.push(")")
+    }
+    out.push(table.extra)
+    out.push("\n)\n")
+    out
+}

@@ -1,0 +1,40 @@
+namespace importers
+
+test "DSN back placement reverses image mirror and layer order; pins quote individual names" {
+    let b = ImportedBoard {}
+    let origin = geom.Pt { x: 0, y: 0 }
+    let pad = Pad { at: geom.Pt { x: 1500000, y: 2000000 }, number: "A 1", net: "power",
+        layer: "B.Cu", size: geom.Pt { x: 500000, y: 500000 }, shape: "circle", angle: 90 }
+    b.components.push(Component { at: origin, reference: "J-1", package_name: "Test", back: true, pads: [move pad] })
+    b.nets.push("power")
+    rectangle(mut b, origin, geom.Pt { x: 20000000, y: 30000000 })
+    let design = export_dsn(b, "test", RoutingRules {})?
+    assert design.contains("(place \"J-1\" 0 0 back 0)")
+    assert design.contains("(pin pad0_0 (rotate -90) \"A 1\" -1500 -2000)")
+    assert design.contains("(padstack pad0_0 (shape (circle \"F.Cu\" 500))")
+    assert design.contains("(pins \"J-1\"-\"A 1\")")
+    assert design.contains("(boundary (path pcb 0 0 0 20000 0 20000 -30000 0 -30000 0 0))")
+    let invalid: Option<str> = try export_dsn(b, "test", RoutingRules { via_drill: 600000 })
+    assert invalid.is_none()
+}
+
+test "SES fallback scale and unresolved via stacks cannot emit zero-diameter KiCad copper" {
+    let b = import_ses(r#"(session S (resolution mil 2) (routes (parser (string_quote    "  ))
+        (network_out (net N (wire (path In1.Cu 10 0 0 4 1)) (via custom 4 1)))))"#)?
+    assert b.tracks[0].width == 127000 && b.tracks[0].segment.b.y == -12700
+    assert b.warnings.len() == 1 && b.vias[0].stack == "custom"
+    let invalid: Option<str> = try write_kicad_pcb(b)
+    assert invalid.is_none()
+    b.vias[0].drill = 200000
+    b.vias[0].diameter = 450000
+    b.vias[0].to_layer = "In1.Cu"
+    let pcb = write_kicad_pcb(b)?
+    assert pcb.contains("(1 \"In1.Cu\" signal)") && pcb.contains("(via blind")
+}
+
+test "extreme coordinates fail safely at transforms and scaling" {
+    let overflow: Option<ImportedBoard> = try import_ses("(session r (routes (resolution inch 1) (network_out (net N (via x 9223372036854 0)))))")
+    assert overflow.is_none()
+    let flipped: Option<ImportedBoard> = try import_eagle("<board><plain><wire x1='1' y1='-9223372036854.775808' x2='0' y2='0' layer='20'/></plain></board>")
+    assert flipped.is_none()
+}

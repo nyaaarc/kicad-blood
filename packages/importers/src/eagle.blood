@@ -1,0 +1,158 @@
+namespace importers
+
+fn eagle_layer(id: i64) -> str {
+    if id == 1 { return "F.Cu" }
+    if id == 16 { return "B.Cu" }
+    if id > 1 && id < 16 { return "In${id - 1}.Cu" }
+    ""
+}
+
+fn num_attr(t: Tag, key: str) -> i64 fails { std.Malformed, std.Overflow } {
+    geom.parse_mm(attr(t, key))?
+}
+
+fn int_attr(t: Tag, key: str) -> i64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_i64(attr(t, key))?
+}
+
+fn eagle_position(t: Tag, x: str, y: str) -> geom.Pt fails { std.Malformed, std.Overflow } {
+    geom.Pt { x: num_attr(t, x)?, y: flip(num_attr(t, y)?)? }
+}
+
+fn rotation(t: Tag) -> i64 fails { std.Malformed, std.Overflow } {
+    let text = attr(t, "rot").replace("S", "").replace("M", "").replace("R", "")
+    if text.is_empty() { return 0 }
+    let angle = geom.parse_mm(text)?
+    if angle % 1000000 != 0 { fail std.Malformed { at: 0 } }
+    (angle / 1000000 % 360 + 360) % 360
+}
+
+fn eagle_diameter(t: Tag, drill: i64) -> i64 fails { std.Malformed, std.Overflow } {
+    let value = attr(t, "diameter")
+    if value.is_empty() || value == "auto" || value == "0" { return drill.checked_mul(2)? }
+    geom.parse_mm(value)?
+}
+
+fn eagle_pad(t: Tag, xf: geom.Transform, angle: i64, back: bool, net: str) -> Pad fails { std.Malformed, std.Overflow } {
+    let local = geom.Pt { x: num_attr(t, "x")?, y: num_attr(t, "y")? }
+    let rot = rotation(t)?
+    let degrees = if back { (angle + 360 - rot) % 360 } else { (angle + rot) % 360 }
+    let pad = Pad { number: attr(t, "name"), at: xf.apply(local)?, angle: degrees, net: net.clone(), size: geom.Pt { x: 0, y: 0 } }
+    if t.name == "pad" {
+        pad.drill = num_attr(t, "drill")?
+        let d = eagle_diameter(t, pad.drill)?
+        pad.size = geom.Pt { x: d, y: d }
+        let form = attr(t, "shape")
+        if form == "long" { pad.size.x = d.checked_mul(2)?; pad.shape = "oval" }
+        else if form != "square" { pad.shape = "circle" }
+    } else {
+        pad.size = geom.Pt { x: num_attr(t, "dx")?, y: num_attr(t, "dy")? }
+        let layer = int_attr(t, "layer")?
+        pad.layer = eagle_layer(if back { 17i64.checked_sub(layer)? } else { layer })
+        if attr(t, "roundness") == "100" {
+            pad.shape = if pad.size.x == pad.size.y { "circle" } else { "oval" }
+        }
+    }
+    pad
+}
+
+fn eagle_element(mut b: ImportedBoard, t: Tag, tags: Vec<Tag>, packages: Map<str, u64>, nets: Map<str, str>) fails { std.Malformed, std.Overflow } {
+    let key = "${attr(t, "library")}:${attr(t, "package")}"
+    let back = attr(t, "rot").contains("M")
+    let angle = rotation(t)?
+    if angle % 90 != 0 { fail std.Malformed { at: 0 } }
+    let c = Component { reference: attr(t, "name"), package_name: key.clone(), at: eagle_position(t, "x", "y")?, value: attr(t, "value"), back }
+    // Eagle mirrors across the local Y axis before rotation. The imported
+    // board uses downward Y, so combine both reflections in a single transform.
+    let turns = (4 - angle / 90 + (if back { 2i64 } else { 0i64 })) % 4
+    let xf = geom.Transform { mirror_x: !back, turns: turns.to_u8(), offset: geom.Vec2 { x: c.at.x, y: c.at.y } }
+    if packages.lookup(key) is .Some(index) {
+        let i = index + 1
+        while i < tags.len() && tags[i].parent >= index {
+            let pad = tags[i]
+            if pad.parent == index && (pad.name == "pad" || pad.name == "smd") {
+                let id = "${c.reference}\t${attr(pad, "name")}"
+                let net = nets.get(id) ?? ""
+                c.pads.push(eagle_pad(pad, xf, angle, back, net)?)
+                if pad.name == "pad" && (attr(pad, "diameter").is_empty() || attr(pad, "diameter") == "auto") {
+                    b.warnings.push("${c.reference} pad ${attr(pad, "name")} uses estimated auto diameter")
+                }
+            }
+            i += 1
+        }
+    } else { b.warnings.push("Missing package $key for ${c.reference}") }
+    b.components.push(move c)
+}
+
+fn rectangle(mut b: ImportedBoard, a: geom.Pt, z: geom.Pt) {
+    let right = geom.Pt { x: z.x, y: a.y }
+    let left = geom.Pt { x: a.x, y: z.y }
+    b.outline.push(geom.Seg { a, b: right })
+    b.outline.push(geom.Seg { a: right, b: z })
+    b.outline.push(geom.Seg { a: z, b: left })
+    b.outline.push(geom.Seg { a: left, b: a })
+}
+
+fn eagle_via(mut b: ImportedBoard, t: Tag, name: str) fails { std.Malformed, std.Overflow } {
+    let drill = num_attr(t, "drill")?
+    let diameter = eagle_diameter(t, drill)?
+    let v = Via { at: eagle_position(t, "x", "y")?, drill, diameter, net: name.clone() }
+    let extent = attr(t, "extent")
+    if !extent.is_empty() {
+        let parts = extent.split("-")
+        if parts.len() != 2 { fail std.Malformed { at: 0 } }
+        v.from_layer = eagle_layer(std.num.parse_i64(parts[0])?)
+        v.to_layer = eagle_layer(std.num.parse_i64(parts[1])?)
+    }
+    if attr(t, "diameter").is_empty() || attr(t, "diameter") == "auto" { b.warnings.push("Via uses estimated auto diameter") }
+    b.vias.push(move v)
+}
+
+/// Eagle XML boards with straight dimension wires and orthogonal placements.
+/// Link libraries and contactrefs in a separate pass so forward references work.
+pub fn import_eagle(source: str) -> ImportedBoard fails { std.Malformed, std.Overflow } {
+    let tags = xml_tags(source)?
+    if tags[1].name != "eagle" && tags[1].name != "board" { fail std.Malformed { at: 0 } }
+    let b = ImportedBoard {}
+    let packages = Map.new<str, u64>()
+    let nets = Map.new<str, str>()
+    let board = 0u64
+    for i in 1..tags.len() {
+        let t = tags[i]
+        let parent = tags[t.parent]
+        if t.name == "board" { board = i }
+        if t.name == "layer" && parent.name == "layers" {
+            let id = int_attr(t, "number")?
+            let cu = if attr(t, "active") == "no" { "" } else { eagle_layer(id) }
+            add_layer(mut b, id, attr(t, "name"), cu)
+        }
+        if t.name == "package" && parent.name == "packages" {
+            let lib = tags[parent.parent]
+            packages.insert("${attr(lib, "name")}:${attr(t, "name")}", i)
+        }
+        if t.name == "signal" { add_net(mut b, attr(t, "name")) }
+        if t.name == "contactref" && parent.name == "signal" {
+            nets.insert("${attr(t, "element")}\t${attr(t, "pad")}", attr(parent, "name"))
+        }
+    }
+    if board == 0 { fail std.Malformed { at: 0 } }
+    for i in (board+1)..tags.len() {
+        let t = tags[i]
+        let parent = tags[t.parent]
+        if t.name == "element" && parent.name == "elements" { eagle_element(mut b, t, tags, packages, nets)? }
+        if t.name == "via" && parent.name == "signal" { eagle_via(mut b, t, attr(parent, "name"))? }
+        if (t.name == "wire" || t.name == "rectangle") && (parent.name == "plain" || parent.name == "signal") {
+            let id = int_attr(t, "layer")?
+            let a = eagle_position(t, "x1", "y1")?
+            let z = eagle_position(t, "x2", "y2")?
+            let seg = geom.Seg { a, b: z }
+            if !attr(t, "curve").is_empty() && attr(t, "curve") != "0" { b.warnings.push("Curved wire imported as chord") }
+            if id == 20 && parent.name == "plain" {
+                if t.name == "rectangle" { rectangle(mut b, a, z) } else { b.outline.push(seg) }
+            } else if parent.name == "signal" && !eagle_layer(id).is_empty() {
+                b.tracks.push(Track { segment: seg, width: num_attr(t, "width")?, layer: eagle_layer(id), net: attr(parent, "name") })
+            }
+        }
+    }
+    b
+}

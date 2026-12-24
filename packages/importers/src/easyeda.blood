@@ -1,0 +1,159 @@
+namespace importers
+
+fn easy_layer(id: i64, pro: bool) -> str {
+    if id == 1 { return "F.Cu" }
+    if id == 2 { return "B.Cu" }
+    let first = if pro { 15i64 } else { 21i64 }
+    if id >= first && id < first + 30 { return "In${id - first + 1}.Cu" }
+    ""
+}
+
+fn easy_segment(mut b: ImportedBoard, id: i64, pro: bool, net: str, width: i64, a: geom.Pt, z: geom.Pt) {
+    let segment = geom.Seg { a, b: z }
+    if (pro && id == 11) || (!pro && id == 10) { b.outline.push(segment); return }
+    let layer = easy_layer(id, pro)
+    if layer.is_empty() { return }
+    add_layer(mut b, id, layer, layer)
+    add_net(mut b, net)
+    b.tracks.push(Track { segment, layer: move layer, net: net.clone(), width })
+}
+
+fn pad_form(name: str, size: geom.Pt) -> str {
+    if name == "ELLIPSE" || name == "OVAL" || name == "ROUND" || name == "CIRCLE" {
+        if size.x == size.y { return "circle" }
+        return "oval"
+    }
+    "rect"
+}
+
+fn loose_pad(mut b: ImportedBoard, move p: Pad) {
+    let reference = "PAD${b.components.len() + 1}"
+    let c = Component { reference: move reference, package_name: "EasyEDA:Pad", at: p.at, back: p.layer == "B.Cu" }
+    add_net(mut b, p.net)
+    c.pads.push(move p)
+    b.components.push(move c)
+}
+
+fn part(fields: Vec<str>, i: u64) -> str fails { std.Malformed } {
+    if i >= fields.len() { fail std.Malformed { at: i } }
+    fields[i].clone()
+}
+
+fn std_unit(s: str) -> i64 fails { std.Malformed, std.Overflow } { scaled(s, 254000, 1)? }
+
+fn std_point(fields: Vec<str>, i: u64) -> geom.Pt fails { std.Malformed, std.Overflow } {
+    geom.Pt { x: std_unit(part(fields, i)?)?, y: std_unit(part(fields, i+1)?)? }
+}
+
+fn std_track(mut b: ImportedBoard, fields: Vec<str>) fails { std.Malformed, std.Overflow } {
+    let id = std.num.parse_i64(part(fields, 2)?)?
+    if id != 10 && easy_layer(id, false).is_empty() { return }
+    let width = std_unit(part(fields, 1)?)?
+    let points = part(fields, 4)?.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ")
+    let coords = Vec.new<str>()
+    for p in points { if !p.is_empty() { coords.push(p.clone()) } }
+    if coords.len() < 4 || coords.len() % 2 != 0 { fail std.Malformed { at: 4 } }
+    let prev = std_point(coords, 0)?
+    let i = 2u64
+    while i < coords.len() {
+        let next = std_point(coords, i)?
+        easy_segment(mut b, id, false, fields[3], width, prev, next)
+        prev = next
+        i += 2
+    }
+}
+
+fn std_pad(f: Vec<str>) -> Pad fails { std.Malformed, std.Overflow } {
+    let id = std.num.parse_i64(part(f, 6)?)?
+    let at = std_point(f, 2)?
+    let size = std_point(f, 4)?
+    let number = part(f, 8)?
+    let radius = if f.len() > 9 && !f[9].is_empty() { std_unit(f[9])? } else { 0i64 }
+    let angle = if f.len() > 11 && !f[11].is_empty() { std.num.parse_i64(f[11])? } else { 0i64 }
+    Pad { number: move number, at, size, shape: pad_form(f[1], size), layer: easy_layer(id, false),
+        net: f[7].clone(), drill: radius.checked_mul(2)?, angle }
+}
+
+fn std_library(mut b: ImportedBoard, entries: Vec<str>, fields: Vec<str>) fails { std.Malformed, std.Overflow } {
+    let c = Component { reference: "U${b.components.len() + 1}", at: std_point(fields, 1)?, package_name: "EasyEDA:LIB" }
+    let attrs = part(fields, 3)?.split("\x60")
+    let i = 0u64
+    while i + 1 < attrs.len() {
+        if attrs[i] == "package" { c.package_name = attrs[i+1].clone() }
+        if attrs[i] == "pre" || attrs[i] == "Designator" { c.reference = attrs[i+1].clone() }
+        if attrs[i] == "name" { c.value = attrs[i+1].clone() }
+        i += 2
+    }
+    if fields.len() > 7 { c.back = fields[7] == "2" }
+    for j in 1..entries.len() {
+        let f = entries[j].split("~")
+        if f.is_empty() { continue }
+        if f[0] == "PAD" {
+            let p = std_pad(f)?
+            add_net(mut b, p.net)
+            c.pads.push(move p)
+        } else if f[0] == "TEXT" && f.len() > 10 {
+            if f[1] == "P" { c.reference = f[10].clone() }
+            if f[1] == "N" { c.value = f[10].clone() }
+        } else if f[0] == "TRACK" { std_track(mut b, f)? }
+    }
+    b.components.push(move c)
+}
+
+fn std_shape(mut b: ImportedBoard, text: str) fails { std.Malformed, std.Overflow } {
+    let entries = text.split("#@$$")
+    if entries.is_empty() { fail std.Malformed { at: 0 } }
+    let f = entries[0].split("~")
+    let kind = part(f, 0)?
+    if kind == "TRACK" { std_track(mut b, f)? }
+    else if kind == "LIB" { std_library(mut b, entries, f)? }
+    else if kind == "PAD" { loose_pad(mut b, std_pad(f)?) }
+    else if kind == "VIA" {
+        let net = part(f, 4)?
+        add_net(mut b, net)
+        b.vias.push(Via { at: std_point(f, 1)?, diameter: std_unit(f[3])?, net: move net, drill: std_unit(part(f, 5)?)?.checked_mul(2)? })
+    } else if kind == "RECT" && part(f, 5)? == "10" {
+        let a = std_point(f, 1)?
+        let size = std_point(f, 3)?
+        rectangle(mut b, a, geom.Pt { x: a.x.checked_add(size.x)?, y: a.y.checked_add(size.y)? })
+    } else if kind == "ARC" || kind == "CIRCLE" || kind == "COPPERAREA" || kind == "SOLIDREGION" {
+        b.warnings.push("Unsupported EasyEDA shape $kind")
+    }
+}
+
+fn json_text(v: std.json.Value) -> str fails { std.Malformed } {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Null => "",
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+fn entry(v: std.json.Value, i: u64) -> view std.json.Value fails { std.Malformed } {
+    let .Some(x) = v.at_view(i) else { fail std.Malformed { at: i } }
+    x
+}
+
+fn cell(v: std.json.Value, i: u64) -> str fails { std.Malformed } {
+    json_text(entry(v, i)?)?
+}
+
+/// EasyEDA Standard PCB JSON uses 10 mil units and absolute coordinates
+/// even for the child shapes embedded in a LIB record.
+pub fn import_easyeda_standard(source: str) -> ImportedBoard fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let root = std.json.Value.parse(source)?
+    let data = root.get_view("dataStr") ?? root
+    let .Some(shapes) = data.get_view("shape") else { fail std.Malformed { at: 0 } }
+    if !(shapes is .List { .. }) { fail std.Malformed { at: 0 } }
+    let b = ImportedBoard {}
+    if data.get_view("layers") is .Some(layers) {
+        for i in 0..layers.len() {
+            let f = cell(layers, i)?.split("~")
+            let id = std.num.parse_i64(part(f, 0)?)?
+            add_layer(mut b, id, part(f, 1)?, easy_layer(id, false))
+        }
+    }
+    for i in 0..shapes.len() { std_shape(mut b, cell(shapes, i)?)? }
+    b
+}

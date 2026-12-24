@@ -1,0 +1,126 @@
+namespace importers
+
+// Eagle needs element names, nesting and attributes only. Keep parent IDs so
+// references can be linked independently of element order. Never resolve a DTD.
+struct Tag {
+    name: str
+    parent: u64
+    attrs: Map<str, str>
+}
+
+fn attr(t: Tag, key: str) -> str { t.attrs.get(key) ?? "" }
+
+fn xml_space(s: str, mut i: u64) {
+    while i < s.len() && s.byte(i) <= 32 { i += 1 }
+}
+
+fn xml_name(s: str, mut i: u64) -> str fails { std.Malformed } {
+    let start = i
+    while i < s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c == '=' || c == '/' || c == '>' { break }
+        if c == '<' || c == '"' || c == 39 { fail std.Malformed { at: i } }
+        i += 1
+    }
+    if i == start { fail std.Malformed { at: start } }
+    s[start..i].clone()
+}
+
+fn entity(s: str) -> str fails { std.Malformed } {
+    if s == "amp" { return "&" }
+    if s == "lt" { return "<" }
+    if s == "gt" { return ">" }
+    if s == "apos" { return "'" }
+    if s == "quot" { return "\"" }
+    if !s.starts_with("#") { fail std.Malformed { at: 0 } }
+    let base = if s.starts_with("#x") { 16u32 } else { 10u32 }
+    let i = if base == 16 { 2u64 } else { 1u64 }
+    let cp = 0u32
+    while i < s.len() {
+        let b = s.byte(i)
+        let n = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else { fail std.Malformed { at: i } }
+        if n.to_u32() >= base { fail std.Malformed { at: i } }
+        cp = cp * base + n.to_u32()
+        if cp > 1114111 { fail std.Malformed { at: i } }
+        i += 1
+    }
+    if cp == 0 || (cp >= 55296 && cp <= 57343) { fail std.Malformed { at: 0 } }
+    std.text.from_scalar(cp)
+}
+
+fn xml_value(s: str, mut i: u64) -> str fails { std.Malformed } {
+    if i >= s.len() || (s.byte(i) != '"' && s.byte(i) != 39) { fail std.Malformed { at: i } }
+    let end = s.byte(i)
+    i += 1
+    let start = i
+    let out = ""
+    while i < s.len() && s.byte(i) != end {
+        if s.byte(i) == '<' { fail std.Malformed { at: i } }
+        if s.byte(i) == '&' {
+            out.push(s[start..i])
+            let j = s.find_from(";", i) ?? s.len()
+            if j == s.len() { fail std.Malformed { at: i } }
+            out.push(entity(s[i+1..j])?)
+            i = j
+            start = j + 1
+        }
+        i += 1
+    }
+    if i >= s.len() { fail std.Malformed { at: i } }
+    out.push(s[start..i])
+    i += 1
+    out
+}
+
+fn xml_tags(s: str) -> Vec<Tag> fails { std.Malformed } {
+    let tags = Vec.new<Tag>()
+    tags.push(Tag { name: "", parent: 0, attrs: Map.new<str, str>() })
+    let parent = 0u64
+    let i = if s.starts_with("﻿") { 3u64 } else { 0u64 }
+    while i < s.len() {
+        let next = s.find_from("<", i) ?? s.len()
+        if parent == 0 && !s[i..next].trim().is_empty() { fail std.Malformed { at: i } }
+        if next == s.len() { break }
+        i = next + 1
+        let tail: view str = s[i..s.len()]
+        if tail.starts_with("!--") || tail.starts_with("?") || tail.starts_with("!DOCTYPE") || tail.starts_with("![CDATA[") {
+            let end = if tail.starts_with("!--") { "-->" } else if tail.starts_with("?") { "?>" }
+                else if tail.starts_with("![CDATA[") { "]]>" } else { ">" }
+            let stop = s.find_from(end, i) ?? s.len()
+            if stop == s.len() || (tail.starts_with("!DOCTYPE") && s[i..stop].contains("[")) { fail std.Malformed { at: i } }
+            i = stop + end.len()
+            continue
+        }
+        if tail.starts_with("/") {
+            i += 1
+            let name = xml_name(s, mut i)?
+            xml_space(s, mut i)
+            if parent == 0 || tags[parent].name != name || i >= s.len() || s.byte(i) != '>' { fail std.Malformed { at: i } }
+            parent = tags[parent].parent
+            i += 1
+            continue
+        }
+        if parent == 0 && tags.len() > 1 { fail std.Malformed { at: i } }
+        let tag = Tag { name: xml_name(s, mut i)?, parent, attrs: Map.new<str, str>() }
+        xml_space(s, mut i)
+        while i < s.len() && s.byte(i) != '>' && s.byte(i) != '/' {
+            let key = xml_name(s, mut i)?
+            xml_space(s, mut i)
+            if i >= s.len() || s.byte(i) != '=' || tag.attrs.contains(key) { fail std.Malformed { at: i } }
+            i += 1
+            xml_space(s, mut i)
+            tag.attrs.insert(move key, xml_value(s, mut i)?)
+            xml_space(s, mut i)
+        }
+        if i < s.len() && s.byte(i) == '/' { i += 1 }
+        else { parent = tags.len() }
+        if i >= s.len() || s.byte(i) != '>' { fail std.Malformed { at: i } }
+        i += 1
+        tags.push(move tag)
+    }
+    if parent != 0 || tags.len() <= 1 { fail std.Malformed { at: i } }
+    tags
+}

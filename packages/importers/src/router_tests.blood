@@ -1,0 +1,46 @@
+namespace importers
+
+test "router design and returned session agree at one nm precision" {
+    let b = ImportedBoard {}
+    let a = geom.Pt { x: 1000001, y: -2000000 }
+    let z = geom.Pt { x: 12000000, y: 9000000 }
+    let p = Pad { number: "1", at: a, size: geom.Pt { x: 1200000, y: 500000 }, net: "A B" }
+    b.components.push(Component { reference: "R1", package_name: "Res", at: a, pads: [move p] })
+    b.nets.push("A B")
+    b.outline.push(geom.Seg { a, b: z })
+    b.tracks.push(Track { segment: geom.Seg { a, b: z }, layer: "F.Cu", width: 250000, net: "A B" })
+    b.vias.push(Via { at: z, diameter: 600000, drill: 300000, net: "A B" })
+    let dsn = sexpr.parse(export_dsn(b, "design.dsn", RoutingRules {})?)?
+    assert dsn.has_head(0, "pcb")
+    assert dsn.find_all(0, "boundary").len() == 1
+    assert dsn.find_all(0, "padstack").len() == 2
+    assert dsn.lossless().contains("(pins R1-1)")
+    assert dsn.lossless().contains("(rect \"F.Cu\" -600 -250 600 250)")
+    let wiring = dsn.find_child(0, "wiring") ?? 0
+    let wire = dsn.find_child(wiring, "wire") ?? 0
+    let via = dsn.find_child(wiring, "via") ?? 0
+    assert dsn.raw(wire).contains("250 1000.001 2000 12000 -9000")
+    // Resolution 1 makes a decimal path directly reusable as session data.
+    let ses = "(session demo (routes (resolution um 1) (network_out ${dsn.raw(wire)} ${dsn.raw(via)})))"
+    let r = import_ses(ses)?
+    assert r.tracks[0].segment == b.tracks[0].segment && r.tracks[0].net == "A B"
+    assert r.vias[0].at == z && r.vias[0].diameter == 600000 && r.vias[0].drill == 300000
+    assert r.warnings.is_empty()
+}
+
+test "FreeRouting resolution, quoted parser directive, multi-segment path, library_out" {
+    let r = import_ses(r#"(session "design.ses" (base_design "design.dsn")
+        (routes (resolution um 10) (parser (string_quote ") (space_in_quoted_tokens on))
+          (library_out (padstack THROUGH (shape (circle F.Cu 8000)) (shape (circle B.Cu 8000)) (hole 4000)))
+          (network_out (net "V CC" (wire (path F.Cu 2500 100 -150 200 -150 200 -300)) (via THROUGH 200 -300))
+            (net GND (wire (path B.Cu 1000 0 0 -1 1))))))"#)?
+    assert r.tracks.len() == 3 && r.tracks[0].width == 250000 && r.tracks[2].segment.b.y == -100
+    assert r.tracks[0].segment.b == r.tracks[1].segment.a
+    assert r.vias[0].at.y == 30000 && r.vias[0].net == "V CC"
+    assert r.vias[0].diameter == 800000 && r.vias[0].drill == 400000
+    assert r.nets.len() == 2 && r.tracks[2].layer == "B.Cu"
+    let malformed: Option<ImportedBoard> = try import_ses("(session x (routes (network_out (net N (wire (path F.Cu 3 1 2 3))))))")
+    assert malformed.is_none()
+    let bad: Option<ImportedBoard> = try import_ses("(session x (routes (resolution um 0)))")
+    assert bad.is_none()
+}

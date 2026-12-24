@@ -1,0 +1,63 @@
+namespace importers
+
+test "Standard PCB layers, multi-segment routing, via radius and embedded LIB pads" {
+    let data = r#"{
+        "layers":["1~TopLayer~red","2~BottomLayer~blue","10~BoardOutLine~pink"],
+        "shape":[
+          "TRACK~1~10~~0 0 100 0 100 50 0 50 0 0~g1",
+          "TRACK~0.5~1~N$8~1.25 2   10 2 10 3.5~g2",
+          "VIA~10~3.5~3~N$8~0.5~g3",
+          "LIB~10~2~package@R0603@~0~~g4~1#@$TEXT~P~0~0~1~0~~3~~4.5~R1~path#@$PAD~RECT~10~2~3~4~1~N$8~1~0~~90~p1#@$PAD~ELLIPSE~11~2~3~3~11~GND~2~0.6~~0~p2",
+          "PAD~OVAL~4~5~1~2~2~GND~4~0~~0~p3"
+        ]}"#
+    let b = import_easyeda(data.replace("package@R0603@", "package\x60R0603\x60"))?
+    assert b.layers.len() == 3 && b.layers[0].name == "TopLayer"
+    assert b.outline.len() == 4 && b.outline[0].b.x == 25400000
+    assert b.tracks.len() == 2 && b.tracks[0].width == 127000 && b.tracks[0].segment.a.x == 317500
+    assert b.tracks[1].segment.b == b.vias[0].at && b.vias[0].drill == 254000
+    assert b.components.len() == 2 && b.components[0].reference == "R1" && b.components[0].package_name == "R0603"
+    assert b.components[0].pads.len() == 2 && b.components[0].pads[0].angle == 90
+    assert b.components[0].pads[1].shape == "circle" && b.components[0].pads[1].drill == 304800
+    assert b.components[1].pads[0].layer == "B.Cu" && b.nets.len() == 2
+    assert sexpr.parse(write_kicad_pcb(b)?)?.find_all(0, "pad").len() == 3
+}
+
+test "Pro JSON lines, separate footprint documents and late attribute and pad-net linkage" {
+    let data = r#"["DOCTYPE","PCB","1.7"]
+["LAYER",1,"TOP","Top Layer",1]
+["LAYER",2,"BOTTOM","Bottom Layer",1]
+["NET","VDD"]
+["POLY","edge",0,"",11,1,[0,0,"L",100,0,100,50,0,50,0,0],0]
+["COMPONENT","e1",0,1,10,20,90,{"Footprint":"fp"},0]
+["LINE","e2",0,"VDD",1,10,22,100,22,5,0]
+["VIA","e3",0,"VDD","",100,22,10,24]
+["ATTR","a1",0,"e1",1,0,1,"Designator","U1"]
+["PAD_NET","e1","1","VDD","p1"]"#
+    let libs = Map.new<str, str>()
+    libs.insert("fp", r#"["PAD","p1",0,"",1,"1",2,0,0,null,["RECT",4,6,0]]"#)
+    let b = import_easyeda_pro_with_footprints(data, libs)?
+    assert b.warnings.is_empty() && b.layers.len() == 2 && b.outline.len() == 4
+    assert b.components[0].reference == "U1" && b.components[0].pads[0].net == "VDD"
+    assert b.components[0].pads[0].at == b.tracks[0].segment.a && b.tracks[0].width == 127000
+    assert b.tracks[0].segment.b == b.vias[0].at && b.vias[0].at.y == -558800
+    assert b.vias[0].drill == 254000 && b.vias[0].diameter == 609600
+    let unresolved = import_easyeda(data)?
+    assert unresolved.warnings.len() == 1 && unresolved.components[0].pads.is_empty()
+    let board = sexpr.parse(write_kicad_pcb(b)?)?
+    assert board.find_all(0, "gr_line").len() == 4 && board.find_all(0, "pad").len() == 1
+}
+
+test "Pro array form, free pad and mil scaling without float rounding" {
+    let b = import_easyeda(r#"[["PAD","p1",0,"GND",12,"1",1.005,2,0,["ROUND",8,8],["ELLIPSE",16,16]],
+        ["LINE","edge",0,"",11,0,0,2,0,1]]"#)?
+    assert b.components[0].pads[0].drill == 203200 && b.components[0].at.x == 25527
+    assert b.nets[0] == "GND" && b.outline.len() == 1
+}
+
+test "EasyEDA fails cleanly on malformed records, JSON and non-integral nm" {
+    for source in ["{}", "{", r#"{"shape":["TRACK~1~1~V~1 2 3"]}"#, r#"{"shape":["VIA~1~2"]}"#,
+        r#"{"shape":["LIB~1~2~foo#@$PAD~RECT"]}"#, r#"["VIA","x"]"#, r#"["LINE","x",0,"",1,1.00001,2,3,4,5]"#, r#"[["PAD"]]"#] {
+        let result: Option<ImportedBoard> = try import_easyeda(source)
+        assert result.is_none()
+    }
+}

@@ -1,0 +1,52 @@
+namespace importers
+
+test "table kinds, disabled flags, opaque fields, escaping and project variables" {
+    let env = Map.new<str, str>()
+    env.insert("KICAD8_FOOTPRINT_DIR", "C:\\KiCad\\lib")
+    env.insert("KIPRJMOD", "/home/张")
+    let input = r#"(fp_lib_table (version 7)
+        (lib (name "Local") (type KiCad) (uri "${KIPRJMOD}/My Parts.pretty") (options "x=1") (descr "a \"quote\"") (disabled) (hidden))
+        (lib (name "R") (type "KiCad") (uri "${KICAD8_FOOTPRINT_DIR}/R.pretty")))"#
+    let f = parse_library_table(input)?
+    assert f.kind == .Footprints && f.version == 7 && f.libraries.len() == 2
+    assert f.libraries[0].disabled && !f.libraries[1].disabled
+    assert expand_uri(f.libraries[0].uri, env) == "/home/张/My Parts.pretty"
+    assert expand_uri(f.libraries[1].uri, env) == "C:\\KiCad\\lib/R.pretty"
+    assert expand_uri(r#"${X}/${KIPRJMOD}/${"#, env) == r#"${X}//home/张/${"#
+    let saved = write_library_table(f)
+    let again = parse_library_table(saved)?
+    assert again.libraries[0].descr == "a \"quote\""
+    assert again.libraries[0].options == "x=1" && saved.contains("(hidden)")
+    assert write_library_table(again) == saved
+    let s = parse_library_table(r#"(sym_lib_table (lib (name "Local") (type KiCad) (uri "${KIPRJMOD}/l.kicad_sym")))"#)?
+    assert s.kind == .Symbols && s.version == 0
+    assert parse_library_table(write_library_table(s))?.libraries[0].uri == s.libraries[0].uri
+}
+
+test "worksheet settings, corners, item order and single-pass title substitution" {
+    let sheet = parse_worksheet(r#"(kicad_wks (version 20231120) (generator test)
+        (setup (textsize 1.2 2.4) (linewidth .12) (textlinewidth .2) (left_margin 8) (right_margin 9) (top_margin 10) (bottom_margin 11))
+        (line (name "L") (start -0.000001 2 ltcorner) (end 3 4) (linewidth 0.1) (repeat 2))
+        (rect (start 0 0) (end 12 3 rbcorner))
+        (tbtext "${TITLE} ${REV} ${DATE} ${COMPANY} ${SHEETNAME} ${#}/${##}" (pos 10 20) (font (bold))))"#)?
+    assert sheet.setup.text_size.x == 1200000 && sheet.setup.line_width == 120000
+    assert sheet.setup.bottom == 11000000 && sheet.setup.left == 8000000
+    assert sheet.items.len() == 3 && sheet.items[1].kind == .Rect
+    assert sheet.items[0].start.at.x == -1 && sheet.items[0].start.anchor == "ltcorner"
+    let t = TitleBlock { title: r#"${REV}"#, revision: "B", date: "2026", company: "LLC", sheet_name: "Power", sheet: 2, sheets: 10 }
+    assert expand_title(sheet.items[2].text, t) == r#"${REV} B 2026 LLC Power 2/10"#
+    let saved = write_worksheet(sheet)
+    assert saved.contains("(repeat 2)") && saved.contains("(font (bold))")
+    assert write_worksheet(parse_worksheet(saved)?) == saved
+}
+
+test "invalid roots, missing fields and fractional nanometres fail" {
+    let err2767: Option<Worksheet> = try parse_worksheet("(page_layout (rect (start 1 2)))")
+    assert err2767.is_none()
+    let err2845: Option<Worksheet> = try parse_worksheet("(kicad_wks (setup (linewidth .0000001)))")
+    assert err2845.is_none()
+    let err2931: Option<LibraryTable> = try parse_library_table("(fp_lib_table (lib (type KiCad)))")
+    assert err2931.is_none()
+    let err3014: Option<LibraryTable> = try parse_library_table("(foo)")
+    assert err3014.is_none()
+}

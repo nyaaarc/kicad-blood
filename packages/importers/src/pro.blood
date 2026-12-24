@@ -1,0 +1,163 @@
+namespace importers
+
+// Pro .epcb and .efoo records are JSON arrays, one per line. Also accept
+// an enclosing JSON array for callers that already unpacked the project.
+fn pro_records(source: str) -> std.json.Value fails { std.json.Bad, std.Malformed } {
+    let text = source.trim()
+    if !text.starts_with("[") { fail std.Malformed { at: 0 } }
+    let i = 1u64
+    while i < text.len() && text.byte(i) <= 32 { i += 1 }
+    if i < text.len() && text.byte(i) == '[' { return std.json.Value.parse(text)? }
+    let joined = "["
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        if joined.len() > 1 { joined.push(",") }
+        joined.push(line)
+    }
+    joined.push("]")
+    std.json.Value.parse(joined)?
+}
+
+fn pro_size(r: std.json.Value, i: u64) -> i64 fails { std.Malformed, std.Overflow } {
+    scaled(cell(r, i)?, 25400, 1)?
+}
+
+fn pro_at(r: std.json.Value, i: u64) -> geom.Pt fails { std.Malformed, std.Overflow } {
+    geom.Pt { x: pro_size(r, i)?, y: flip(pro_size(r, i+1)?)? }
+}
+
+fn pro_int(r: std.json.Value, i: u64) -> i64 fails { std.Malformed, std.Overflow } {
+    let n = geom.parse_mm(cell(r, i)?)?
+    if n % 1000000 != 0 { fail std.Malformed { at: i } }
+    n / 1000000
+}
+
+fn pro_pad(r: std.json.Value) -> Pad fails { std.Malformed, std.Overflow } {
+    let hole = entry(r, 9)?
+    let shape = entry(r, 10)?
+    let size = geom.Pt { x: pro_size(shape, 1)?, y: pro_size(shape, 2)? }
+    let drill = if hole.len() > 1 { pro_size(hole, 1)? } else { 0i64 }
+    Pad { number: cell(r, 5)?, at: pro_at(r, 6)?, size, shape: pad_form(cell(shape, 0)?, size),
+        layer: easy_layer(pro_int(r, 4)?, true), angle: pro_int(r, 8)?, drill, net: cell(r, 3)? }
+}
+
+fn pro_poly(mut b: ImportedBoard, r: std.json.Value) fails { std.Malformed, std.Overflow } {
+    let layer = pro_int(r, 4)?
+    if layer != 11 && easy_layer(layer, true).is_empty() { return }
+    let v = entry(r, 6)?
+    let net = cell(r, 3)?
+    let width = pro_size(r, 5)?
+    if cell(v, 0)? == "R" || cell(v, 0)? == "RECT" {
+        let a = pro_at(v, 1)?
+        let z = geom.Pt { x: a.x.checked_add(pro_size(v, 3)?)?, y: a.y.checked_add(pro_size(v, 4)?)? }
+        if layer == 11 { rectangle(mut b, a, z) }
+        return
+    }
+    let first = pro_at(v, 0)?
+    let prev = first
+    let i = 2u64
+    while i < v.len() {
+        let cmd = cell(v, i)?
+        if cmd == "L" { i += 1 }
+        if cmd == "ARC" || cmd == "CARC" { i += 2; b.warnings.push("Pro arc imported as chord") }
+        let next = if cmd == "Z" { first } else { pro_at(v, i)? }
+        easy_segment(mut b, layer, true, net, width, prev, next)
+        prev = next
+        i += 2
+    }
+}
+
+fn prop(attrs: Map<str, str>, id: str, local: std.json.Value, key: str) -> str {
+    if attrs.get_view("$id\t$key") is .Some(v) { return v.to_owned() }
+    if local.get_view(key) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+fn pro_component(mut b: ImportedBoard, row: std.json.Value, attrs: Map<str, str>, nets: Map<str, str>, footprints: Map<str, str>) fails { std.Malformed, std.Overflow, std.json.Bad } {
+    let id = cell(row, 1)?
+    let back = pro_int(row, 3)? == 2
+    let local = row.at_view(7) ?? row
+    let reference = prop(attrs, id, local, "Designator")
+    let key = prop(attrs, id, local, "Footprint")
+    let c = Component { at: pro_at(row, 4)?, back,
+        reference: if reference.is_empty() { id.clone() } else { reference.clone() },
+        package_name: if key.is_empty() { "EasyEDA:$id" } else { key.clone() },
+        value: prop(attrs, id, local, "Value") }
+    if footprints.get_view(key) is .Some(document) {
+        let angle = (pro_int(row, 6)? % 360 + 360) % 360
+        if angle % 90 != 0 { fail std.Malformed { at: 6 } }
+        let xf = geom.Transform { mirror_x: back, turns: ((4 - angle / 90) % 4).to_u8(),
+            offset: geom.Vec2 { x: c.at.x, y: c.at.y } }
+        let shapes = pro_records(document)?
+        for i in 0..shapes.len() {
+            let shape = entry(shapes, i)?
+            if cell(shape, 0)? != "PAD" { continue }
+            let p = pro_pad(shape)?
+            p.at = xf.apply(p.at)?
+            if back {
+                p.layer = if p.layer == "F.Cu" { "B.Cu" } else { "F.Cu" }
+                p.angle = flip(p.angle)?
+            }
+            p.angle = (p.angle % 360 + angle + 360) % 360
+            p.net = nets.get("$id\t${p.number}") ?? ""
+            c.pads.push(move p)
+        }
+    } else { b.warnings.push("Missing footprint ${c.package_name} for ${c.reference}") }
+    b.components.push(move c)
+}
+
+/// Resolve Pro component footprints from unpacked .efoo JSON lines keyed by
+/// Footprint attribute. PAD_NET and ATTR records may precede or follow instances.
+pub fn import_easyeda_pro_with_footprints(source: str, footprints: Map<str, str>) -> ImportedBoard fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let rows = pro_records(source)?
+    let b = ImportedBoard {}
+    let attrs = Map.new<str, str>()
+    let nets = Map.new<str, str>()
+    let components = Vec.new<u64>()
+    let recognized = false
+    for i in 0..rows.len() {
+        let r = entry(rows, i)?
+        let kind = cell(r, 0)?
+        if kind == "LAYER" {
+            let id = pro_int(r, 1)?
+            let cu = if r.len() > 4 && cell(r, 4)? == "0" { "" } else { easy_layer(id, true) }
+            add_layer(mut b, id, cell(r, 3)?, cu)
+        } else if kind == "NET" { add_net(mut b, cell(r, 1)?) }
+        else if kind == "LINE" {
+            easy_segment(mut b, pro_int(r, 4)?, true, cell(r, 3)?, pro_size(r, 9)?, pro_at(r, 5)?, pro_at(r, 7)?)
+        } else if kind == "POLY" { pro_poly(mut b, r)? }
+        else if kind == "VIA" {
+            let net = cell(r, 3)?
+            add_net(mut b, net)
+            b.vias.push(Via { at: pro_at(r, 5)?, drill: pro_size(r, 7)?, diameter: pro_size(r, 8)?, net: move net })
+        } else if kind == "PAD" { loose_pad(mut b, pro_pad(r)?) }
+        else if kind == "COMPONENT" { components.push(i) }
+        else if kind == "ATTR" {
+            let field5 = cell(r, 5)?
+            let k = if field5 == "Designator" || field5 == "Footprint" || field5 == "Value" { 5u64 } else { 7u64 }
+            if r.len() > k + 1 && entry(r, k)?.as_str().is_some() {
+                attrs.insert("${cell(r, 3)?}\t${cell(r, k)?}", cell(r, k+1)?)
+            }
+        } else if kind == "PAD_NET" {
+            let net = cell(r, 3)?
+            add_net(mut b, net)
+            nets.insert("${cell(r, 1)?}\t${cell(r, 2)?}", move net)
+        } else {
+            if kind == "ARC" || kind == "POUR" || kind == "FILL" { b.warnings.push("Unsupported Pro primitive $kind") }
+            continue
+        }
+        recognized = true
+    }
+    if !recognized { fail std.Malformed { at: 0 } }
+    for index in components { pro_component(mut b, entry(rows, index)?, attrs, nets, footprints)? }
+    b
+}
+
+pub fn import_easyeda_pro(source: str) -> ImportedBoard fails { std.json.Bad, std.Malformed, std.Overflow } {
+    import_easyeda_pro_with_footprints(source, Map.new<str, str>())?
+}
+
+pub fn import_easyeda(source: str) -> ImportedBoard fails { std.json.Bad, std.Malformed, std.Overflow } {
+    if source.trim().starts_with("[") { return import_easyeda_pro(source)? }
+    import_easyeda_standard(source)?
+}

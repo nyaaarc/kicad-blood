@@ -1,0 +1,136 @@
+namespace importers
+
+pub struct TitleBlock {
+    title: str = ""
+    revision: str = ""
+    date: str = ""
+    company: str = ""
+    sheet_name: str = ""
+    sheet: u64 = 1
+    sheets: u64 = 1
+}
+
+pub fn expand_title(text: str, title: TitleBlock) -> str {
+    let vars = Map.new<str, str>()
+    vars.insert("TITLE", title.title.clone())
+    vars.insert("REV", title.revision.clone())
+    vars.insert("DATE", title.date.clone())
+    vars.insert("COMPANY", title.company.clone())
+    vars.insert("SHEETNAME", title.sheet_name.clone())
+    vars.insert("#", "${title.sheet}")
+    vars.insert("##", "${title.sheets}")
+    expand_uri(text, vars)
+}
+
+pub struct SheetSetup {
+    text_size: geom.Pt = geom.Pt { x: 1500000, y: 1500000 }
+    line_width: i64 = 150000
+    text_line_width: i64 = 150000
+    left: i64 = 10000000
+    right: i64 = 10000000
+    top: i64 = 10000000
+    bottom: i64 = 10000000
+    extra: str = ""
+}
+
+pub struct SheetPoint {
+    at: geom.Pt
+    anchor: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum SheetKind { Line, Rect, Text }
+
+pub struct SheetItem {
+    kind: SheetKind
+    start: SheetPoint
+    end: SheetPoint = SheetPoint { at: geom.Pt { x: 0, y: 0 } }
+    text: str = ""
+    name: str = ""
+    line_width: i64 = 0
+    extra: str = ""
+}
+
+pub struct Worksheet {
+    version: i64 = 20231120
+    setup: SheetSetup = SheetSetup {}
+    items: Vec<SheetItem> = []
+    extra: str = ""
+}
+
+fn point(d: sexpr.Document, n: u64) -> geom.Pt fails { std.Malformed, std.Overflow } {
+    geom.Pt { x: d.nm(arg(d, n, 1)?)?, y: d.nm(arg(d, n, 2)?)? }
+}
+
+fn anchor(d: sexpr.Document, id: u64, key: str) -> SheetPoint fails { std.Malformed, std.Overflow } {
+    let .Some(n) = d.find_child(id, key) else { fail std.Malformed { at: d.node(id).start } }
+    let corner = if d.child(n, 3).is_some() { token(d, n, 3)? } else { "" }
+    SheetPoint { at: point(d, n)?, anchor: move corner }
+}
+
+fn dimension(d: sexpr.Document, id: u64, key: str, fallback: i64) -> i64 fails { std.Malformed, std.Overflow } {
+    let .Some(n) = d.find_child(id, key) else { return fallback }
+    d.nm(arg(d, n, 1)?)?
+}
+
+pub fn parse_worksheet(source: str) -> Worksheet fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    let d = sexpr.parse(source.clone())?
+    if !d.has_head(0, "kicad_wks") && !d.has_head(0, "page_layout") { fail std.Malformed { at: 0 } }
+    let sheet = Worksheet { version: std.num.parse_i64(field(d, 0, "version", "0")?)?,
+        extra: extras(d, 0, 1, ["version", "setup", "line", "rect", "tbtext"]) }
+    if d.find_child(0, "setup") is .Some(n) {
+        let setup = SheetSetup {}
+        if d.find_child(n, "textsize") is .Some(size) { setup.text_size = point(d, size)? }
+        setup.line_width = dimension(d, n, "linewidth", setup.line_width)?
+        setup.text_line_width = dimension(d, n, "textlinewidth", setup.text_line_width)?
+        setup.left = dimension(d, n, "left_margin", setup.left)?
+        setup.right = dimension(d, n, "right_margin", setup.right)?
+        setup.top = dimension(d, n, "top_margin", setup.top)?
+        setup.bottom = dimension(d, n, "bottom_margin", setup.bottom)?
+        setup.extra = extras(d, n, 1, ["textsize", "linewidth", "textlinewidth", "left_margin", "right_margin", "top_margin", "bottom_margin"])
+        sheet.setup = move setup
+    }
+    let i = 2u64
+    while i < d.len() {
+        let text = d.has_head(i, "tbtext")
+        if text || d.has_head(i, "line") || d.has_head(i, "rect") {
+            let kind = if text { SheetKind.Text } else if d.has_head(i, "line") { SheetKind.Line } else { SheetKind.Rect }
+            let item = SheetItem { kind, name: field(d, i, "name", "")?, line_width: dimension(d, i, "linewidth", 0)?,
+                start: anchor(d, i, if text { "pos" } else { "start" })? }
+            if text {
+                item.text = token(d, i, 1)?
+                item.extra = extras(d, i, 2, ["pos", "name", "linewidth"])
+            } else {
+                item.end = anchor(d, i, "end")?
+                item.extra = extras(d, i, 1, ["start", "end", "name", "linewidth"])
+            }
+            sheet.items.push(move item)
+        }
+        i = d.node(i).after
+    }
+    sheet
+}
+
+fn position(p: SheetPoint) -> str {
+    if p.anchor.is_empty() { xy(p.at) } else { "${xy(p.at)} ${p.anchor}" }
+}
+
+pub fn write_worksheet(sheet: Worksheet) -> str {
+    let out = "(kicad_wks"
+    if sheet.version != 0 { out.push(" (version ${sheet.version})") }
+    let s = sheet.setup
+    out.push("\n  (setup (textsize ${xy(s.text_size)}) (linewidth ${mm(s.line_width)}) (textlinewidth ${mm(s.text_line_width)})")
+    out.push(" (left_margin ${mm(s.left)}) (right_margin ${mm(s.right)}) (top_margin ${mm(s.top)}) (bottom_margin ${mm(s.bottom)})${s.extra})")
+    for item in sheet.items {
+        if item.kind == .Text { out.push("\n  (tbtext ${quote(item.text)}") }
+        else if item.kind == .Line { out.push("\n  (line") }
+        else { out.push("\n  (rect") }
+        if !item.name.is_empty() { out.push(" (name ${quote(item.name)})") }
+        if item.kind == .Text { out.push(" (pos ${position(item.start)})") }
+        else { out.push(" (start ${position(item.start)}) (end ${position(item.end)})") }
+        if item.line_width != 0 { out.push(" (linewidth ${mm(item.line_width)})") }
+        out.push("${item.extra})")
+    }
+    out.push("${sheet.extra}\n)\n")
+    out
+}
