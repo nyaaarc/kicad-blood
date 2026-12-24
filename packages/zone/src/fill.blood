@@ -1,0 +1,246 @@
+namespace zone
+
+@derive(Copy, Eq)
+pub enum Connection { Solid, Thermal, None }
+
+@derive(Copy, Eq)
+pub enum Islands { Always, BelowArea, Never }
+
+@derive(Copy)
+pub struct Hatch { pub width: i64, pub gap: i64 }
+
+/// Widths and gaps are in nm, area threshold in square nm. Layer -1 is
+/// reserved for obstacles spanning every layer. Net zero is unassigned.
+pub struct Zone {
+    pub outline: ZMultiPoly
+    pub layer: i64
+    pub net: i64
+    pub priority: i64 = 0
+    pub clearance: i64 = 0
+    pub edge_clearance: Option<i64> = .None
+    pub min_thickness: i64 = 0
+    pub connection: Connection = .Solid
+    pub thermal_gap: i64 = 0
+    pub spoke_width: i64 = 0
+    pub diagonal: bool = false
+    pub islands: Islands = .Never
+    pub island_area_nm2: i64 = 0
+    pub hatch: Option<Hatch> = .None
+}
+
+pub enum Feature {
+    Land(Pad),
+    Via { center: ZPt, diameter: i64 },
+    Track { a: ZPt, b: ZPt, width: i64 },
+    Keepout(ZMultiPoly),
+    Board(ZMultiPoly),
+    Pour { copper: ZMultiPoly, priority: i64 },
+}
+
+pub struct Obstacle {
+    pub feature: Feature
+    pub layer: i64 = -1
+    pub net: i64 = 0
+    pub clearance: i64 = 0
+}
+
+priv fn collect(mut m: ZMultiPoly, move more: ZMultiPoly) {
+    for p in move more.polys { m.polys.push(move p) }
+}
+
+/// Copper removed around a thermally connected pad. Preserve the land
+/// and the four arms of a cross, clipped to the clearance envelope.
+pub fn thermal_cutout(pad: Pad, gap: i64, width: i64, diagonal: bool) -> ZMultiPoly {
+    let envelope = pad_clearance(pad, gap)
+    if width <= 0 { return envelope }
+    let keep = pad_clearance(pad, 0)
+    let reach = pad.width.to_f64() + pad.height.to_f64() + gap.to_f64() + 1.0
+    let theta = if diagonal { std.f64.PI * 0.25 } else { 0.0 }
+    for i in 0..2u64 {
+        collect(mut keep, rounded(pad.center, vec(0.0, 0.0), reach, width.to_f64() * 0.5, 0.0, theta + i.to_f64() * std.f64.HALF_PI))
+    }
+    difference(envelope, keep)
+}
+
+priv fn rings_touch(a: ZRing, b: ZRing) -> bool {
+    for i in 0..a.points.len() {
+        let p = a.points[i]
+        let q = a.points[(i + 1) % a.points.len()]
+        let box = bounds(p, q)
+        for j in 0..b.points.len() {
+            let u = b.points[j]
+            let v = b.points[(j + 1) % b.points.len()]
+            if box.intersects(bounds(u, v)) && orientation(p, q, u) * orientation(p, q, v) <= 0 && orientation(u, v, p) * orientation(u, v, q) <= 0 { return true }
+        }
+    }
+    false
+}
+
+// Anchors are solid lands or vias. A boundary contact counts as connected.
+priv fn touches(p: ZPolyWithHoles, anchors: ZMultiPoly) -> bool {
+    let .Some(box) = p.outer.bbox() else { return false }
+    for anchor in anchors.polys {
+        let .Some(other) = anchor.outer.bbox() else { continue }
+        if !box.intersects(other) { continue }
+        if p.locate(anchor.outer.points[0]) != .Outside || anchor.locate(p.outer.points[0]) != .Outside { return true }
+        if rings_touch(p.outer, anchor.outer) { return true }
+        for h in p.holes { if rings_touch(h, anchor.outer) { return true } }
+    }
+    false
+}
+
+pub fn filter_islands(move copper: ZMultiPoly, anchors: ZMultiPoly, mode: Islands, area_nm2: i64) -> ZMultiPoly {
+    if mode == .Never { return move copper }
+    let limit = mul(wide(area_nm2), wide(2))
+    let out = ZMultiPoly {}
+    for p in move copper.polys {
+        if (mode == .BelowArea && p.area2().compare(limit) >= 0) || touches(p, anchors) {
+            out.polys.push(move p)
+        }
+    }
+    out
+}
+
+// Orthogonal hatch aligned to the lower left corner of the clipped pour.
+// Intersect last so the strips cannot reintroduce copper inside a keepout.
+pub fn hatched(copper: ZMultiPoly, hatch: Hatch) -> ZMultiPoly {
+    hatch_with_lands(copper, hatch, ZMultiPoly {}, 0)
+}
+
+priv fn hatch_with_lands(copper: ZMultiPoly, hatch: Hatch, anchors: ZMultiPoly, thermal_gap: i64) -> ZMultiPoly {
+    let .Some(box) = copper.bbox() else { return ZMultiPoly {} }
+    if hatch.width <= 0 { return ZMultiPoly {} }
+    if hatch.gap <= 0 { return copper.clone() }
+    // A solid collar around each anchor reaches the next hatch strip.
+    // Intersecting with cleared copper preserves every thermal cutout.
+    let strips = offset(anchors, thermal_gap + hatch.gap + hatch.width, .Round)
+    let x = box.lo.x
+    while x < box.hi.x {
+        let end = std.num.min(box.hi.x, x + hatch.width)
+        collect(mut strips, rect(x, box.lo.y, end, box.hi.y))
+        if end == box.hi.x { break }
+        x = end + hatch.gap
+    }
+    let y = box.lo.y
+    while y < box.hi.y {
+        let end = std.num.min(box.hi.y, y + hatch.width)
+        collect(mut strips, rect(box.lo.x, y, box.hi.x, end))
+        if end == box.hi.y { break }
+        y = end + hatch.gap
+    }
+    intersection(copper, strips)
+}
+
+priv fn add_feature(z: Zone, o: Obstacle, mut copper: ZMultiPoly, mut cuts: ZMultiPoly, mut anchors: ZMultiPoly) {
+    if o.layer != -1 && o.layer != z.layer { return }
+    let same = z.net != 0 && z.net == o.net
+    let gap = std.num.max(0, std.num.max(z.clearance, o.clearance))
+    match o.feature {
+        .Board(board) => {
+            let edge_gap = std.num.max(o.clearance, z.edge_clearance ?? z.clearance)
+            copper = intersection(copper, board_inset(board, edge_gap))
+        },
+        .Keepout(shape) => collect(mut cuts, offset(shape, gap, .Round)),
+        .Pour { copper: higher, priority } => {
+            if priority > z.priority {
+                let separation = if same { 0 } else { gap }
+                collect(mut cuts, offset(higher, separation, .Round))
+            }
+        },
+        .Track { a, b, width } => {
+            if !same { collect(mut cuts, track_clearance(a, b, width, gap)) }
+        },
+        .Via { center, diameter } => {
+            if same { collect(mut anchors, via_clearance(center, diameter, 0)) }
+            else { collect(mut cuts, via_clearance(center, diameter, gap)) }
+        },
+        .Land(pad) => {
+            if !same || z.connection == .None {
+                collect(mut cuts, pad_clearance(pad, gap))
+            } else {
+                collect(mut anchors, pad_clearance(pad, 0))
+                if z.connection == .Thermal {
+                    collect(mut cuts, thermal_cutout(pad, z.thermal_gap, z.spoke_width, z.diagonal))
+                }
+            }
+        },
+    }
+}
+
+priv fn rescale(mut m: ZMultiPoly, origin: ZPt, to_half_nm: bool) {
+    for p in mut m.polys {
+        rescale_ring(mut p.outer, origin, to_half_nm)
+        for hole in mut p.holes { rescale_ring(mut hole, origin, to_half_nm) }
+    }
+}
+
+priv fn rescale_ring(mut ring: ZRing, origin: ZPt, to_half_nm: bool) {
+    for p in mut ring.points {
+        if to_half_nm { p = pt((p.x - origin.x) * 2, (p.y - origin.y) * 2) }
+        else {
+            p = pt(origin.x + snap(wide(p.x), wide(2)), origin.y + snap(wide(p.y), wide(2)))
+        }
+    }
+}
+
+// At a diameter equal to the width a polygonal erosion loses its last
+// centerline. Work on a half-nm grid so only widths strictly below the
+// threshold disappear. Retain headroom for constructing offset vertices.
+priv fn opening(copper: ZMultiPoly, width: i64) -> ZMultiPoly {
+    let .Some(box) = copper.bbox() else { return ZMultiPoly {} }
+    let dx = delta(box.hi.x, box.lo.x)
+    let dy = delta(box.hi.y, box.lo.y)
+    if dx.compare(wide(width)) < 0 || dy.compare(wide(width)) < 0 { return ZMultiPoly {} }
+    let limit = wide(std.i64.MAX / 4)
+    let fine = dx.compare(limit) < 0 && dy.compare(limit) < 0
+    let work = copper.clone()
+    if fine { rescale(mut work, box.lo, true) }
+    let radius = if fine { width - 1 } else { (width - 1) / 2 }
+    let core = offset(work, -radius, .Round)
+    let opened = offset(core, radius, .Round)
+    if fine { rescale(mut opened, box.lo, false) }
+    intersection(copper, opened)
+}
+
+priv fn finish_fill(z: Zone, move base: ZMultiPoly, cuts: ZMultiPoly, anchors: ZMultiPoly) -> ZMultiPoly {
+    let copper = difference(base, cuts)
+    if z.hatch is .Some(h) {
+        let margin = if z.connection == .Thermal { z.thermal_gap } else { 0 }
+        copper = hatch_with_lands(copper, h, anchors, margin)
+    }
+    if z.min_thickness > 1 {
+        // Morphological opening removes narrow bridges. Clip once more to
+        // guard against the rounding of arc vertices on regeneration.
+        copper = opening(copper, z.min_thickness)
+    }
+    filter_islands(move copper, anchors, z.islands, z.island_area_nm2)
+}
+
+priv fn pour(z: Zone, obstacles: Vec<Obstacle>, previous: Vec<Obstacle>) -> ZMultiPoly {
+    let base = z.outline.clone()
+    let cuts = ZMultiPoly {}
+    let anchors = ZMultiPoly {}
+    for o in obstacles { add_feature(z, o, mut base, mut cuts, mut anchors) }
+    for o in previous { add_feature(z, o, mut base, mut cuts, mut anchors) }
+    finish_fill(z, move base, cuts, anchors)
+}
+
+pub fn fill(z: Zone, obstacles: Vec<Obstacle>) -> ZMultiPoly { pour(z, obstacles, []) }
+
+/// Process higher priorities first, returning results in original input order.
+pub fn fill_zones(zones: Vec<Zone>, obstacles: Vec<Obstacle>) -> Vec<ZMultiPoly> {
+    let order = [i for i in 0..zones.len()]
+    order.sort_by { a, b => zones[b].priority.cmp(zones[a].priority) }
+    let results = [ZMultiPoly {} for _ in zones]
+    let previous: Vec<Obstacle> = []
+    for i in order {
+        let z = zones[i]
+        let copper = pour(z, obstacles, previous)
+        previous.push(Obstacle {
+            feature: .Pour { copper: copper.clone(), priority: z.priority },
+            layer: z.layer, net: z.net, clearance: z.clearance,
+        })
+        results[i] = move copper
+    }
+    results
+}

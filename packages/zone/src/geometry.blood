@@ -1,0 +1,185 @@
+namespace zone
+
+@derive(Copy, Eq, Hash)
+pub struct ZPt { pub x: i64, pub y: i64 }
+
+pub fn pt(x: i64, y: i64) -> ZPt { ZPt { x, y } }
+
+@derive(Copy, Eq)
+pub struct ZBox { pub lo: ZPt, pub hi: ZPt }
+
+/// Rings close implicitly. Positive signed area is counterclockwise.
+pub struct ZRing { pub points: Vec<ZPt> = [] }
+pub struct ZPolyWithHoles { pub outer: ZRing, pub holes: Vec<ZRing> = [] }
+pub struct ZMultiPoly { pub polys: Vec<ZPolyWithHoles> = [] }
+
+@derive(Copy, Eq)
+pub enum Location { Outside, Boundary, Inside }
+
+priv fn determinant(a: ZPt, b: ZPt, c: ZPt) -> Wide {
+    sub(mul(delta(b.x, a.x), delta(c.y, a.y)), mul(delta(b.y, a.y), delta(c.x, a.x)))
+}
+
+pub fn orientation(a: ZPt, b: ZPt, c: ZPt) -> i64 { determinant(a, b, c).sign() }
+
+/// Twice the signed area in square nanometers, preserving half-unit triangles.
+pub fn ZRing.area2(r: ZRing) -> Wide {
+    let total = wide(0)
+    for i in 2..r.points.len() {
+        total = add(total, determinant(r.points[0], r.points[i - 1], r.points[i]))
+    }
+    total
+}
+
+pub fn ZPolyWithHoles.area2(p: ZPolyWithHoles) -> Wide {
+    let total = p.outer.area2()
+    for h in p.holes { total = add(total, h.area2()) }
+    total
+}
+
+pub fn ZMultiPoly.area2(m: ZMultiPoly) -> Wide {
+    let total = wide(0)
+    for p in m.polys { total = add(total, p.area2()) }
+    total
+}
+
+priv fn extend(mut b: ZBox, p: ZPt) {
+    b.lo.x = std.num.min(b.lo.x, p.x)
+    b.lo.y = std.num.min(b.lo.y, p.y)
+    b.hi.x = std.num.max(b.hi.x, p.x)
+    b.hi.y = std.num.max(b.hi.y, p.y)
+}
+
+priv fn bounds(a: ZPt, b: ZPt) -> ZBox {
+    let box = ZBox { lo: a, hi: a }
+    extend(mut box, b)
+    box
+}
+
+pub fn ZBox.contains(b: ZBox, p: ZPt) -> bool {
+    p.x >= b.lo.x && p.x <= b.hi.x && p.y >= b.lo.y && p.y <= b.hi.y
+}
+
+pub fn ZBox.intersects(b: ZBox, other: ZBox) -> bool {
+    b.lo.x <= other.hi.x && other.lo.x <= b.hi.x && b.lo.y <= other.hi.y && other.lo.y <= b.hi.y
+}
+
+pub fn ZRing.bbox(r: ZRing) -> Option<ZBox> {
+    if r.points.is_empty() { return .None }
+    let b = bounds(r.points[0], r.points[0])
+    for p in r.points { extend(mut b, p) }
+    .Some(b)
+}
+
+pub fn ZMultiPoly.bbox(m: ZMultiPoly) -> Option<ZBox> {
+    let result: Option<ZBox> = .None
+    for p in m.polys {
+        if p.outer.bbox() is .Some(b) {
+            let box = result ?? b
+            extend(mut box, b.lo)
+            extend(mut box, b.hi)
+            result = .Some(box)
+        }
+    }
+    result
+}
+
+pub fn ZRing.locate(r: ZRing, p: ZPt) -> Location {
+    let winding = 0i64
+    for i in 0..r.points.len() {
+        let a = r.points[i]
+        let b = r.points[(i + 1) % r.points.len()]
+        if (a.y < p.y && b.y < p.y) || (a.y > p.y && b.y > p.y) { continue }
+        let side = orientation(a, b, p)
+        if side == 0 && bounds(a, b).contains(p) { return .Boundary }
+        if a.y <= p.y && b.y > p.y && side > 0 { winding += 1 }
+        if b.y <= p.y && a.y > p.y && side < 0 { winding -= 1 }
+    }
+    if winding == 0 { .Outside } else { .Inside }
+}
+
+pub fn ZPolyWithHoles.locate(poly: ZPolyWithHoles, p: ZPt) -> Location {
+    let side = poly.outer.locate(p)
+    if side != .Inside { return side }
+    for hole in poly.holes {
+        let h = hole.locate(p)
+        if h == .Inside { return .Outside }
+        if h == .Boundary { return h }
+    }
+    .Inside
+}
+
+pub fn ZMultiPoly.contains(m: ZMultiPoly, p: ZPt) -> bool {
+    for poly in m.polys {
+        if poly.locate(p) != .Outside { return true }
+    }
+    false
+}
+
+// Drop duplicates and redundant collinear points, including across the seam.
+pub fn ZRing.simplify(r: ZRing) -> ZRing {
+    let v: Vec<ZPt> = []
+    for p in r.points {
+        if v.is_empty() || v[v.len() - 1] != p { v.push(p) }
+    }
+    while v.len() > 1 && v[0] == v[v.len() - 1] { let _ = v.pop() ?? v[0] }
+    let changed = true
+    while changed && v.len() >= 3 {
+        changed = false
+        let out: Vec<ZPt> = []
+        for i in 0..v.len() {
+            let a = v[(i + v.len() - 1) % v.len()]
+            let b = v[i]
+            let c = v[(i + 1) % v.len()]
+            if orientation(a, b, c) == 0 && bounds(a, c).contains(b) { changed = true }
+            else { out.push(b) }
+        }
+        v = move out
+    }
+    ZRing { points: move v }
+}
+
+pub fn ZRing.normalized(r: ZRing, ccw: bool) -> ZRing {
+    let ring = r.simplify()
+    if (ring.area2().sign() > 0) != ccw { ring.points.reverse() }
+    ring
+}
+
+pub fn ZPolyWithHoles.normalized(p: ZPolyWithHoles) -> ZPolyWithHoles {
+    ZPolyWithHoles { outer: p.outer.normalized(true), holes: [h.normalized(false) for h in p.holes] }
+}
+
+pub fn polygon(outer: ZRing) -> ZMultiPoly {
+    let ring = outer.normalized(true)
+    if ring.area2().sign() == 0 { return ZMultiPoly {} }
+    ZMultiPoly { polys: [ZPolyWithHoles { outer: move ring }] }
+}
+
+pub fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> ZMultiPoly {
+    if x0 >= x1 || y0 >= y1 { return ZMultiPoly {} }
+    polygon(ZRing { points: [pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)] })
+}
+
+priv fn chain(points: Vec<ZPt>, mut out: Vec<ZPt>) {
+    let start = out.len()
+    for p in points {
+        if out.len() > start && p == out[out.len() - 1] { continue }
+        while out.len() >= start + 2 && orientation(out[out.len() - 2], out[out.len() - 1], p) <= 0 {
+            let _ = out.pop() ?? p
+        }
+        out.push(p)
+    }
+    if out.len() > start { let _ = out.pop() ?? pt(0, 0) }
+}
+
+pub fn convex_hull(points: Vec<ZPt>) -> ZRing {
+    if points.is_empty() { return ZRing {} }
+    let sorted = points.clone()
+    sorted.sort_by { a, b => if a.x == b.x { a.y.cmp(b.y) } else { a.x.cmp(b.x) } }
+    let out: Vec<ZPt> = []
+    chain(sorted, mut out)
+    sorted.reverse()
+    chain(sorted, mut out)
+    if out.is_empty() { out.push(points[0]) }
+    ZRing { points: move out }
+}

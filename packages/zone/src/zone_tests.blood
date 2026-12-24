@@ -1,0 +1,298 @@
+namespace zone
+
+test "area is exact for boards, sub-nm2 triangles and wide determinants" {
+    let board = rect(0, 0, 200000000, 200000000)
+    assert board.area2().as_i64() == .Some(80000000000000000)
+    let big = rect(-4000000000, -4000000000, 4000000000, 4000000000)
+    assert big.area2().as_i64().is_none()
+    assert big.area2() == mul(wide(16000000000), wide(8000000000))
+    let t = ZRing { points: [pt(0, 0), pt(1, 0), pt(0, 1)] }
+    assert t.area2().as_i64() == .Some(1)
+    let extreme = rect(std.i64.MIN, std.i64.MIN, std.i64.MAX, std.i64.MAX)
+    assert extreme.contains(pt(0, 0))
+    assert extreme.area2().sign() == 1
+}
+
+test "ring cleanup, hull, holes and winding" {
+    let r = ZRing { points: [pt(1, 0), pt(0, 0), pt(0, 2), pt(2, 2), pt(2, 2), pt(2, 0), pt(1, 0)] }
+    let outer = r.normalized(true)
+    assert outer.points.len() == 4
+    assert outer.area2().as_i64() == .Some(8)
+    assert r.area2().as_i64() == .Some(-8)
+    assert outer.locate(pt(1, 0)) == .Boundary
+    assert outer.locate(pt(1, 1)) == .Inside
+    let cloud = r.points.clone()
+    cloud.push(pt(1, 1))
+    assert convex_hull(cloud).area2() == outer.area2()
+    let poly = ZPolyWithHoles { outer: rect(-1, -1, 3, 3).polys[0].outer.clone(), holes: [move outer] }
+    let p = poly.normalized()
+    assert p.locate(pt(1, 1)) == .Outside
+    assert p.area2().as_i64() == .Some(24)
+}
+
+test "all four booleans and shared edges" {
+    let a = rect(0, 0, 10, 10)
+    let b = rect(5, 5, 15, 15)
+    assert intersection(a, b).area2().as_i64() == .Some(50)
+    assert union(a, b).area2().as_i64() == .Some(350)
+    assert difference(a, b).area2().as_i64() == .Some(150)
+    assert boolean(a, b, .Xor).area2().as_i64() == .Some(300)
+    assert difference(a, a).polys.is_empty()
+    let touch = union(a, rect(10, 2, 14, 8))
+    assert touch.polys.len() == 1
+    assert touch.area2().as_i64() == .Some(248)
+    assert union(a, rect(10, 10, 14, 14)).polys.len() == 2
+}
+
+test "cutouts, islands nested in holes and fractional intersections" {
+    let frame = difference(rect(-20, -20, 20, 20), rect(-10, -10, 10, 10))
+    assert frame.polys.len() == 1
+    assert frame.polys[0].holes.len() == 1
+    assert !frame.contains(pt(0, 0))
+    let nested = union(frame, rect(-1, -1, 1, 1))
+    assert nested.polys.len() == 2
+    assert nested.area2().as_i64() == .Some(2408)
+    let triangle = polygon(ZRing { points: [pt(-10, 0), pt(10, 0), pt(0, 3)] })
+    let cropped = intersection(triangle, rect(-5, -2, 5, 5))
+    assert cropped.polys[0].outer.points.contains(pt(-5, 2))
+    assert cropped.polys[0].outer.points.contains(pt(5, 2))
+}
+
+test "board inset, hole growth and complete erosion" {
+    let board = rect(0, 0, 200000000, 200000000)
+    let inside = board_inset(board, 1000000)
+    assert inside.area2().as_i64() == .Some(78408000000000000)
+    assert inside.bbox() == .Some(bounds(pt(1000000, 1000000), pt(199000000, 199000000)))
+    assert board_inset(board, 110000000).polys.is_empty()
+    let frame = difference(rect(0, 0, 100, 100), rect(35, 35, 65, 65))
+    let inset = offset(frame, -10, .Miter)
+    assert inset.area2().as_i64() == .Some(7800)
+    let closed = offset(frame, 20, .Miter)
+    assert closed.polys.len() == 1
+    assert closed.polys[0].holes.is_empty()
+}
+
+test "miter, round and bevel join geometry" {
+    let square = rect(0, 0, 10000, 10000)
+    let m = offset(square, 1000, .Miter)
+    let b = offset(square, 1000, .Bevel)
+    let r = offset(square, 1000, .Round)
+    assert m.area2().as_i64() == .Some(288000000)
+    assert b.area2().as_i64() == .Some(284000000)
+    assert r.area2().compare(m.area2()) < 0
+    assert r.area2().compare(b.area2()) > 0
+    assert r.contains(pt(-700, -700))
+    assert !r.contains(pt(-800, -800))
+}
+
+test "track end caps, via and rotated pad clearance" {
+    let t = track_clearance(pt(0, 0), pt(10000, 0), 1000, 500)
+    assert t.bbox() == .Some(bounds(pt(-1000, -1000), pt(11000, 1000)))
+    assert !t.contains(pt(-900, 900))
+    let p = Pad { center: pt(0, 0), width: 4000, height: 2000, shape: .Rect, degrees: 90.0 }
+    assert pad_clearance(p, 0).bbox() == .Some(bounds(pt(-1000, -2000), pt(1000, 2000)))
+    let rr = pad_clearance(Pad { shape: .RoundRect(500), ..p }, 500)
+    assert !rr.contains(pt(1400, 2400))
+    assert rr.contains(pt(1400, 1400))
+    let oval = pad_clearance(Pad { shape: .Oval, ..p }, 0)
+    assert !oval.contains(pt(950, 1900))
+    assert oval.contains(pt(0, 1900))
+    let via = via_clearance(pt(0, 0), 1000, 500)
+    assert via.contains(pt(1000, 0))
+    assert !via.contains(pt(1001, 0))
+}
+
+priv fn sample_zone() -> Zone {
+    Zone { outline: rect(-10000, -10000, 10000, 10000), layer: 0, net: 1, clearance: 500 }
+}
+
+priv fn round_pad() -> Pad { Pad { center: pt(0, 0), shape: .Circle, width: 4000, height: 4000 } }
+
+test "board edge and foreign copper are subtracted on the correct layer" {
+    let z = sample_zone()
+    let obs: Vec<Obstacle> = [
+        Obstacle { feature: .Board(rect(-9000, -9000, 9000, 9000)) },
+        Obstacle { feature: .Track { a: pt(-5000, -5000), b: pt(5000, -5000), width: 1000 }, net: 2 },
+        Obstacle { feature: .Via { center: pt(6000, 6000), diameter: 1000 }, net: 2 },
+        Obstacle { feature: .Land(round_pad()), net: 2 },
+        Obstacle { feature: .Land(round_pad()), net: 1, layer: 7 },
+        Obstacle { feature: .Keepout(rect(-8000, 4000, -5000, 7000)) },
+        Obstacle { feature: .Keepout(rect(-9000, -9000, 9000, 9000)), layer: 1 },
+    ]
+    let m = fill(z, obs)
+    assert m.bbox() == .Some(bounds(pt(-8500, -8500), pt(8500, 8500)))
+    assert !m.contains(pt(5900, -5000))
+    assert m.contains(pt(6100, -5000))
+    assert !m.contains(pt(0, -4100))
+    assert !m.contains(pt(0, 2400))
+    assert m.contains(pt(0, 2600))
+    assert !m.contains(pt(6800, 6000))
+    assert !m.contains(pt(-4600, 5100))
+}
+
+test "solid, none, orthogonal and diagonal thermal connections" {
+    let z = sample_zone()
+    let obs: Vec<Obstacle> = [Obstacle { feature: .Land(round_pad()), net: 1 }]
+    assert fill(z, obs).contains(pt(2300, 0))
+    z.connection = .None
+    assert !fill(z, obs).contains(pt(2300, 0))
+    z.connection = .Thermal
+    z.thermal_gap = 1000
+    z.spoke_width = 400
+    z.islands = .Always
+    let m = fill(z, obs)
+    assert m.polys.len() == 1
+    assert m.polys[0].holes.len() == 4
+    for p in [pt(2500, 0), pt(-2500, 0), pt(0, 2500), pt(0, -2500)] { assert m.contains(p) }
+    assert !m.contains(pt(2500, 250))
+    assert m.contains(pt(2500, 150))
+    assert !m.contains(pt(1700, 1700))
+    z.diagonal = true
+    let diagonal = fill(z, obs)
+    assert diagonal.polys[0].holes.len() == 4
+    assert !diagonal.contains(pt(2500, 0))
+    assert diagonal.contains(pt(-1700, 1700))
+    assert diagonal.contains(pt(1700, 1700))
+}
+
+test "islands use only same net anchors and respect the strict area threshold" {
+    let z = sample_zone()
+    z.clearance = 0
+    let obs: Vec<Obstacle> = [
+        Obstacle { feature: .Keepout(rect(2000, -11000, 4000, 11000)) },
+        Obstacle { feature: .Via { center: pt(-5000, 0), diameter: 1000 }, net: 1 },
+    ]
+    assert fill(z, obs).polys.len() == 2
+    z.islands = .Always
+    let connected = fill(z, obs)
+    assert connected.polys.len() == 1
+    assert connected.contains(pt(-4000, 0))
+    assert !connected.contains(pt(5000, 0))
+    assert fill(z, []).polys.is_empty()
+    z.islands = .BelowArea
+    z.island_area_nm2 = 120000000
+    assert fill(z, obs).polys.len() == 2
+    z.island_area_nm2 += 1
+    assert fill(z, obs).polys.len() == 1
+}
+
+test "higher priority zones win independent of list order" {
+    let low = sample_zone()
+    let high = Zone { outline: rect(0, -20000, 20000, 20000), layer: 0, net: 2, priority: 5 }
+    let zones: Vec<Zone> = [move low, move high]
+    let results = fill_zones(zones, [])
+    assert results[0].contains(pt(-501, 0))
+    assert !results[0].contains(pt(-499, 0))
+    assert results[1].contains(pt(5000, 0))
+    zones.reverse()
+    let reversed = fill_zones(zones, [])
+    assert reversed[0].area2() == results[1].area2()
+    assert reversed[1].area2() == results[0].area2()
+}
+
+test "hatch gap and minimum thickness" {
+    let z = sample_zone()
+    z.hatch = .Some(Hatch { width: 1000, gap: 4000 })
+    let mesh = fill(z, [])
+    assert mesh.contains(pt(500, 2000))
+    assert mesh.contains(pt(2000, 500))
+    assert !mesh.contains(pt(2000, 2000))
+    assert mesh.area2().as_i64() == .Some(288000000)
+    z.hatch = .None
+    z.min_thickness = 2000
+    z.outline = union(z.outline, rect(10000, -500, 18000, 500))
+    let opened = fill(z, [])
+    assert opened.contains(pt(0, 0))
+    assert !opened.contains(pt(15000, 0))
+}
+
+test "straight and cubic teardrops taper to track width and stay within the run" {
+    let j = Teardrop { center: pt(0, 0), track_to: pt(12000, 0), land_diameter: 4000, track_width: 800, length: 5000 }
+    let r = teardrop(j)
+    assert r.points.len() == 4
+    assert r.area2().sign() > 0
+    assert r.points.contains(pt(7000, -400))
+    assert r.points.contains(pt(7000, 400))
+    assert r.locate(pt(2000, 0)) == .Inside
+    assert r.locate(pt(7100, 0)) == .Outside
+    let a = r.points[0]
+    let radius2 = a.x * a.x + a.y * a.y
+    assert radius2 > 3997000 && radius2 < 4003000
+    let dot = a.x * (7000 - a.x) + a.y * (-400 - a.y)
+    assert dot > -6000 && dot < 6000
+    j.taper = .Curved
+    let curve = teardrop(j)
+    assert curve.points.len() > 20
+    assert curve.area2().compare(r.area2()) < 0
+    assert curve.points.contains(pt(7000, 400))
+    j.track_to = pt(0, -4500)
+    let rotated = teardrop(j)
+    assert rotated.points.contains(pt(400, -4500))
+    assert rotated.points.contains(pt(-400, -4500))
+    assert rotated.locate(pt(0, -3000)) == .Inside
+    j.track_to = pt(1000, 0)
+    assert teardrop(j).points.is_empty()
+    j.track_to = pt(9000, 0)
+    j.track_width = 4000
+    assert teardrop(j).points.is_empty()
+}
+
+test "hatched copper retains all four spokes without refilling thermal gaps" {
+    let z = sample_zone()
+    z.connection = .Thermal
+    z.thermal_gap = 1000
+    z.spoke_width = 400
+    z.hatch = .Some(Hatch { width: 400, gap: 2400 })
+    z.islands = .Always
+    let obs: Vec<Obstacle> = [Obstacle { feature: .Land(round_pad()), net: 1 }]
+    let m = fill(z, obs)
+    assert m.polys.len() == 1
+    for p in [pt(2500, 0), pt(-2500, 0), pt(0, 2500), pt(0, -2500)] { assert m.contains(p) }
+    assert !m.contains(pt(1700, 1700))
+    assert !m.contains(pt(8000, 8000))
+}
+
+test "nm precision is translation invariant beyond the f64 exact integer range" {
+    let base = 9007199254740993i64
+    let a = rect(base, base, base + 10, base + 10)
+    let b = rect(base + 1, base - 10, base + 9, base + 20)
+    let c = intersection(a, b)
+    assert c.area2().as_i64() == .Some(160)
+    assert c.bbox() == .Some(bounds(pt(base + 1, base), pt(base + 9, base + 10)))
+    let left = std.i64.MIN + 100
+    let right = std.i64.MAX - 100
+    let crossed = intersection(rect(left, -10, right, 10), rect(-10, left, 10, right))
+    assert crossed.area2().as_i64() == .Some(800)
+}
+
+test "a cut through a concave polygon splits it into two closed components" {
+    let shape = difference(rect(0, 0, 100, 100), rect(20, 20, 80, 120))
+    let pieces = intersection(shape, rect(-10, 40, 110, 90))
+    assert pieces.polys.len() == 2
+    assert pieces.area2().as_i64() == .Some(4000)
+    assert pieces.contains(pt(10, 50))
+    assert pieces.contains(pt(90, 50))
+    assert !pieces.contains(pt(50, 50))
+}
+
+test "a thermal spoke exactly at minimum thickness stays connected" {
+    let z = Zone {
+        outline: rect(-5000000, -5000000, 5000000, 5000000),
+        layer: 0, net: 1, clearance: 200000, connection: .Thermal,
+        thermal_gap: 400000, spoke_width: 200000, min_thickness: 200000, islands: .Always,
+    }
+    let pad = Pad { shape: .Circle, width: 2000000, height: 2000000, center: pt(0, 0) }
+    let obs: Vec<Obstacle> = [Obstacle { feature: .Land(pad), net: 1 }]
+    let m = fill(z, obs)
+    assert m.polys.len() == 1
+    assert m.contains(pt(1200000, 0))
+    assert m.contains(pt(3000000, 0))
+    assert !m.contains(pt(850000, 850000))
+}
+
+test "one nm below the minimum is removed but exact width remains" {
+    let lines = union(rect(0, 0, 10000, 999), rect(0, 2000, 10000, 3000))
+    let copper = opening(lines, 1000)
+    assert !copper.contains(pt(5000, 500))
+    assert copper.contains(pt(5000, 2500))
+}

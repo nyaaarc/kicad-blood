@@ -1,0 +1,55 @@
+namespace zone
+
+@derive(Copy, Eq)
+pub enum Taper { Straight, Curved }
+
+/// A pad or via junction on the track centerline. For noncircular lands,
+/// use the diameter of an inscribed circle. Length starts at the land rim.
+@derive(Copy)
+pub struct Teardrop {
+    pub center: ZPt
+    pub track_to: ZPt
+    pub land_diameter: i64
+    pub track_width: i64
+    pub length: i64
+    pub taper: Taper = .Straight
+}
+
+priv fn bezier(a: V, b: V, c: V, d: V, t: f64) -> V {
+    let s = 1.0 - t
+    plus(plus(scale(a, s * s * s), scale(b, 3.0 * s * s * t)),
+         plus(scale(c, 3.0 * s * t * t), scale(d, t * t * t)))
+}
+
+/// Returns an empty ring when the track ends inside the land or cannot taper.
+/// The shoulders are tangent to the land. Cubic sides also meet the track
+/// tangentially. The closing chord lies inside the pad so the union overlaps.
+pub fn teardrop(j: Teardrop) -> ZRing {
+    if j.track_width <= 0 || j.track_width >= j.land_diameter || j.length <= 0 { return ZRing {} }
+    let d = displacement(j.center, j.track_to)
+    let run = length(d)
+    let radius = j.land_diameter.to_f64() * 0.5
+    if run <= radius { return ZRing {} }
+    let axis = scale(d, 1.0 / run)
+    let x = run.min(radius + j.length.to_f64())
+    let y = j.track_width.to_f64() * 0.5
+    let q = x * x + y * y
+    let tangent = (q - radius * radius).sqrt()
+    let sx = radius * (radius * x - tangent * y) / q
+    let sy = radius * (radius * y + tangent * x) / q
+    let a = vec(sx, sy)
+    let b = vec(sx + (x - sx) * 0.45, sy + (y - sy) * 0.45)
+    let c = vec(sx + (x - sx) * 0.65, y)
+    let tip = vec(x, y)
+    let steps = if j.taper == .Curved { 16u64 } else { 1u64 }
+    let r = ZRing {}
+    for side in 0..2u64 {
+        for i in 0..=steps {
+            let k = if side == 0 { i } else { steps - i }
+            let p = bezier(a, b, c, tip, k.to_f64() / steps.to_f64())
+            let local = if side == 0 { vec(p.x, -p.y) } else { p }
+            r.points.push(shift(j.center, rotate(local, axis)))
+        }
+    }
+    r.normalized(true)
+}

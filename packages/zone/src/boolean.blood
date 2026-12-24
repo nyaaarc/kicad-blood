@@ -1,0 +1,208 @@
+namespace zone
+
+@derive(Copy, Eq)
+pub enum Clip { Union, Intersection, Difference, Xor }
+
+@derive(Copy, Eq, Hash)
+priv struct Edge { a: ZPt, b: ZPt, second: bool = false }
+
+priv struct Fraction { n: Wide, d: Wide }
+
+priv fn fraction(n: Wide, d: Wide) -> Fraction {
+    if d.negative { Fraction { n: neg(n), d: neg(d) } } else { Fraction { n, d } }
+}
+
+priv fn compare_t(a: Fraction, b: Fraction) -> i64 {
+    mul(a.n, b.d).compare(mul(b.n, a.d))
+}
+
+priv fn push_ring(mut edges: Vec<Edge>, r: ZRing, second: bool) {
+    for i in 0..r.points.len() {
+        let a = r.points[i]
+        let b = r.points[(i + 1) % r.points.len()]
+        if a != b { edges.push(Edge { a, b, second }) }
+    }
+}
+
+priv fn push_polys(mut edges: Vec<Edge>, m: ZMultiPoly, second: bool) {
+    for poly in m.polys {
+        push_ring(mut edges, poly.outer.normalized(true), second)
+        for h in poly.holes { push_ring(mut edges, h.normalized(false), second) }
+    }
+}
+
+priv fn split_at(mut cuts: Vec<Fraction>, e: Edge, p: ZPt) {
+    if p != e.a && p != e.b && bounds(e.a, e.b).contains(p) {
+        if e.a.x != e.b.x { cuts.push(fraction(delta(p.x, e.a.x), delta(e.b.x, e.a.x))) }
+        else { cuts.push(fraction(delta(p.y, e.a.y), delta(e.b.y, e.a.y))) }
+    }
+}
+
+// Split at proper crossings, T-junctions and endpoints of collinear overlaps.
+priv fn split(e: Edge, all: Vec<Edge>) -> Vec<Fraction> {
+    let cuts: Vec<Fraction> = [fraction(wide(0), wide(1)), fraction(wide(1), wide(1))]
+    let box = bounds(e.a, e.b)
+    for f in all {
+        if !box.intersects(bounds(f.a, f.b)) { continue }
+        let u = orientation(e.a, e.b, f.a)
+        let v = orientation(e.a, e.b, f.b)
+        if u == 0 { split_at(mut cuts, e, f.a) }
+        if v == 0 { split_at(mut cuts, e, f.b) }
+        if u * v < 0 {
+            let a = determinant(f.a, f.b, e.a)
+            let b = determinant(f.a, f.b, e.b)
+            if a.sign() * b.sign() < 0 { cuts.push(fraction(a, sub(a, b))) }
+        }
+    }
+    cuts.sort_by { a, b => compare_t(a, b).cmp(0) }
+    cuts
+}
+
+priv fn interpolate(a: i64, b: i64, t: Fraction) -> i64 {
+    if a == b || t.n.used == 0 { return a }
+    if t.n == t.d { return b }
+    snap(add(mul(wide(a), sub(t.d, t.n)), mul(wide(b), t.n)), t.d)
+}
+
+priv fn at(e: Edge, t: Fraction) -> ZPt {
+    pt(interpolate(e.a.x, e.b.x, t), interpolate(e.a.y, e.b.y, t))
+}
+
+priv fn selected(op: Clip, a: i64, b: i64) -> bool {
+    match op {
+        .Union => a > 0 || b > 0,
+        .Intersection => a > 0 && b > 0,
+        .Difference => a > 0 && b <= 0,
+        .Xor => (a > 0) != (b > 0),
+    }
+}
+
+// Symbolic infinitesimals: test the mediant point just left and right of e.
+// Its orientation relative to f is affine in t. On a coincident line the
+// dot product gives the sign of the first-order term, even for reversed f.
+priv fn infinitesimal(value: i64, slope: i64) -> i64 {
+    if value != 0 { value } else { slope }
+}
+
+priv fn crossing(ay: i64, by: i64, side: i64) -> i64 {
+    if ay <= 0 && by > 0 && side > 0 { return 1 }
+    if ay > 0 && by <= 0 && side < 0 { return -1 }
+    0
+}
+
+priv fn sides(e: Edge, t: Fraction, edges: Vec<Edge>, op: Clip) -> i64 {
+    let l = [0i64, 0i64]
+    let r = [0i64, 0i64]
+    let box = bounds(e.a, e.b)
+    let u = sub(t.d, t.n)
+    let y = add(mul(wide(e.a.y), u), mul(wide(e.b.y), t.n))
+    let dy = delta(e.a.x, e.b.x).sign()
+    for f in edges {
+        if f.a.y == f.b.y { continue }
+        if std.num.max(f.a.x, f.b.x) < box.lo.x || std.num.max(f.a.y, f.b.y) < box.lo.y || std.num.min(f.a.y, f.b.y) > box.hi.y { continue }
+        let ay = mul(wide(f.a.y), t.d).compare(y)
+        let by = mul(wide(f.b.y), t.d).compare(y)
+        if ay * by > 0 { continue }
+        let s = add(mul(determinant(f.a, f.b, e.a), u), mul(determinant(f.a, f.b, e.b), t.n)).sign()
+        let dot = if s == 0 {
+            add(mul(delta(f.b.x, f.a.x), delta(e.b.x, e.a.x)), mul(delta(f.b.y, f.a.y), delta(e.b.y, e.a.y))).sign()
+        } else { 0 }
+        let j = if f.second { 1u64 } else { 0u64 }
+        l[j] += crossing(infinitesimal(ay, dy), infinitesimal(by, dy), infinitesimal(s, dot))
+        r[j] += crossing(infinitesimal(ay, -dy), infinitesimal(by, -dy), infinitesimal(s, -dot))
+    }
+    let left = selected(op, l[0], l[1])
+    let right = selected(op, r[0], r[1])
+    if left == right { 0 } else if left { 1 } else { -1 }
+}
+
+priv fn boundary(edges: Vec<Edge>, op: Clip) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let seen = Set.new<Edge>()
+    for e in edges {
+        let cuts = split(e, edges)
+        let a = e.a
+        for i in 1..cuts.len() {
+            let x = cuts[i - 1]
+            let y = cuts[i]
+            if compare_t(x, y) == 0 { continue }
+            let b = at(e, y)
+            if a != b {
+                let mid = fraction(add(x.n, y.n), add(x.d, y.d))
+                let side = sides(e, mid, edges, op)
+                if side != 0 {
+                    let seg = if side > 0 { Edge { a, b } } else { Edge { a: b, b: a } }
+                    if seen.insert(seg) { out.push(seg) }
+                }
+            }
+            a = b
+        }
+    }
+    out
+}
+
+// Choose the outgoing half-edge immediately clockwise from the reverse
+// incoming direction. This separates components touching at one vertex.
+priv fn turns_first(incoming: Edge, a: Edge, b: Edge) -> bool {
+    let u = orientation(incoming.a, incoming.b, a.b)
+    let v = orientation(incoming.a, incoming.b, b.b)
+    if u != v { return u > v }
+    orientation(a.a, a.b, b.b) < 0
+}
+
+priv fn stitch(edges: Vec<Edge>) -> ZMultiPoly {
+    let taken = [false for _ in edges]
+    let head = Map.new<ZPt, u64>()
+    let next: Vec<u64> = []
+    for i in 0..edges.len() {
+        next.push(head.lookup(edges[i].a) ?? edges.len())
+        head.insert(edges[i].a, i)
+    }
+    let result = ZMultiPoly {}
+    let holes: Vec<ZRing> = []
+    for start in 0..edges.len() {
+        if taken[start] { continue }
+        let path = ZRing {}
+        let i = start
+        while i < edges.len() {
+            taken[i] = true
+            let e = edges[i]
+            path.points.push(e.a)
+            if e.b == edges[start].a {
+                let ring = path.simplify()
+                let sign = ring.area2().sign()
+                if sign > 0 { result.polys.push(ZPolyWithHoles { outer: move ring }) }
+                else if sign < 0 { holes.push(move ring) }
+                break
+            }
+            i = edges.len()
+            let j = head.lookup(e.b) ?? edges.len()
+            while j < edges.len() {
+                if !taken[j] && (i == edges.len() || turns_first(e, edges[j], edges[i])) { i = j }
+                j = next[j]
+            }
+        }
+    }
+    for hole in move holes {
+        let owner = result.polys.len()
+        for i in 0..result.polys.len() {
+            let outer = result.polys[i].outer
+            if outer.locate(hole.points[0]) != .Outside && (owner == result.polys.len() || outer.area2().compare(result.polys[owner].outer.area2()) < 0) {
+                owner = i
+            }
+        }
+        if owner < result.polys.len() { result.polys[owner].holes.push(move hole) }
+    }
+    result
+}
+
+pub fn boolean(a: ZMultiPoly, b: ZMultiPoly, op: Clip) -> ZMultiPoly {
+    let edges: Vec<Edge> = []
+    push_polys(mut edges, a, false)
+    push_polys(mut edges, b, true)
+    stitch(boundary(edges, op))
+}
+
+pub fn union(a: ZMultiPoly, b: ZMultiPoly) -> ZMultiPoly { boolean(a, b, .Union) }
+pub fn intersection(a: ZMultiPoly, b: ZMultiPoly) -> ZMultiPoly { boolean(a, b, .Intersection) }
+pub fn difference(a: ZMultiPoly, b: ZMultiPoly) -> ZMultiPoly { boolean(a, b, .Difference) }

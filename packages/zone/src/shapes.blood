@@ -1,0 +1,151 @@
+namespace zone
+
+@derive(Copy, Eq)
+pub enum Join { Miter, Bevel, Round }
+
+@derive(Copy, Eq)
+pub enum PadShape { Circle, Rect, Oval, RoundRect { radius: i64 } }
+
+@derive(Copy)
+pub struct Pad {
+    pub center: ZPt
+    pub width: i64
+    pub height: i64
+    pub shape: PadShape
+    pub degrees: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct V { x: f64, y: f64 }
+
+priv fn vec(x: f64, y: f64) -> V { V { x, y } }
+priv fn scale(v: V, s: f64) -> V { vec(v.x * s, v.y * s) }
+priv fn plus(a: V, b: V) -> V { vec(a.x + b.x, a.y + b.y) }
+priv fn polar(theta: f64) -> V { vec(theta.cos(), theta.sin()) }
+priv fn rotate(p: V, axis: V) -> V { vec(p.x * axis.x - p.y * axis.y, p.x * axis.y + p.y * axis.x) }
+priv fn length(p: V) -> f64 { (p.x * p.x + p.y * p.y).sqrt() }
+priv fn displacement(a: ZPt, b: ZPt) -> V {
+    vec(delta_float(b.x, a.x), delta_float(b.y, a.y))
+}
+
+priv fn delta_float(a: i64, b: i64) -> f64 {
+    if (a >= 0) == (b >= 0) { (a - b).to_f64() } else { a.to_f64() - b.to_f64() }
+}
+
+priv fn shift(p: ZPt, v: V) -> ZPt {
+    pt(p.x + v.x.round().to_i64(), p.y + v.y.round().to_i64())
+}
+
+
+// Tangent chords enclose the curved clearance. Endpoints stay on the
+// exact axis extents. Maximum angular step is 7.5 degrees.
+priv fn arc(mut ring: ZRing, origin: ZPt, center: V, radius: f64, start: f64, sweep: f64) {
+    if radius <= 0.0 {
+        ring.points.push(shift(origin, center))
+        return
+    }
+    let count = std.num.max(1u64, (sweep.abs() * 24.0 / std.f64.PI).ceil().to_u64())
+    let step = sweep / count.to_f64()
+    let r = radius / (step * 0.5).cos()
+    ring.points.push(shift(origin, plus(center, scale(polar(start), radius))))
+    for i in 0..count {
+        let angle = start + (i.to_f64() + 0.5) * step
+        ring.points.push(shift(origin, plus(center, scale(polar(angle), r))))
+    }
+    ring.points.push(shift(origin, plus(center, scale(polar(start + sweep), radius))))
+}
+
+priv fn rounded(origin: ZPt, center: V, hx: f64, hy: f64, radius: f64, theta: f64) -> ZMultiPoly {
+    if hx <= 0.0 || hy <= 0.0 { return ZMultiPoly {} }
+    let ring = ZRing {}
+    let x = hx - radius
+    let y = hy - radius
+    let axis = polar(theta)
+    let corners = [vec(x, y), vec(-x, y), vec(-x, -y), vec(x, -y)]
+    for i in 0..4u64 {
+        let c = plus(center, rotate(corners[i], axis))
+        arc(mut ring, origin, c, radius, theta + i.to_f64() * std.f64.HALF_PI, std.f64.HALF_PI)
+    }
+    polygon(ring)
+}
+
+/// Circle diameter uses width. Oval ends and roundrect corners grow by gap.
+pub fn pad_clearance(p: Pad, gap: i64) -> ZMultiPoly {
+    let x = p.width.to_f64() * 0.5
+    let y = if p.shape == .Circle { x } else { p.height.to_f64() * 0.5 }
+    if x <= 0.0 || y <= 0.0 { return ZMultiPoly {} }
+    let limit = x.min(y)
+    let r = match p.shape {
+        .Circle | .Oval => limit,
+        .Rect => 0.0,
+        .RoundRect(radius) => radius.to_f64().clamp(0.0, limit),
+    }
+    let extra = std.num.max(0, gap).to_f64()
+    rounded(p.center, vec(0.0, 0.0), x + extra, y + extra, r + extra, p.degrees * std.f64.PI / 180.0)
+}
+
+pub fn via_clearance(center: ZPt, diameter: i64, gap: i64) -> ZMultiPoly {
+    pad_clearance(Pad { center, width: diameter, height: diameter, shape: .Circle }, gap)
+}
+
+pub fn track_clearance(a: ZPt, b: ZPt, width: i64, gap: i64) -> ZMultiPoly {
+    if a == b { return via_clearance(a, width, gap) }
+    let d = displacement(a, b)
+    let r = width.to_f64() * 0.5 + std.num.max(0, gap).to_f64()
+    rounded(a, scale(d, 0.5), length(d) * 0.5 + r, r, r, d.y.atan2(d.x))
+}
+
+priv fn normal(a: ZPt, b: ZPt) -> V {
+    let d = displacement(a, b)
+    scale(vec(d.y, -d.x), 1.0 / length(d))
+}
+
+// Keep inward corners as two overlapping strips. Their reversed loops
+// disappear under positive winding, including whole collapsed necks/holes.
+priv fn parallel_ring(mut edges: Vec<Edge>, ring: ZRing, amount: i64, join: Join) {
+    let n = ring.points.len()
+    if n < 3 { return }
+    let result = ZRing {}
+    let distance = amount.to_f64()
+    for i in 0..n {
+        let a = ring.points[(i + n - 1) % n]
+        let b = ring.points[i]
+        let c = ring.points[(i + 1) % n]
+        let u = normal(a, b)
+        let v = normal(b, c)
+        let turn = orientation(a, b, c)
+        let first = scale(u, distance)
+        let last = scale(v, distance)
+        let dot = u.x * v.x + u.y * v.y
+        if (turn > 0) != (amount > 0) {
+            result.points.push(shift(b, first))
+            result.points.push(b)
+            result.points.push(shift(b, last))
+        } else if join == .Round {
+            let sweep = (u.x * v.y - u.y * v.x).atan2(dot)
+            arc(mut result, b, vec(0.0, 0.0), distance.abs(), first.y.atan2(first.x), sweep)
+        } else if join == .Miter && 1.0 + dot >= 0.03125 {
+            // Miter limit of eight radii, then fall back to bevel.
+            result.points.push(shift(b, scale(plus(u, v), distance / (1.0 + dot))))
+        } else {
+            result.points.push(shift(b, first))
+            result.points.push(shift(b, last))
+        }
+    }
+    push_ring(mut edges, result, false)
+}
+
+/// Positive distances expand copper and shrink holes. Negative distances erode.
+pub fn offset(m: ZMultiPoly, amount: i64, join: Join) -> ZMultiPoly {
+    if amount == 0 { return union(m, ZMultiPoly {}) }
+    let edges: Vec<Edge> = []
+    for p in m.polys {
+        parallel_ring(mut edges, p.outer.normalized(true), amount, join)
+        for hole in p.holes { parallel_ring(mut edges, hole.normalized(false), amount, join) }
+    }
+    stitch(boundary(edges, .Union))
+}
+
+pub fn board_inset(board: ZMultiPoly, gap: i64) -> ZMultiPoly {
+    offset(board, -std.num.max(0, gap), .Round)
+}

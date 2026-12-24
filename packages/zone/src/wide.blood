@@ -1,0 +1,119 @@
+namespace zone
+
+// Signed magnitude in base 2^32. The widest intermediate compares two
+// fractions of 129-bit determinants. Ten limbs leave 62 bits to spare.
+@derive(Copy, Eq)
+pub struct Wide {
+    priv negative: bool = false
+    priv used: u64 = 0
+    priv limb: [u32; 10] = [0; 10]
+}
+
+pub fn wide(x: i64) -> Wide {
+    let a = if x < 0 { (-(x + 1)).to_u64() + 1 } else { x.to_u64() }
+    let w = Wide { negative: x < 0 }
+    w.limb[0] = a.to_u32()
+    w.limb[1] = (a >> 32).to_u32()
+    w.used = if w.limb[1] != 0 { 2 } else if a != 0 { 1 } else { 0 }
+    w
+}
+
+pub fn Wide.sign(w: Wide) -> i64 {
+    if w.used == 0 { 0 } else if w.negative { -1 } else { 1 }
+}
+
+pub fn Wide.as_i64(w: Wide) -> Option<i64> {
+    if w.used > 2 { return .None }
+    let n = (w.limb[1].to_u64() << 32) + w.limb[0].to_u64()
+    if w.negative && n == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+    if n > 9223372036854775807u64 { return .None }
+    if w.negative { .Some(-n.to_i64()) } else { .Some(n.to_i64()) }
+}
+
+priv fn magnitude_cmp(a: Wide, b: Wide) -> i64 {
+    if a.used != b.used { return if a.used < b.used { -1 } else { 1 } }
+    let i = a.used
+    while i > 0 {
+        i -= 1
+        if a.limb[i] != b.limb[i] { return if a.limb[i] < b.limb[i] { -1 } else { 1 } }
+    }
+    0
+}
+
+pub fn Wide.compare(a: Wide, b: Wide) -> i64 {
+    if a.negative != b.negative { return if a.negative { -1 } else { 1 } }
+    if a.negative { magnitude_cmp(b, a) } else { magnitude_cmp(a, b) }
+}
+
+priv fn neg(a: Wide) -> Wide { Wide { negative: !a.negative && a.used > 0, ..a } }
+
+priv fn add(a: Wide, b: Wide) -> Wide {
+    if a.used == 0 { return b }
+    if b.used == 0 { return a }
+    if magnitude_cmp(a, b) < 0 { return add(b, a) }
+    let w = Wide { negative: a.negative }
+    let carry = 0i64
+    for i in 0..a.used {
+        let d = b.limb[i].to_i64()
+        let n = a.limb[i].to_i64() + carry + (if a.negative == b.negative { d } else { -d })
+        w.limb[i] = n.to_u32()
+        carry = if n < 0 { -1 } else { n >> 32 }
+        if w.limb[i] != 0 { w.used = i + 1 }
+    }
+    if carry > 0 {
+        w.limb[a.used] = 1
+        w.used = a.used + 1
+    }
+    if w.used == 0 { w.negative = false }
+    w
+}
+
+priv fn sub(a: Wide, b: Wide) -> Wide { add(a, neg(b)) }
+
+priv fn mul(a: Wide, b: Wide) -> Wide {
+    if a.used == 0 || b.used == 0 { return Wide {} }
+    let w = Wide { negative: a.negative != b.negative }
+    for i in 0..a.used {
+        let carry = 0u64
+        for j in 0..b.used {
+            let n = a.limb[i].to_u64() * b.limb[j].to_u64() + carry + w.limb[i + j].to_u64()
+            w.limb[i + j] = n.to_u32()
+            carry = n >> 32
+        }
+        w.limb[i + b.used] = carry.to_u32()
+    }
+    w.used = a.used + b.used
+    if w.limb[w.used - 1] == 0 { w.used -= 1 }
+    w
+}
+
+priv fn delta(a: i64, b: i64) -> Wide { sub(wide(a), wide(b)) }
+
+// Integer division rounded to the nearest nm, ties away from zero. The
+// input is a convex interpolation of i64 coordinates with positive divisor.
+priv fn snap(num: Wide, den: Wide) -> i64 {
+    if num.used == 0 { return 0 }
+    let n = Wide { negative: false, ..num }
+    if n.used <= 2 && den.used <= 2 {
+        let x = (n.limb[1].to_u64() << 32) + n.limb[0].to_u64()
+        let d = (den.limb[1].to_u64() << 32) + den.limb[0].to_u64()
+        let rounded = x / d
+        let r = x % d
+        if r >= d - r { rounded += 1 }
+        if num.negative && rounded == 9223372036854775808u64 { return std.i64.MIN }
+        return if num.negative { -rounded.to_i64() } else { rounded.to_i64() }
+    }
+    let q = 0u64
+    let bits = 64u64
+    while bits > 0 {
+        bits -= 1
+        let candidate = q + (1u64 << bits)
+        if candidate <= 9223372036854775807u64 && magnitude_cmp(mul(wide(candidate.to_i64()), den), n) <= 0 {
+            q = candidate
+        }
+    }
+    let rem = sub(n, mul(wide(q.to_i64()), den))
+    if magnitude_cmp(add(rem, rem), den) >= 0 { q += 1 }
+    if num.negative && q == 9223372036854775808u64 { return std.i64.MIN }
+    if num.negative { -q.to_i64() } else { q.to_i64() }
+}
