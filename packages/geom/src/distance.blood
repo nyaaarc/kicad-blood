@@ -1,0 +1,64 @@
+namespace geom
+
+/// Nonnegative rational nm². Denominator is positive, fraction may be unreduced.
+pub struct Dist2 { priv num: Wide, priv den: Wide }
+
+pub fn Dist2.compare_to(a: Dist2, b: Dist2) -> i64 {
+    compare(times(a.num, b.den), times(b.num, a.den))
+}
+
+/// Exact comparison with a small rational, useful for reporting and tests.
+pub fn Dist2.equals_ratio(d: Dist2, numerator: u64, denominator: u64) -> bool {
+    denominator != 0 && compare(times(d.num, wide(denominator)), times(d.den, wide(numerator))) == 0
+}
+
+/// Equality is legal at the minimum clearance.
+pub fn Dist2.meets_clearance(d: Dist2, nm: u64) -> bool {
+    let w = wide(nm)
+    compare(d.num, times(d.den, times(w, w))) >= 0
+}
+
+fn nearer(move a: Dist2, move b: Dist2) -> Dist2 {
+    if a.compare_to(b) <= 0 { move a } else { move b }
+}
+
+fn cross(a: Pt, b: Pt, p: Pt) -> Signed {
+    combine(product(diff(b.x, a.x), diff(p.y, a.y)),
+            product(diff(b.y, a.y), diff(p.x, a.x)), true)
+}
+
+fn projects_beyond_start(a: Pt, b: Pt, p: Pt) -> bool {
+    let dot = combine(product(diff(b.x, a.x), diff(p.x, a.x)),
+                      product(diff(b.y, a.y), diff(p.y, a.y)), false)
+    !dot.neg && dot.mag.used != 0
+}
+
+pub fn distance2(a: Pt, b: Pt) -> Dist2 {
+    let x = diff(a.x, b.x)
+    let y = diff(a.y, b.y)
+    Dist2 { num: plus(times(x.mag, x.mag), times(y.mag, y.mag)), den: wide(1) }
+}
+
+pub fn point_segment_distance2(p: Pt, s: Seg) -> Dist2 {
+    if !projects_beyond_start(s.a, s.b, p) { return distance2(p, s.a) }
+    if !projects_beyond_start(s.b, s.a, p) { return distance2(p, s.b) }
+    let area = cross(s.a, s.b, p)
+    Dist2 { num: times(area.mag, area.mag), den: distance2(s.a, s.b).num }
+}
+
+fn straddles(line: Seg, s: Seg) -> bool {
+    let a = cross(line.a, line.b, s.a)
+    let b = cross(line.a, line.b, s.b)
+    a.mag.used == 0 || b.mag.used == 0 || a.neg != b.neg
+}
+
+pub fn Seg.intersects(a: Seg, b: Seg) -> bool {
+    a.bounds().intersects(b.bounds()) && straddles(a, b) && straddles(b, a)
+}
+
+pub fn segment_distance2(a: Seg, b: Seg) -> Dist2 {
+    if a.intersects(b) { return Dist2 { num: wide(0), den: wide(1) } }
+    let from_a = nearer(point_segment_distance2(a.a, b), point_segment_distance2(a.b, b))
+    let from_b = nearer(point_segment_distance2(b.a, a), point_segment_distance2(b.b, a))
+    nearer(move from_a, move from_b)
+}

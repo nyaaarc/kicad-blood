@@ -65,3 +65,31 @@ pub fn parse_mm(s: str) -> i64 fails { std.Malformed, std.Overflow } {
     if value == 9223372036854775808u64 { return std.i64.MIN }
     if negative { -value.to_i64() } else { value.to_i64() }
 }
+
+/// Approximate input only. Round ties away from zero and reject nonfinite
+/// or out-of-range results. File readers should use parse_mm instead.
+pub fn mm_to_nm(mm: f64) -> i64 fails { std.Overflow } {
+    let n = mm * 1000000.0
+    if !(n >= -9223372036854775808.0 && n < 9223372036854775808.0) { fail std.Overflow {} }
+    let whole = n.to_i64()
+    let fraction = n - whole.to_f64()
+    if fraction >= 0.5 { return whole + 1 }
+    if fraction <= -0.5 { return whole - 1 }
+    whole
+}
+
+/// Lossless fixed-point rendering, including i64.MIN.
+pub fn format_mm(nm: i64) -> str {
+    let value = if nm < 0 { 0u64.wrapping_sub(nm.to_u64()) } else { nm.to_u64() }
+    let result = if nm < 0 { "-" } else { "" }
+    std.text.push_u64(mut result, value / 1000000)
+    let fraction = value % 1000000
+    if fraction != 0 { result.push(".") }
+    let divisor = 100000u64
+    while fraction != 0 {
+        std.text.push_u64(mut result, fraction / divisor)
+        fraction %= divisor
+        divisor /= 10
+    }
+    result
+}

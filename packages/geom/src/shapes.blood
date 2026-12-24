@@ -1,0 +1,109 @@
+namespace geom
+
+@derive(Copy, Eq)
+pub struct Pt { x: i64, y: i64 }
+@derive(Copy, Eq)
+pub struct Vec2 { x: i64, y: i64 }
+@derive(Copy, Eq)
+pub struct Seg { a: Pt, b: Pt }
+@derive(Copy, Eq)
+pub struct Arc { start: Pt, mid: Pt, end: Pt }
+@derive(Copy, Eq)
+pub struct Circle { center: Pt, radius: i64 }
+@derive(Copy, Eq)
+pub struct Rect { a: Pt, b: Pt }
+@derive(Copy, Eq)
+pub struct BBox { min: Pt, max: Pt }
+pub struct Poly { vertices: Vec<Pt> }
+
+pub fn BBox.new(a: Pt, b: Pt) -> BBox {
+    BBox {
+        min: Pt { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y) },
+        max: Pt { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y) },
+    }
+}
+
+pub fn BBox.contains(b: BBox, p: Pt) -> bool {
+    b.min.x <= p.x && p.x <= b.max.x && b.min.y <= p.y && p.y <= b.max.y
+}
+
+/// Closed boxes include touching edges and corners.
+pub fn BBox.intersects(a: BBox, b: BBox) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+}
+
+pub fn BBox.intersection(a: BBox, b: BBox) -> Option<BBox> {
+    if !a.intersects(b) { return .None }
+    .Some(BBox {
+        min: Pt { x: std.num.max(a.min.x, b.min.x), y: std.num.max(a.min.y, b.min.y) },
+        max: Pt { x: std.num.min(a.max.x, b.max.x), y: std.num.min(a.max.y, b.max.y) },
+    })
+}
+
+pub fn Seg.bounds(s: Seg) -> BBox { BBox.new(s.a, s.b) }
+pub fn Rect.bounds(r: Rect) -> BBox { BBox.new(r.a, r.b) }
+
+pub fn Poly.bounds(p: Poly) -> Option<BBox> {
+    if p.vertices.is_empty() { return .None }
+    let box = BBox.new(p.vertices[0], p.vertices[0])
+    for v in p.vertices {
+        box.min = BBox.new(box.min, v).min
+        box.max = BBox.new(box.max, v).max
+    }
+    .Some(box)
+}
+
+/// Reflect about the X axis, then rotate in positive quarter turns about
+/// the origin, then translate. All three steps preserve the nm lattice.
+@derive(Copy)
+pub struct Transform {
+    mirror_x: bool = false
+    turns: u8 = 0
+    offset: Vec2 = Vec2 { x: 0, y: 0 }
+}
+
+fn axis(base: i64, x: i64, negative: bool) -> i64 fails { std.Overflow } {
+    if negative { base.checked_sub(x)? } else { base.checked_add(x)? }
+}
+
+pub fn Transform.apply(t: Transform, p: Pt) -> Pt fails { std.Overflow } {
+    let q = t.turns % 4
+    let swap = q == 1 || q == 3
+    let x = if swap { p.y } else { p.x }
+    let y = if swap { p.x } else { p.y }
+    Pt {
+        x: axis(t.offset.x, x, (q == 1 || q == 2) != (swap && t.mirror_x))?,
+        y: axis(t.offset.y, y, (q >= 2) != (!swap && t.mirror_x))?,
+    }
+}
+
+pub fn Transform.vector(t: Transform, v: Vec2) -> Vec2 fails { std.Overflow } {
+    let p = Transform { turns: t.turns, mirror_x: t.mirror_x }.apply(Pt { x: v.x, y: v.y })?
+    Vec2 { x: p.x, y: p.y }
+}
+
+pub fn Seg.transform(s: Seg, t: Transform) -> Seg fails { std.Overflow } {
+    Seg { a: t.apply(s.a)?, b: t.apply(s.b)? }
+}
+
+pub fn Arc.transform(a: Arc, t: Transform) -> Arc fails { std.Overflow } {
+    Arc { start: t.apply(a.start)?, mid: t.apply(a.mid)?, end: t.apply(a.end)? }
+}
+
+pub fn Rect.transform(r: Rect, t: Transform) -> Rect fails { std.Overflow } {
+    Rect { a: t.apply(r.a)?, b: t.apply(r.b)? }
+}
+
+pub fn BBox.transform(b: BBox, t: Transform) -> BBox fails { std.Overflow } {
+    BBox.new(t.apply(b.min)?, t.apply(b.max)?)
+}
+
+pub fn Circle.transform(c: Circle, t: Transform) -> Circle fails { std.Overflow } {
+    Circle { center: t.apply(c.center)?, radius: c.radius }
+}
+
+pub fn Poly.transform(p: Poly, t: Transform) -> Poly fails { std.Overflow } {
+    let vertices = Vec.with_capacity<Pt>(p.vertices.len())
+    for v in p.vertices { vertices.push(t.apply(v)?) }
+    Poly { vertices: move vertices }
+}
