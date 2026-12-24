@@ -1,0 +1,244 @@
+namespace gui
+
+fn board() -> Editor {
+    let scene = Scene {}
+    scene.items.push(Item { kind: .Footprint, a: pt(0,0), width: 6000000, height: 4000000,
+                            reference: "R12", value: "4k7", group: 1 })
+    scene.items.push(Item { kind: .Pad, a: pt(1000000,0), width: 1000000, height: 1000000,
+                            shape: .Circle, group: 1, net: "GND" })
+    scene.items.push(Item { kind: .Track, a: pt(1000000,0), b: pt(7000000,0), net: "GND" })
+    scene.items.push(Item { kind: .Via, a: pt(7000000,0), width: 1000000, drill: 500000, net: "GND" })
+    scene.items.push(Item { kind: .Wire, layer: SCHEMATIC, a: pt(0,5000000), b: pt(5000000,5000000), net: "VCC" })
+    scene.items.push(Item { kind: .Symbol, layer: SCHEMATIC, a: pt(0,8000000), width: 2000000,
+                            height: 2000000, reference: "U2", value: "LDO" })
+    let e = Editor.new(move scene, 2)
+    e.camera = camera()
+    move e
+}
+
+test "nearest geometry gives pads and vias precedence over traces and bodies" {
+    let e = board()
+    assert e.hit_test(pt(0,0)) == .Some(0)
+    assert e.hit_test(pt(1000000,0)) == .Some(1)
+    assert e.hit_test(pt(5100000,20000)) == .Some(2)
+    assert e.hit_test(pt(7000000,0)) == .Some(3)
+    assert e.hit_test(pt(3000000,5000000)) == .Some(4)
+    assert e.hit_test(pt(0,8000000)) == .Some(5)
+    assert e.hit_test(pt(9000000,9000000)).is_none()
+    e.input(.Toggle(FRONT))
+    assert e.hit_test(pt(1000000,0)).is_none()
+    let f = GuiFrame {}
+    e.render(mut f)
+    assert f.batches.len() == 2 && f.batches[0].item == 5
+    e.input(.Toggle(SCHEMATIC))
+    e.render(mut f)
+    assert f.triangles.is_empty()
+}
+
+test "pick rotated rounded pads, arc and concave pour by actual shape" {
+    let p = Item { kind: .Pad, a: pt(0,0), width: 4000000, height: 2000000, shape: .Oval, degrees: 90.0 }
+    assert gap_to(p, pt(0,1800000)) == 0.0 && gap_to(p, pt(1800000,0)) > 700000.0
+    assert gap_to(p, pt(900000,1900000)) > 0.0
+    let arc = Item { kind: .Arc, a: pt(-1000000,0), mid: pt(0,1000000), b: pt(1000000,0) }
+    assert gap_to(arc, pt(0,1000000)) == 0.0
+    assert gap_to(arc, pt(0,-1000000)) > 1000000.0
+    let pour = Item { kind: .Zone, a: pt(0,0),
+        polygon: [pt(0,0), pt(30,0), pt(30,10), pt(10,10), pt(10,30), pt(0,30)] }
+    assert gap_to(pour, pt(5,25)) == 0.0 && close(gap_to(pour, pt(20,20)), 10.0)
+}
+
+test "layer panel maps all inner layers, toggles and flips" {
+    let e = Editor.new(Scene {}, 30)
+    assert e.layers.rows.len() == 42 && e.layers.rows[30].name() == "In30.Cu"
+    assert e.layers.rows[31].name() == "B.Cu"
+    for i in 0u64..42 {
+        e.input(.Toggle(i))
+        assert !e.layers.visible(i)
+        e.input(.Toggle(i))
+        assert e.layers.visible(i)
+    }
+    e.input(.Activate(25))
+    assert e.layers.active == 25
+    e.input(.Press(.Flip))
+    assert e.camera.flipped
+    let two = board()
+    two.input(.Activate(3))
+    assert two.layers.active == FRONT
+}
+
+test "selection inspector drag preview group commit and command history" {
+    let e = board()
+    e.input(.Down(px(410.0, 300.0)))
+    assert e.selected == .Some(1)
+    let .Some(info) = e.inspector() else { assert false
+        return
+    }
+    assert info.net == "GND"
+    e.input(.Motion(px(430.0, 311.0)))
+    assert e.scene.items[1].a == pt(1000000,0)
+    let f = GuiFrame {}
+    e.render(mut f)
+    assert f.batches[0].item == 0
+    assert close(at(f, f.triangles[0].a).x, 450.0)
+    assert close(at(f, f.triangles[0].c).x, 390.0)
+    e.input(.Up(px(430.0, 311.0)))
+    assert e.scene.items[0].a == pt(2000000,1000000)
+    assert e.scene.items[1].a == pt(3000000,1000000)
+    assert e.scene.items[2].a == pt(1000000,0)
+    assert e.undo() && !e.undo()
+    assert e.scene.items[0].a == pt(0,0) && e.scene.items[1].a == pt(1000000,0)
+    assert e.redo() && !e.redo()
+    assert e.scene.items[1].a == pt(3000000,1000000)
+    e.input(.Choose(.Move))
+    e.input(.Down(px(400.0, 380.0)))
+    e.input(.Motion(px(410.0, 380.0)))
+    e.input(.Press(.Escape))
+    e.input(.Up(px(410.0, 380.0)))
+    assert e.scene.items[5].a == pt(0,8000000)
+    assert e.undo()
+    e.input(.Choose(.Move))
+    e.input(.Down(px(400.0, 380.0)))
+    e.input(.Up(px(420.0, 380.0)))
+    assert e.scene.items[5].a == pt(2000000,8000000) && !e.redo()
+}
+
+test "routing postures and via change are atomic with undo redo" {
+    let e = board()
+    e.input(.Choose(.Route))
+    e.input(.Down(px(410.0, 300.0)))
+    e.input(.Motion(px(450.0, 320.0)))
+    assert e.route_net == "GND" && e.route_start == .Some(pt(1000000,0))
+    assert e.route_preview()[0].b == pt(3000000,0)
+    e.input(.Press(.Posture))
+    assert e.route_preview()[0].b == pt(3000000,2000000)
+    e.input(.Press(.Posture))
+    assert e.route_preview()[0].b == pt(5000000,0)
+    e.input(.Press(.Posture))
+    assert e.posture == .StraightFirst
+    let f = GuiFrame {}
+    e.render(mut f)
+    assert f.batches.len() == 8 && f.batches[7].item == NO_ITEM
+    e.input(.Press(.V))
+    assert e.scene.items.len() == 9 && e.layers.active == BACK
+    assert e.scene.items[8].kind == .Via && e.scene.items[8].net == "GND"
+    assert e.scene.items[8].a == pt(5000000,2000000) && e.scene.items[8].drill == 300000
+    e.input(.Down(px(450.0, 350.0)))
+    assert e.scene.items.len() == 10 && e.scene.items[9].layer == BACK
+    e.input(.Activate(1))
+    assert e.scene.items.len() == 11 && e.scene.items[10].kind == .Via && e.layers.active == 1
+    e.input(.Press(.CtrlZ))
+    assert e.layers.active == BACK && e.scene.items.len() == 10
+    assert e.undo() && e.undo()
+    assert e.scene.items.len() == 6 && e.layers.active == FRONT
+    e.input(.Press(.CtrlY))
+    assert e.scene.items.len() == 9 && e.layers.active == BACK
+    assert e.scene.items[6].b == e.scene.items[7].a
+    assert e.scene.items[7].b == e.scene.items[8].a
+}
+
+test "measurement live endpoint, lock and restart" {
+    let e = board()
+    e.input(.Choose(.Measure))
+    e.input(.Down(px(400.0, 300.0)))
+    e.input(.Motion(px(430.0, 340.0)))
+    if e.ruler is .Some(r) {
+        assert close(r.mm(), 5.0) && close(r.degrees(), 53.130102) && !r.complete
+    } else { assert false }
+    e.input(.Down(px(430.0, 340.0)))
+    e.input(.Motion(px(500.0, 300.0)))
+    if e.ruler is .Some(r) { assert close(r.mm(), 5.0) && r.complete } else { assert false }
+    e.input(.Down(px(500.0, 300.0)))
+    if e.ruler is .Some(r) { assert close(r.mm(), 0.0) && !r.complete } else { assert false }
+    e.input(.Press(.Escape))
+    assert e.tool == .Select && e.ruler.is_none()
+}
+
+test "highlight dims unrelated nets in emitted vertices and clears on blank click" {
+    let e = board()
+    e.input(.Choose(.Highlight))
+    e.input(.Down(px(410.0, 300.0)))
+    assert e.highlighted == "GND"
+    let f = GuiFrame {}
+    e.render(mut f)
+    let checked = 0u64
+    for batch in f.batches {
+        let color = f.vertices[f.triangles[batch.first].a.to_u64()].rgba
+        if batch.item == 2 { assert color == 0xffce54ff
+            checked += 1
+        }
+        if batch.item == 4 { assert color == dim(0x63caaaff)
+            checked += 1
+        }
+    }
+    assert checked == 2
+    e.input(.Down(px(750.0, 530.0)))
+    assert e.highlighted.is_empty()
+}
+
+test "search and violation navigator retain source information" {
+    let e = board()
+    e.input(.Press(.CtrlF))
+    assert e.searching
+    e.input(.Query("r12"))
+    assert e.scene.search(e.query)[0] == 0
+    assert e.find("4K7")[0] == 0 && e.find("gnd").len() == 3
+    assert e.find("no such item").is_empty()
+    e.input(.Toggle(SCHEMATIC))
+    e.input(.Focus(5))
+    assert e.selected == .Some(5) && e.camera.center == pt(0,8000000) && e.layers.visible(SCHEMATIC)
+    e.scene.violations.push(Violation { kind: .Drc, at: pt(200,400), message: "Clearance" })
+    e.scene.violations.push(Violation { kind: .Erc, at: pt(100,500), message: "Unconnected pin" })
+    e.input(.Toggle(MARKERS))
+    e.input(.Press(.NextViolation))
+    assert e.camera.center == pt(200,400) && e.layers.visible(MARKERS)
+    e.input(.Press(.PreviousViolation))
+    assert e.camera.center == pt(100,500) && e.violation == .Some(1)
+    assert !e.jump(20)
+    let f = GuiFrame {}
+    e.render(mut f)
+    assert f.batches[f.batches.len() - 1].layer == MARKERS
+}
+
+test "routing follows off-grid pad centers and refuses invalid via dimensions" {
+    let e = board()
+    e.scene.items.push(Item { kind: .Pad, layer: BACK, a: pt(-1250000,-1250000), net: "CLK" })
+    e.scene.items.push(Item { kind: .Pad, layer: BACK, a: pt(-7125000,-3500000), net: "CLK" })
+    e.input(.Choose(.Route))
+    e.input(.Down(px(387.5, 287.5)))
+    assert e.layers.active == BACK && e.route_start == .Some(pt(-1250000,-1250000))
+    e.input(.Motion(px(329.0, 265.0)))
+    let preview = e.route_preview()
+    assert preview.len() == 2 && preview[1].b == pt(-7125000,-3500000)
+    e.via_drill = e.via_diameter
+    e.input(.Press(.V))
+    assert e.scene.items.len() == 8 && e.layers.active == BACK
+    e.input(.Down(px(329.0, 265.0)))
+    assert e.scene.items[9].b == preview[1].b && e.scene.items[9].net == "CLK"
+}
+
+test "overflow cancels a grouped move without partial edits" {
+    let e = board()
+    e.scene.items.push(Item { kind: .Silk, layer: F_SILK, group: 1, a: pt(std.i64.MAX,0), b: pt(std.i64.MAX,1000) })
+    e.input(.Down(px(400.0, 300.0)))
+    e.input(.Up(px(410.0, 300.0)))
+    assert e.scene.items[0].a == pt(0,0) && e.scene.items[1].a == pt(1000000,0)
+    assert e.scene.items[6].a.x == std.i64.MAX && !e.undo()
+}
+
+test "viewport input resizes and culls items until pan brings them into view" {
+    let scene = Scene {}
+    let id = scene.add(Item { kind: .Pad, a: pt(100000000,0), shape: .Circle })
+    let e = Editor.new(move scene, 0)
+    e.input(.Resize(px(400.0, 200.0)))
+    e.input(.Zoom { at: px(200.0, 100.0), factor: 0.5 })
+    let f = GuiFrame {}
+    e.render(mut f)
+    assert f.batches.is_empty()
+    e.input(.Pan(px(-1000.0, 0.0)))
+    e.render(mut f)
+    assert f.batches.len() == 1 && f.batches[0].item == id
+    e.input(.Fit(geom.BBox.new(pt(0,0), pt(100000000,0))))
+    assert e.camera.center == pt(50000000,0)
+    e.render(mut f)
+    assert f.batches.len() == 1
+}

@@ -1,0 +1,179 @@
+namespace gui
+
+/// Screen-space positions and packed 0xRRGGBBAA. Disable face culling.
+/// Triangles contain the entire drawing. Lines index the same vertex buffer
+/// and describe stroke centerlines for hosts that need them (do not overdraw).
+@derive(Copy)
+pub struct GuiVertex { x: f32, y: f32, rgba: u32 }
+@derive(Copy)
+pub struct GuiTri { a: u32, b: u32, c: u32 }
+@derive(Copy)
+pub struct GuiLine { a: u32, b: u32, width: f32 }
+@derive(Copy)
+pub struct Batch { item: u64, layer: u64, first: u64, count: u64 }
+
+pub struct GuiFrame {
+    vertices: Vec<GuiVertex> = []
+    triangles: Vec<GuiTri> = []
+    lines: Vec<GuiLine> = []
+    batches: Vec<Batch> = []
+    rejected_zones: u64 = 0
+}
+
+pub fn GuiFrame.clear(mut f: GuiFrame) {
+    f.vertices.clear()
+    f.triangles.clear()
+    f.lines.clear()
+    f.batches.clear()
+    f.rejected_zones = 0
+}
+
+fn vertex(mut f: GuiFrame, p: Pixel, color: u32) -> u32 {
+    let index = f.vertices.len().to_u32()
+    f.vertices.push(GuiVertex { x: p.x.to_f32(), y: p.y.to_f32(), rgba: color })
+    index
+}
+
+fn tri(mut f: GuiFrame, a: u32, b: u32, c: u32) {
+    f.triangles.push(GuiTri { a, b, c })
+}
+
+fn quad(mut f: GuiFrame, a: u32, b: u32, c: u32, d: u32) {
+    tri(mut f, a, b, c)
+    tri(mut f, a, c, d)
+}
+
+// A multiple of four samples keeps cardinal extrema exact. Increase the
+// subdivision count with projected radius to limit screen-space sagitta.
+fn subdivisions(radius: f64) -> u64 {
+    (radius.max(0.0).sqrt() * 1.6).ceil().clamp(4.0, 128.0).to_u64() * 4
+}
+
+fn radial(center: Pixel, angle: f64, radius: f64) -> Pixel {
+    add_xy(center, times_xy(unit(angle), radius))
+}
+
+fn disc(mut f: GuiFrame, center: Pixel, radius: f64, hole: f64, color: u32) {
+    if radius <= 0.0 || hole >= radius { return }
+    let n = subdivisions(radius)
+    if hole <= 0.0 {
+        let hub = vertex(mut f, center, color)
+        for i in 0..n {
+            let v = vertex(mut f, radial(center, TAU * i.to_f64() / n.to_f64(), radius), color)
+            if i != 0 { tri(mut f, hub, v - 1, v) }
+        }
+        tri(mut f, hub, hub + n.to_u32(), hub + 1)
+        return
+    }
+    let first = f.vertices.len().to_u32()
+    for i in 0..n {
+        let angle = TAU * i.to_f64() / n.to_f64()
+        let outer = vertex(mut f, radial(center, angle, radius), color)
+        let inner = vertex(mut f, radial(center, angle, hole), color)
+        if i != 0 { quad(mut f, outer - 2, outer, inner, inner - 2) }
+    }
+    let last = f.vertices.len().to_u32() - 2
+    quad(mut f, last, first, first + 1, last + 1)
+}
+
+fn cap(mut f: GuiFrame, center: Pixel, hub: u32, direction_angle: f64, radius: f64, color: u32) {
+    let n = subdivisions(radius) / 2
+    for i in 0..n + 1 {
+        let angle = direction_angle - PI * 0.5 + PI * i.to_f64() / n.to_f64()
+        let v = vertex(mut f, radial(center, angle, radius), color)
+        if i != 0 { tri(mut f, hub, v - 1, v) }
+    }
+}
+
+fn centerline(mut f: GuiFrame, a: Pixel, b: Pixel, width: f64, color: u32) -> u32 {
+    let start = vertex(mut f, a, color)
+    let end = vertex(mut f, b, color)
+    f.lines.push(GuiLine { a: start, b: end, width: width.to_f32() })
+    start
+}
+
+pub fn GuiFrame.stroke(mut f: GuiFrame, a: Pixel, b: Pixel, width: f64, rgba: u32) {
+    if width <= 0.0 { return }
+    let r = width * 0.5
+    let v = subtract(b, a)
+    let len = length(v)
+    if len == 0.0 {
+        disc(mut f, a, r, 0.0, rgba)
+        return
+    }
+    let hub = centerline(mut f, a, b, width, rgba)
+    let n = Pixel { x: -v.y * r / len, y: v.x * r / len }
+    let p = vertex(mut f, add_xy(a, n), rgba)
+    let q = vertex(mut f, subtract(a, n), rgba)
+    let s = vertex(mut f, subtract(b, n), rgba)
+    let t = vertex(mut f, add_xy(b, n), rgba)
+    quad(mut f, p, q, s, t)
+    let angle = v.y.atan2(v.x)
+    cap(mut f, a, hub, angle + PI, r, rgba)
+    cap(mut f, b, hub + 1, angle, r, rgba)
+}
+
+fn curved(mut f: GuiFrame, item: Item, c: Camera, color: u32) {
+    let a = c.world_to_screen(item.a)
+    let b = c.world_to_screen(item.b)
+    let w = item.width.to_f64() * scale(c)
+    let .Some(s) = sweep(item) else {
+        f.stroke(a, b, w, color)
+        return
+    }
+    let center = add_xy(a, Pixel { x: direction(c) * s.center.x * scale(c), y: s.center.y * scale(c) })
+    let radius = s.radius * scale(c)
+    let start = if c.flipped { PI - s.start } else { s.start }
+    let angle = s.angle * direction(c)
+    let tangent = if angle > 0.0 { PI * 0.5 } else { -PI * 0.5 }
+    let r = w * 0.5
+    let n = (subdivisions(radius + r).to_f64() * angle.abs() / TAU).ceil().max(1.0).to_u64()
+    let previous = a
+    let previous_outer = 0u32
+    for i in 0..n + 1 {
+        let theta = start + angle * i.to_f64() / n.to_f64()
+        let p = if i == 0 { a } else if i == n { b } else { radial(center, theta, radius) }
+        if i != 0 {
+            let hub = centerline(mut f, previous, p, w, color)
+            if i == 1 { cap(mut f, a, hub, start - tangent, r, color) }
+            if i == n { cap(mut f, b, hub + 1, start + angle + tangent, r, color) }
+        }
+        let outer = vertex(mut f, radial(p, theta, r), color)
+        let inner = vertex(mut f, radial(p, theta, -r.min(radius)), color)
+        if i != 0 {
+            quad(mut f, previous_outer, outer, inner, previous_outer + 1)
+        }
+        previous_outer = outer
+        previous = p
+    }
+}
+
+fn box_shape(mut f: GuiFrame, item: Item, c: Camera, color: u32) {
+    let center = c.world_to_screen(item.a)
+    let x = item.width.to_f64() * scale(c) * 0.5
+    let y = item.height.to_f64() * scale(c) * 0.5
+    if item.kind == .Pad && item.shape == .Circle {
+        disc(mut f, center, x, 0.0, color)
+        return
+    }
+    if x <= 0.0 || y <= 0.0 { return }
+    let axis = unit(direction(c) * item.degrees * PI / 180.0)
+    let r = corner_radius(item) * scale(c)
+    if r > 0.0 && (r == x || r == y) {
+        let d = rotate(Pixel { x: x - r, y: y - r }, axis)
+        f.stroke(subtract(center, d), add_xy(center, d), 2.0 * r, color)
+        return
+    }
+    let steps = if r > 0.0 { subdivisions(r) / 4 } else { 0u64 }
+    let first = f.vertices.len().to_u32()
+    for k in 0u64..4 {
+        let corner = Pixel { x: if k == 0 || k == 3 { x - r } else { r - x },
+                             y: if k <= 1 { y - r } else { r - y } }
+        for i in 0..steps + 1 {
+            let angle = (k.to_f64() + i.to_f64() / steps.to_f64().max(1.0)) * PI * 0.5
+            let p = add_xy(center, rotate(radial(corner, angle, r), axis))
+            let v = vertex(mut f, p, color)
+            if v >= first + 2 { tri(mut f, first, v - 1, v) }
+        }
+    }
+}

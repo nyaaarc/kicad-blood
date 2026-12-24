@@ -1,0 +1,379 @@
+namespace drc
+
+fn pt(x: i64, y: i64) -> geom.Pt { geom.Pt { x, y } }
+fn line(x: i64, y: i64, u: i64, v: i64) -> Shape {
+    .Line(geom.Seg { a: pt(x,y), b: pt(u,v) })
+}
+fn disk(k: Kind, x: i64, y: i64, net: i64, width: i64) -> Item {
+    Item { uuid: "item-$x-$y-$net", kind: k, shape: .Point(pt(x,y)), net, width }
+}
+fn trace(x: i64, y: i64, end: i64, net: i64) -> Item {
+    Item { uuid: "track-$net-$x", kind: .Track, shape: line(x,y,end,y), net, width: 10 }
+}
+fn square(x: i64, y: i64, side_nm: i64) -> geom.Poly {
+    geom.Poly { vertices: [pt(x,y),pt(x+side_nm,y),pt(x+side_nm,y+side_nm),pt(x,y+side_nm)] }
+}
+
+fn count(report: Report, code: str) -> u64 {
+    let n = 0u64
+    for v in report.violations { if v.code == code { n += 1 } }
+    n
+}
+
+test "clean board and exact minimum across negative grid cells" {
+    let rules = DrcRules { clearance: 7, cell_size: 4, track_width: 10 }
+    let b = DrcBoard { items: [trace(-30,-8,30,1),trace(-12,9,14,2)] }
+    let clean = check(b,rules)
+    assert clean.violations.is_empty() && clean.unconnected_items.is_empty()
+    b.items[1].shape = line(-12,8,14,8)
+    let bad = check(b,rules)
+    assert bad.candidates == 1 && count(bad,"clearance") == 1
+    b.items[1].layers = 2
+    assert check(b,rules).summary.errors == 0
+}
+
+test "via joins touching pads across two layers" {
+    let b = DrcBoard { items: [disk(.Pad,0,0,1,10),disk(.Pad,20,0,1,10)] }
+    b.items[1].layers = 2
+    assert check(b,DrcRules {}).summary.unconnected == 1
+    let via = disk(.Via,10,0,1,10)
+    via.layers = 3
+    via.drill = 4
+    b.items.push(move via)
+    assert check(b,DrcRules {}).summary.errors == 0
+    b.items[2].layers = 1
+    assert check(b,DrcRules {}).summary.unconnected == 1
+}
+
+test "grid benchmark 2000 and 10000 items" {
+    provide { std.sys.Host } {
+        for n in [2000i64,10000i64] {
+            let b = DrcBoard {}
+            for i in 0..n {
+                let x = (i%100)*650000
+                let y = (i/100)*650000
+                b.items.push(disk(.Pad,x,y,i+1,400000))
+            }
+            let timer = std.time.Timer.start()
+            let result = check(b,DrcRules { clearance: 150000 })
+            let elapsed = timer.elapsed_ns()
+            std.sys.Stdio.eprintln("$n pads, ${result.candidates} candidates, $elapsed ns")
+            assert result.candidates == 0
+            assert result.summary.errors == 0
+        }
+    }
+}
+
+test "all ordinary copper pairs respect classes and last matching overrides" {
+    for a in [Kind.Track,Kind.Pad,Kind.Via] {
+        for c in [Kind.Track,Kind.Pad,Kind.Via] {
+            let b = DrcBoard { items: [disk(a,0,0,1,9),disk(c,18,0,2,11)] }
+            b.items[0].netclass = "HV"
+            if a is .Track { b.items[0].shape = line(-10,0,0,0) }
+            if c is .Track { b.items[1].shape = line(18,0,30,0) }
+            let r = DrcRules { clearance: 2, netclasses: [NetClass { name: "HV", clearance: 8 }] }
+            assert check(b,r).summary.errors == 0
+            r.netclasses[0].clearance = 9
+            assert count(check(b,r),"clearance") == 1
+            r.overrides.push(ClearanceRule { class_b: "HV", net_a: 2, layers: 1, clearance: 8 })
+            assert check(b,r).summary.errors == 0
+            r.overrides.push(ClearanceRule { net_b: 1, clearance: 9 })
+            assert count(check(b,r),"clearance") == 1
+            b.items[0].width = 8
+            b.items[1].width = 10
+            assert check(b,r).summary.errors == 0
+            b.items[1].width = 11
+            assert count(check(b,r),"clearance") == 1
+        }
+    }
+}
+
+test "one nanometre width drill diameter and annular limits" {
+    let b = DrcBoard { items: [trace(0,0,100,1),disk(.Via,200,0,2,20)] }
+    b.items[1].drill = 10
+    let r = DrcRules { track_width: 10, via_diameter: 20, via_drill: 10, annular_width: 5 }
+    assert check(b,r).summary.errors == 0
+    b.items[0].width -= 1
+    b.items[1].width -= 1
+    let bad = check(b,r)
+    assert count(bad,"track_width") == 1 && count(bad,"via_diameter") == 1
+    assert count(bad,"annular_width") == 1
+    b.items[1].drill -= 1
+    assert count(check(b,r),"drill_out_of_range") == 1
+    b.items[1].microvia = true
+    r.microvia_diameter = 19
+    r.microvia_drill = 9
+    assert check(b,r).summary.errors == 1
+    r.microvia_diameter += 1
+    r.microvia_drill += 1
+    assert count(check(b,r),"microvia_diameter") == 1
+    assert count(check(b,r),"microvia_drill_out_of_range") == 1
+    b.items[1].drill = 19
+    assert count(check(b,r),"via_hole_larger_than_pad") == 0
+    b.items[1].drill += 1
+    assert count(check(b,r),"via_hole_larger_than_pad") == 1
+}
+
+test "PTH NPTH via drills and slotted hole to copper" {
+    for kind in [Kind.Pad,Kind.Npth,Kind.Via] {
+        let b = DrcBoard { items: [disk(kind,-100,0,1,12),disk(.Via,20,0,2,14)] }
+        b.items[0].slot = .Some(geom.Seg { a: pt(-100,0), b: pt(0,0) })
+        b.items[0].drill = 10
+        b.items[1].drill = 10
+        let r = DrcRules { hole_clearance: 10, hole_to_copper: 8 }
+        assert check(b,r).summary.errors == 0
+        b.items[1].shape = .Point(pt(19,0))
+        let fail_report = check(b,r)
+        assert count(fail_report,"hole_clearance") == 1
+        assert count(fail_report,"hole_to_copper") == 1
+        b.items[0].layers = 2
+        assert check(b,r).summary.errors == 0
+    }
+}
+
+fn semicircle(x: i64, y: i64, radius: i64) -> Shape {
+    .Bend(geom.Arc { start: pt(x-radius,y), mid: pt(x,y+radius), end: pt(x+radius,y) })
+}
+
+test "arc line endpoints projection crossing sweep and sagitta" {
+    let b = DrcBoard { items: [trace(-30,110,30,1),trace(0,0,0,2)] }
+    b.items[1].shape = semicircle(0,0,90)
+    let r = DrcRules { clearance: 10 }
+    assert check(b,r).summary.errors == 0
+    b.items[0].shape = line(-30,109,30,109)
+    assert count(check(b,r),"clearance") == 1
+    b.items[0].shape = line(-120,40,120,40)
+    assert count(check(b,r),"clearance") == 1
+    b.items[0].shape = line(-120,-40,120,-40)
+    assert check(b,r).summary.errors == 0
+    b.items[0].shape = .Point(pt(66,88))
+    assert check(b,r).summary.errors == 0
+    b.items[0].shape = .Point(pt(66,87))
+    assert count(check(b,r),"clearance") == 1
+    b.items[0].shape = line(0,110,10,110)
+    b.items[1].kind = .Edge
+    b.items[1].width = 0
+    let edge_rules = DrcRules { copper_edge_clearance: 15 }
+    assert check(b,edge_rules).summary.errors == 0
+    b.items[0].width = 11
+    assert count(check(b,edge_rules),"copper_edge_clearance") == 1
+}
+
+test "arc arc stationary minimum intersection and concentric coverage" {
+    let b = DrcBoard { items: [trace(0,0,0,1),trace(0,0,0,2)] }
+    b.items[0].shape = semicircle(0,0,100)
+    b.items[1].shape = semicircle(0,220,-100)
+    let r = DrcRules { clearance: 10 }
+    assert check(b,r).summary.errors == 0
+    b.items[1].shape = semicircle(0,219,-100)
+    assert count(check(b,r),"clearance") == 1
+    b.items[1].shape = semicircle(0,120,-100)
+    assert count(check(b,r),"clearance") == 1
+    b.items[1].shape = semicircle(0,0,120)
+    assert check(b,r).summary.errors == 0
+    b.items[1].shape = semicircle(0,0,119)
+    assert count(check(b,r),"clearance") == 1
+}
+
+test "filled zone islands holes and connectivity via arc and trace" {
+    let b = DrcBoard { items: [
+        Item { uuid: "island", kind: .Zone, net: 1, shape: .Area(square(-200,-200,400)), holes: [square(-50,-50,100)] },
+        disk(.Pad,0,0,2,20), trace(120,0,210,1),disk(.Pad,300,0,1,10),
+    ] }
+    let r = DrcRules { clearance: 40 }
+    assert check(b,r).summary.unconnected == 1
+    assert count(check(b,r),"clearance") == 0
+    b.items[1].shape = .Point(pt(1,0))
+    assert count(check(b,r),"clearance") == 1
+    b.items[1].shape = .Point(pt(0,-100))
+    assert count(check(b,r),"clearance") == 1
+    b.items[1].net = 1
+    b.items.push(Item { uuid: "bend", kind: .Track, shape: semicircle(255,0,45), net: 1, width: 10 })
+    assert check(b,r).summary.errors == 0
+}
+
+test "silk mask and bridge respect sides openings and signed expansion" {
+    let b = DrcBoard { items: [disk(.Pad,0,0,1,20),disk(.Pad,30,0,2,20),
+                              disk(.Silk,0,19,0,4),disk(.Silk,9,19,0,4)] }
+    b.items[0].mask_layers = 1
+    b.items[1].mask_layers = 1
+    b.items[0].mask_expansion = 2
+    b.items[1].mask_expansion = -1
+    let r = DrcRules { silk_clearance: 5, solder_mask_bridge: 9 }
+    assert check(b,r).violations.is_empty()
+    r.silk_clearance += 1
+    r.solder_mask_bridge += 1
+    let bad = check(b,r)
+    assert count(bad,"solder_mask_bridge") == 1
+    assert count(bad,"silk_overlap") == 1
+    assert count(bad,"silk_over_copper") == 1
+    b.items[0].mask_layers = 2
+    b.items[3].layers = 2
+    assert check(b,r).violations.is_empty()
+}
+
+test "keepout flags catch contained pads vias footprints and crossing tracks" {
+    let b = DrcBoard { items: [
+        Item { uuid: "K", kind: .Keepout, shape: .Area(square(0,0,80)) },
+        trace(-50,10,150,1), disk(.Pad,40,40,1,8),disk(.Via,60,60,1,4),
+        Item { uuid: "U1", kind: .Footprint, shape: .Area(square(45,45,10)) },
+    ] }
+    assert count(check(b,DrcRules {}),"zone_keepout") == 4
+    b.items[0].bans = BAN_PADS | BAN_TRACKS
+    assert count(check(b,DrcRules {}),"zone_keepout") == 2
+    b.items[0].layers = 2
+    assert count(check(b,DrcRules {}),"zone_keepout") == 0
+}
+
+test "rotated courtyards reject AABB false positives and missing outlines" {
+    let diamond = geom.Poly { vertices: [pt(0,10),pt(10,0),pt(0,-10),pt(-10,0)] }
+    let b = DrcBoard { items: [
+        Item { uuid: "U1", kind: .Footprint, shape: .Area(move diamond) },
+        Item { uuid: "U2", kind: .Footprint, shape: .Area(square(6,6,5)) },
+    ] }
+    assert check(b,DrcRules {}).violations.is_empty()
+    b.items[1].shape = .Area(square(4,5,5))
+    assert count(check(b,DrcRules {}),"courtyards_overlap") == 1
+    b.items[1].layers = 2
+    assert check(b,DrcRules {}).violations.is_empty()
+    b.items[1].courtyard = false
+    assert count(check(b,DrcRules {}),"missing_courtyard") == 1
+}
+
+test "segment edge and oversized zone indexed in either order" {
+    let b = DrcBoard { items: [
+        Item { uuid: "edge", kind: .Edge, shape: line(-5000,0,5000,0), layers: 0 },
+        disk(.Via,0,15,1,10),
+        Item { uuid: "Z", kind: .Zone, shape: .Area(square(-6000,10,12000)), net: 2 },
+    ] }
+    let r = DrcRules { cell_size: 1, copper_edge_clearance: 10 }
+    assert count(check(b,r),"copper_edge_clearance") == 0
+    b.items[1].shape = .Point(pt(0,14))
+    let result = check(b,r)
+    assert count(result,"copper_edge_clearance") == 1 && count(result,"clearance") == 1
+    b.items.reverse()
+    assert count(check(b,r),"clearance") == 1
+}
+
+test "length and pair skew include exact adapter and rounded arc lengths" {
+    let b = DrcBoard { items: [trace(0,0,100,1),trace(0,1000,80,2),disk(.Via,80,1000,2,10)] }
+    b.items[2].length_nm = .Some(10)
+    let r = DrcRules { lengths: [LengthRule { net: 1, minimum: 100, maximum: 100 }],
+                       pairs: [DiffPair { positive: 1, negative: 2, max_skew: 10 }] }
+    assert check(b,r).summary.errors == 0
+    b.items[0].shape = line(0,0,101,0)
+    assert count(check(b,r),"length_out_of_range") == 1
+    assert count(check(b,r),"skew_out_of_range") == 1
+    b.items[0].shape = line(0,0,99,0)
+    assert count(check(b,r),"length_out_of_range") == 1
+    b.items[0].shape = semicircle(0,0,1000)
+    assert route_length(b.items[0]) == 3142
+}
+
+test "severity override ignore explicit exclusion and legacy reversed UUID keys" {
+    let b = DrcBoard { items: [trace(0,0,20,1),trace(0,10,20,2)] }
+    let r = DrcRules { clearance: 1, track_width: 11,
+        levels: [Level { code: "track_width", severity: .Ignore },Level { code: "clearance", severity: .Warning }] }
+    let warning = check(b,r)
+    assert warning.summary.errors == 0 && warning.summary.warnings == 1
+    assert warning.violations[0].key == "clearance|0|0|track-1-0|track-2-0"
+    r.exclusions.push("clearance|10|5|track-2-0|track-1-0")
+    let skipped = check(b,r)
+    assert skipped.summary.warnings == 0 && skipped.summary.exclusions == 1
+    assert skipped.violations[0].severity is .Warning && skipped.violations[0].excluded
+    r.levels[0].severity = .Exclusion
+    assert check(b,r).summary.exclusions == 3
+}
+
+test "KiCad JSON parses with escaped metadata and precise mm positions and text sections" {
+    let b = DrcBoard { items: [trace(-1,1234567,5,1),disk(.Pad,500,0,1,10)] }
+    b.items[0].uuid = "9b80b1f0-bffe-440e-b085-ec48c36e6f1c"
+    b.items[1].uuid = "63595630-6069-4ad5-a387-feffdc9671f3"
+    b.items[0].description = "Track \"A\"\nF.Cu"
+    let r = DrcRules { track_width: 11, exclusions: [exclusion_key(b,"track_width",0,.None)] }
+    let result = check(b,r)
+    let info = ReportInfo { source: "A\\B.kicad_pcb", date: "2026-01-01T00:00:00Z", kicad_version: "9.0.6" }
+    let json = json_report(b,result,info)
+    let bytes = std.bytes.of_str(json)
+    let doc = std.json.Cursor.new(bytes)
+    assert doc.field("$$schema")?.as_str()? == "https://schemas.kicad.org/drc.v1.json"
+    assert doc.field("source")?.as_str()? == info.source
+    assert doc.field("coordinate_units")?.as_str()? == "mm"
+    assert doc.field("kicad_version")?.as_str()? == info.kicad_version
+    assert json.contains("\"schematic_parity\":[]")
+    assert json.contains("\"unconnected_items\":[{\"type\":\"unconnected_items\"")
+    assert json.contains("\"x\":-0.000001,\"y\":1.234567")
+    assert json.contains("\"excluded\":true") && json.contains("Track \\\"A\\\"\\nF.Cu")
+    let rpt = text_report(b,result,info)
+    assert rpt.starts_with("** Drc report for A\\B.kicad_pcb **")
+    assert rpt.contains("** Found 1 DRC violations **") && rpt.contains("** Found 1 unconnected pads **")
+    assert rpt.contains("error (excluded)") && rpt.ends_with("** End of Report **\n")
+}
+
+test "dense diamond lattice benchmark includes the narrow phase" {
+    provide { std.sys.Host } {
+        for n in [2000i64,10000i64] {
+            let b = DrcBoard {}
+            for i in 0..n {
+                let x = (i%100)*800000 + ((i/100)%2)*400000
+                let y = (i/100)*400000
+                b.items.push(disk(.Pad,x,y,i+1,400000))
+            }
+            let timer = std.time.Timer.start()
+            let result = check(b,DrcRules { clearance: 150000 })
+            let elapsed = timer.elapsed_ns()
+            std.sys.Stdio.eprintln("$n dense pads, ${result.candidates} candidates, $elapsed ns")
+            assert result.candidates == (n.to_u64()/100-1)*199
+            assert result.summary.errors == 0
+        }
+    }
+}
+
+test "touching courtyard boundaries allowed and identical or overlapping boxes fail" {
+    let b = DrcBoard { items: [
+        Item { uuid: "A", kind: .Footprint, shape: .Area(square(-10,-10,10)) },
+        Item { uuid: "B", kind: .Footprint, shape: .Area(square(0,-10,10)) },
+    ] }
+    assert check(b,DrcRules {}).violations.is_empty()
+    b.items[1].shape = .Area(square(-1,-10,10))
+    assert count(check(b,DrcRules {}),"courtyards_overlap") == 1
+    b.items[1].shape = .Area(square(-10,-10,10))
+    assert count(check(b,DrcRules {}),"courtyards_overlap") == 1
+}
+
+test "major sweep rational centre and exact oblique arc line tangency" {
+    let major = Shape.Bend(geom.Arc { start: pt(5,0), mid: pt(-5,0), end: pt(0,5) })
+    assert near(major,[],.Point(pt(0,-5)),[],0,true)
+    assert !near(major,[],.Point(pt(3,4)),[],0,true)
+    let arc = semicircle(0,0,100)
+    let tangent = line(-14,148,146,28)
+    assert !near(arc,[],tangent,[],20,false)
+    assert near(arc,[],tangent,[],20,true)
+    let half = Shape.Bend(geom.Arc { start: pt(0,0), mid: pt(0,1), end: pt(1,1) })
+    assert near(half,[],.Point(pt(0,1)),[],0,true)
+    assert !near(half,[],.Point(pt(1,0)),[],0,true)
+}
+
+test "grid candidates match brute force on generated boards including negative coordinates" {
+    let b = DrcBoard {}
+    for i in 0i64..140 {
+        let x = (i*313)%103 - 60
+        let y = (i*119)%127 - 40
+        b.items.push(disk(.Pad,x,y,i+1,5+i%7))
+    }
+    let r = DrcRules { clearance: 5, cell_size: 14 }
+    let expected = 0u64
+    for i in 0..b.items.len() {
+        for j in 0..i {
+            if too_close(b.items[i],b.items[j],r.clearance,false) { expected += 1 }
+        }
+    }
+    let result = check(b,r)
+    assert result.summary.errors == expected
+    assert result.candidates < 1500
+}
+
+test "inscribed diamond shares four boundary points with enclosing box" {
+    let diamond = geom.Poly { vertices: [pt(0,1),pt(1,0),pt(0,-1),pt(-1,0)] }
+    assert overlap(diamond,square(-1,-1,2))
+}

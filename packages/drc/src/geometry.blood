@@ -1,0 +1,204 @@
+namespace drc
+
+fn point_line(p: geom.Pt) -> geom.Seg { geom.Seg { a: p, b: p } }
+
+fn double_point(p: geom.Pt) -> geom.Pt { geom.Pt { x: p.x*2, y: p.y*2 } }
+
+fn can_double(p: geom.Pt) -> bool {
+    p.x >= std.i64.MIN/2 && p.x <= std.i64.MAX/2 &&
+    p.y >= std.i64.MIN/2 && p.y <= std.i64.MAX/2
+}
+
+fn projected(p: geom.Pt, l: geom.Seg, limit: std.bigint.BigInt, inclusive: bool) -> bool {
+    let v = vec(l.b).minus(vec(l.a))
+    let u = vec(p).minus(vec(l.a))
+    let dot = u.dot(v)
+    if !dot.is_pos() { return within(sign(u.norm().mul(big(4)).sub(limit)),inclusive) }
+    if dot >= v.norm() { return within(sign(u.minus(v).norm().mul(big(4)).sub(limit)),inclusive) }
+    within(sign(sq(u.cross(v)).mul(big(4)).sub(limit.mul(v.norm()))),inclusive)
+}
+
+// gap is twice the minimum centreline distance, so odd widths retain
+// their half-nm radii. The common path uses geom's fixed-size predicates.
+fn lines_near(a: geom.Seg, b: geom.Seg, gap: i64, inclusive: bool) -> bool {
+    if gap == 0 { return inclusive && a.intersects(b) }
+    if gap % 2 != 0 {
+        if can_double(a.a) && can_double(a.b) && can_double(b.a) && can_double(b.b) {
+            let x = geom.Seg { a: double_point(a.a), b: double_point(a.b) }
+            let y = geom.Seg { a: double_point(b.a), b: double_point(b.b) }
+            return compare_lines(x,y,gap,inclusive)
+        }
+        let limit = sq(big(gap))
+        return a.intersects(b) || projected(a.a,b,limit,inclusive) || projected(a.b,b,limit,inclusive) ||
+            projected(b.a,a,limit,inclusive) || projected(b.b,a,limit,inclusive)
+    }
+    compare_lines(a,b,gap/2,inclusive)
+}
+
+fn compare_lines(a: geom.Seg, b: geom.Seg, gap: i64, inclusive: bool) -> bool {
+    let d = if a.a == a.b && b.a == b.b { geom.distance2(a.a,b.a) }
+            else if a.a == a.b { geom.point_segment_distance2(a.a,b) }
+            else if b.a == b.b { geom.point_segment_distance2(b.a,a) }
+            else { geom.segment_distance2(a,b) }
+    if !inclusive { return !d.meets_clearance(gap.to_u64()) }
+    let origin = geom.Pt { x: 0, y: 0 }
+    d.compare_to(geom.distance2(origin,geom.Pt { x: gap, y: 0 })) <= 0
+}
+
+fn edge(p: geom.Poly, i: u64) -> geom.Seg {
+    geom.Seg { a: p.vertices[i], b: p.vertices[(i+1)%p.vertices.len()] }
+}
+
+fn side(l: geom.Seg, p: geom.Pt) -> i64 {
+    sign(vec(l.b).minus(vec(l.a)).cross(vec(p).minus(vec(l.a))))
+}
+
+// Half-open ray crossings count shared vertices once. Boundary is zero.
+fn location(poly: geom.Poly, p: geom.Pt) -> i64 {
+    let inside = false
+    for i in 0..poly.vertices.len() {
+        let l = edge(poly,i)
+        if p.y < std.num.min(l.a.y,l.b.y) || p.y > std.num.max(l.a.y,l.b.y) { continue }
+        let k = side(l,p)
+        if k == 0 && l.bounds().contains(p) { return 0 }
+        if (l.a.y > p.y) != (l.b.y > p.y) && (k > 0) == (l.b.y > l.a.y) { inside = !inside }
+    }
+    if inside { 1 } else { -1 }
+}
+
+fn filled(s: Shape, holes: Vec<geom.Poly>, p: geom.Pt) -> bool {
+    let .Area(poly) = s else { return false }
+    if location(poly,p) < 0 { return false }
+    for h in holes { if location(h,p) > 0 { return false } }
+    true
+}
+
+fn simple_line(s: Shape) -> geom.Seg {
+    match s {
+        .Line(l) => l,
+        .Bend(a) => geom.Seg { a: a.start, b: a.end },
+        _ => point_line(s.anchor()),
+    }
+}
+
+fn bend(s: Shape) -> Option<CircleArc> {
+    if s is .Bend(a) { return circle(a) }
+    .None
+}
+
+fn ring_near(poly: geom.Poly, s: Shape, gap: i64, inclusive: bool) -> bool {
+    let curve = bend(s)
+    for i in 0..poly.vertices.len() {
+        let l = edge(poly,i)
+        if s is .Area(p) {
+            for j in 0..p.vertices.len() {
+                if lines_near(l,edge(p,j),gap,inclusive) { return true }
+            }
+        } else if curve is .Some(a) {
+            if arc_line(a,l,gap,inclusive) { return true }
+        } else if lines_near(l,simple_line(s),gap,inclusive) { return true }
+    }
+    false
+}
+
+fn near(a: Shape, ah: Vec<geom.Poly>, b: Shape, bh: Vec<geom.Poly>, gap: i64, inclusive: bool) -> bool {
+    if gap < 0 || (gap == 0 && !inclusive) { return false }
+    if filled(a,ah,b.anchor()) || filled(b,bh,a.anchor()) { return true }
+    for h in ah {
+        if ring_near(h,b,gap,inclusive) { return true }
+        for k in bh { if ring_near(h,.Area(k.clone()),gap,inclusive) { return true } }
+    }
+    for h in bh { if ring_near(h,a,gap,inclusive) { return true } }
+    if a is .Area(p) { return ring_near(p,b,gap,inclusive) }
+    if b is .Area(p) { return ring_near(p,a,gap,inclusive) }
+    if bend(a) is .Some(x) {
+        if bend(b) is .Some(y) { return arcs_near(x,y,gap,inclusive) }
+        return arc_line(x,simple_line(b),gap,inclusive)
+    }
+    if bend(b) is .Some(y) { return arc_line(y,simple_line(a),gap,inclusive) }
+    lines_near(simple_line(a),simple_line(b),gap,inclusive)
+}
+
+fn too_close(a: Item, b: Item, clearance: i64, inclusive: bool) -> bool {
+    let gap = a.width+b.width+2*clearance
+    if !inclusive && gap == 0 && a.shape is .Area(x) && b.shape is .Area(y) {
+        return overlap(x,y)
+    }
+    near(a.shape,a.holes,b.shape,b.holes,gap,inclusive)
+}
+
+fn shape_box(s: Shape) -> geom.BBox {
+    match s {
+        .Point(p) => geom.BBox.new(p,p),
+        .Line(l) => l.bounds(),
+        .Bend(a) => arc_bounds(a),
+        .Area(p) => p.bounds() ?? geom.BBox.new(s.anchor(),s.anchor()),
+    }
+}
+
+// Positive-area overlap of simple closed outlines. Shared boundaries are
+// legal when the two interiors are on opposite sides of the common edge.
+fn winding(p: geom.Poly) -> i64 {
+    let sum = big(0)
+    for i in 0..p.vertices.len() {
+        let l = edge(p,i)
+        sum = sum.add(vec(l.a).cross(vec(l.b)))
+    }
+    sign(sum)
+}
+
+fn overlap(a: geom.Poly, b: geom.Poly) -> bool {
+    for p in a.vertices { if location(b,p) > 0 { return true } }
+    for p in b.vertices { if location(a,p) > 0 { return true } }
+    for i in 0..a.vertices.len() {
+        let x = edge(a,i)
+        if x.a == x.b { continue }
+        for j in 0..b.vertices.len() {
+            let y = edge(b,j)
+            let .Some(box) = x.bounds().intersection(y.bounds()) else { continue }
+            let u = side(x,y.a)
+            let v = side(x,y.b)
+            if u*v < 0 && side(y,x.a)*side(y,x.b) < 0 { return true }
+            if u == 0 && v == 0 && box.min != box.max {
+                let direction = sign(vec(x.b).minus(vec(x.a)).dot(vec(y.b).minus(vec(y.a))))
+                if direction*winding(a)*winding(b) > 0 { return true }
+            }
+        }
+    }
+    boundary_inside(a,b) || boundary_inside(b,a)
+}
+
+// With no proper edge crossings, boundary contacts split each edge into
+// intervals that are wholly inside, outside, or on the other outline.
+// Test exact half-integer midpoints, including the inscribed polygon case.
+fn midpoint_inside(a: geom.Pt, b: geom.Pt, poly: geom.Poly) -> bool {
+    let p = vec(a).plus(vec(b))
+    let inside = false
+    for i in 0..poly.vertices.len() {
+        let e = edge(poly,i)
+        let u = vec(e.a).scale(big(2)).minus(p)
+        let v = vec(e.b).scale(big(2)).minus(p)
+        let k = sign(u.cross(v))
+        if k == 0 && !u.dot(v).is_pos() { return false }
+        if u.y.is_pos() != v.y.is_pos() && (k > 0) == v.y.is_pos() { inside = !inside }
+    }
+    inside
+}
+
+fn boundary_inside(a: geom.Poly, b: geom.Poly) -> bool {
+    for i in 0..a.vertices.len() {
+        let e = edge(a,i)
+        if e.a == e.b { continue }
+        let points: Vec<geom.Pt> = [e.a,e.b]
+        for v in b.vertices {
+            if v != e.a && v != e.b && e.bounds().contains(v) && side(e,v) == 0 { points.push(v) }
+        }
+        points.sort_by { p,q =>
+            if p.x != q.x { p.x.cmp(q.x) } else { p.y.cmp(q.y) }
+        }
+        for j in 1..points.len() {
+            if points[j-1] != points[j] && midpoint_inside(points[j-1],points[j],b) { return true }
+        }
+    }
+    false
+}

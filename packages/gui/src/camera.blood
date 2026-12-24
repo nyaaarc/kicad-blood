@@ -1,0 +1,108 @@
+namespace gui
+
+/// Logical pixels, relative to the viewport's upper left, +Y down.
+@derive(Copy)
+pub struct Pixel { x: f64 = 0.0, y: f64 = 0.0 }
+
+@derive(Copy)
+pub struct Camera {
+    center: geom.Pt = geom.Pt { x: 0, y: 0 }
+    width: f64 = 1024.0
+    height: f64 = 768.0
+    px_per_mm: f64 = 20.0
+    flipped: bool = false
+}
+
+// Subtract before converting so a small board far from the origin retains
+// nanometre resolution even when the absolute coordinates exceed 2^53.
+fn difference(x: i64, origin: i64) -> f64 {
+    if x >= origin { x.to_u64().wrapping_sub(origin.to_u64()).to_f64() }
+    else { -origin.to_u64().wrapping_sub(x.to_u64()).to_f64() }
+}
+
+fn rounded(n: f64) -> i64 {
+    if n >= 9223372036854775808.0 { return std.i64.MAX }
+    if n <= -9223372036854775808.0 { return std.i64.MIN }
+    n.round().to_i64()
+}
+
+fn offset(p: geom.Pt, d: geom.Vec2) -> geom.Pt {
+    geom.Pt { x: p.x.saturating_add(d.x), y: p.y.saturating_add(d.y) }
+}
+
+fn direction(c: Camera) -> f64 { if c.flipped { -1.0 } else { 1.0 } }
+fn scale(c: Camera) -> f64 { c.px_per_mm / 1000000.0 }
+
+pub fn Camera.world_to_screen(c: Camera, p: geom.Pt) -> Pixel {
+    Pixel {
+        x: c.width * 0.5 + direction(c) * difference(p.x, c.center.x) * scale(c),
+        y: c.height * 0.5 + difference(p.y, c.center.y) * scale(c),
+    }
+}
+
+fn displacement(c: Camera, dx: f64, dy: f64) -> geom.Vec2 {
+    geom.Vec2 { x: rounded(direction(c) * dx / scale(c)), y: rounded(dy / scale(c)) }
+}
+
+pub fn Camera.screen_to_world(c: Camera, p: Pixel) -> geom.Pt {
+    offset(c.center, displacement(c, p.x - c.width * 0.5, p.y - c.height * 0.5))
+}
+
+pub fn Camera.pan(mut c: Camera, dx: f64, dy: f64) {
+    c.center = offset(c.center, displacement(c, -dx, -dy))
+}
+
+pub fn Camera.zoom_at(mut c: Camera, cursor: Pixel, factor: f64) {
+    if !(factor > 0.0) { return }
+    let anchor = c.screen_to_world(cursor)
+    c.px_per_mm = (c.px_per_mm * factor).clamp(0.000000000001, 10000000.0)
+    c.center = offset(anchor, displacement(c, c.width * 0.5 - cursor.x, c.height * 0.5 - cursor.y))
+}
+
+pub fn Camera.flip(mut c: Camera) { c.flipped = !c.flipped }
+
+fn midpoint(a: i64, b: i64) -> i64 {
+    a + (b.to_u64().wrapping_sub(a.to_u64()) / 2).to_i64()
+}
+
+pub fn Camera.fit(mut c: Camera, bounds: geom.BBox, margin: f64) {
+    c.center = geom.Pt { x: midpoint(bounds.min.x, bounds.max.x), y: midpoint(bounds.min.y, bounds.max.y) }
+    let w = difference(bounds.max.x, bounds.min.x)
+    let h = difference(bounds.max.y, bounds.min.y)
+    if w == 0.0 && h == 0.0 { return }
+    let x = (c.width - 2.0 * margin).max(1.0) / w.max(1.0)
+    let y = (c.height - 2.0 * margin).max(1.0) / h.max(1.0)
+    c.px_per_mm = (x.min(y) * 1000000.0).clamp(0.000000000001, 10000000.0)
+}
+
+@derive(Copy)
+pub struct Grid {
+    pitch: i64 = 500000
+    origin: geom.Pt = geom.Pt { x: 0, y: 0 }
+    enabled: bool = true
+}
+
+pub fn Grid.metric(microns: i64) -> Grid {
+    Grid { pitch: std.num.clamp(microns, 50, 5000) * 1000 }
+}
+
+pub fn Grid.imperial(mils: i64) -> Grid {
+    Grid { pitch: std.num.clamp(mils, 1, 100) * 25400 }
+}
+
+// Round ties away from the grid origin. At the integer limits choose the
+// nearest representable lattice point.
+fn snap_axis(x: i64, origin: i64, pitch: i64) -> i64 {
+    let hi = std.num.max(x, origin)
+    let lo = std.num.min(x, origin)
+    let rem = (hi.to_u64().wrapping_sub(lo.to_u64()) % pitch.to_u64()).to_i64()
+    let step = if x < origin { -pitch } else { pitch }
+    let base = if x < origin { x + rem } else { x - rem }
+    if rem < pitch - rem { return base }
+    base.checked_add(step) ?? base
+}
+
+pub fn Grid.snap(g: Grid, p: geom.Pt) -> geom.Pt {
+    if !g.enabled || g.pitch <= 0 { return p }
+    geom.Pt { x: snap_axis(p.x, g.origin.x, g.pitch), y: snap_axis(p.y, g.origin.y, g.pitch) }
+}

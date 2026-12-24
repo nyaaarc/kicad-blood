@@ -1,0 +1,191 @@
+namespace drc
+
+fn level(r: DrcRules, code: str) -> Severity {
+    let result = if code == "silk_overlap" || code == "silk_over_copper" ||
+        code == "missing_courtyard" { Severity.Warning } else { Severity.Error }
+    for entry in r.levels { if entry.code == code { result = entry.severity } }
+    result
+}
+
+const NIL_UUID: str = "00000000-0000-0000-0000-000000000000"
+
+pub fn exclusion_key(board: DrcBoard, code: str, i: u64, j: Option<u64>) -> str {
+    let p = board.items[i].shape.anchor()
+    let other = if j is .Some(k) { board.items[k].uuid.clone() } else { NIL_UUID }
+    "${code}|${p.x}|${p.y}|${board.items[i].uuid}|$other"
+}
+
+// Imported KiCad markers may use a different point along the same pair.
+// Match by rule and affected UUIDs when both are available.
+fn excluded(board: DrcBoard, r: DrcRules, key: str, code: str, i: u64, j: Option<u64>) -> bool {
+    for entry in r.exclusions {
+        if entry == key { return true }
+        let fields = entry.split("|")
+        if fields.len() < 4 || fields[0] != code { continue }
+        let a: view str = board.items[i].uuid
+        if a.is_empty() { continue }
+        if j is .Some(k) {
+            if fields.len() < 5 { continue }
+            let b: view str = board.items[k].uuid
+            if (fields[3] == a && fields[4] == b) || (fields[3] == b && fields[4] == a) { return true }
+        } else if fields[3] == a && (fields.len() == 4 || fields[4] == NIL_UUID || fields[4].is_empty()) {
+            return true
+        }
+    }
+    false
+}
+
+fn Report.add(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u64>, code: str, description: str) {
+    let severity = level(r,code)
+    if severity is .Ignore { return }
+    let key = exclusion_key(b,code,i,j)
+    let skip = severity is .Exclusion || excluded(b,r,key,code,i,j)
+    if skip { report.summary.exclusions += 1 }
+    else if severity is .Warning { report.summary.warnings += 1 }
+    else { report.summary.errors += 1 }
+    let v = Violation { code: code.clone(), description: description.clone(), severity, excluded: skip,
+                        key: move key, first: i, second: j }
+    if code == "unconnected_items" {
+        if !skip { report.summary.unconnected += 1 }
+        report.unconnected_items.push(move v)
+    } else { report.violations.push(move v) }
+}
+
+fn single(mut out: Report, b: DrcBoard, r: DrcRules, i: u64) {
+    let item: view Item = b.items[i]
+    if item.kind is .Footprint && !item.courtyard {
+        out.add(b,r,i,.None,"missing_courtyard","Footprint has no courtyard")
+    }
+    if item.kind is .Track && item.width < r.track_width {
+        out.add(b,r,i,.None,"track_width","Track width below minimum (${item.width} nm < ${r.track_width} nm)")
+    }
+    if !(item.kind is .Via) { return }
+    let diameter = if item.microvia { r.microvia_diameter } else { r.via_diameter }
+    let drill = if item.microvia { r.microvia_drill } else { r.via_drill }
+    if item.width < diameter {
+        let code = if item.microvia { "microvia_diameter" } else { "via_diameter" }
+        out.add(b,r,i,.None,code,"Via diameter below minimum (${item.width} nm < $diameter nm)")
+    }
+    if item.drill < drill {
+        let code = if item.microvia { "microvia_drill_out_of_range" } else { "drill_out_of_range" }
+        out.add(b,r,i,.None,code,"Via drill below minimum (${item.drill} nm < $drill nm)")
+    }
+    if item.drill > item.width {
+        out.add(b,r,i,.None,"via_hole_larger_than_pad","Via hole larger than copper diameter")
+    } else if (item.width-item.drill)/2 < r.annular_width {
+        out.add(b,r,i,.None,"annular_width","Annular width below ${r.annular_width} nm")
+    }
+}
+
+fn class_clearance(r: DrcRules, a: Item) -> i64 {
+    for c in r.netclasses { if c.name == a.netclass { return c.clearance } }
+    r.clearance
+}
+
+fn matches(rule: ClearanceRule, a: Item, b: Item) -> bool {
+    (rule.net_a < 0 || rule.net_a == a.net) && (rule.net_b < 0 || rule.net_b == b.net) &&
+    (rule.uuid_a.is_empty() || rule.uuid_a == a.uuid) && (rule.uuid_b.is_empty() || rule.uuid_b == b.uuid) &&
+    (rule.class_a.is_empty() || rule.class_a == a.netclass) && (rule.class_b.is_empty() || rule.class_b == b.netclass)
+}
+
+fn spacing(r: DrcRules, a: Item, b: Item) -> i64 {
+    let base = std.num.max(class_clearance(r,a),class_clearance(r,b))
+    let layers = a.layers & b.layers
+    let result = 0i64
+    // Later selectors take precedence only on the layers they cover.
+    let idx = r.overrides.len()
+    while idx > 0 && layers != 0 {
+        idx -= 1
+        let rule: view ClearanceRule = r.overrides[idx]
+        if rule.layers != 0 && (layers & rule.layers) == 0 { continue }
+        if matches(rule,a,b) || matches(rule,b,a) {
+            result = std.num.max(result,rule.clearance)
+            if rule.layers == 0 { return result }
+            layers ^= layers & rule.layers
+        }
+    }
+    if layers != 0 { result = std.num.max(result,base) }
+    result
+}
+
+fn drill_copper(a: Item, b: Item, margin: i64) -> bool {
+    if a.drill == 0 || !copper(b.kind) { return false }
+    if !(a.kind is .Npth) && a.net > 0 && a.net == b.net { return false }
+    near(.Line(drill_path(a)),[],b.shape,b.holes,a.drill+b.width+2*margin,false)
+}
+
+fn prohibited(zone: Item, a: Item) -> bool {
+    let flag = match a.kind {
+        .Track => BAN_TRACKS,
+        .Via => BAN_VIAS,
+        .Pad | .Npth => BAN_PADS,
+        .Footprint => BAN_FOOTPRINTS,
+        _ => 0u64,
+    }
+    (zone.bans & flag) != 0 && too_close(zone,a,0,true)
+}
+
+fn surface(mut out: Report, b: DrcBoard, r: DrcRules, i: u64, j: u64) {
+    let a: view Item = b.items[i]
+    let c: view Item = b.items[j]
+    if a.kind is .Silk && (a.layers & c.mask_layers) != 0 && c.kind is .Pad &&
+        too_close(a,c,r.silk_clearance+c.mask_expansion,false) {
+        out.add(b,r,i,.Some(j),"silk_over_copper","Silkscreen on exposed pad")
+    }
+    if a.kind is .Keepout && (a.layers & c.layers) != 0 && prohibited(a,c) {
+        out.add(b,r,i,.Some(j),"zone_keepout","Item in keepout area")
+    }
+    if a.kind is .Edge && copper(c.kind) && too_close(a,c,r.copper_edge_clearance,r.copper_edge_clearance == 0) {
+        out.add(b,r,i,.Some(j),"copper_edge_clearance","Copper too close to board edge")
+    }
+    if (a.layers & c.layers) != 0 && drill_copper(a,c,r.hole_to_copper) {
+        out.add(b,r,i,.Some(j),"hole_to_copper","Hole too close to copper")
+    }
+}
+
+fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, pair: Pair) {
+    let i = pair.a
+    let j = pair.b
+    let a: view Item = b.items[i]
+    let c: view Item = b.items[j]
+    surface(mut out,b,r,i,j)
+    surface(mut out,b,r,j,i)
+    if (a.mask_layers & c.mask_layers) != 0 && a.kind is .Pad && c.kind is .Pad &&
+       too_close(a,c,r.solder_mask_bridge+a.mask_expansion+c.mask_expansion,false) {
+        out.add(b,r,i,.Some(j),"solder_mask_bridge","Insufficient solder mask bridge")
+    }
+    if (a.layers & c.layers) == 0 { return }
+    if a.drill > 0 && c.drill > 0 &&
+       lines_near(drill_path(a),drill_path(c),a.drill+c.drill+2*r.hole_clearance,false) {
+        out.add(b,r,i,.Some(j),"hole_clearance","Drilled holes too close")
+    }
+    if copper(a.kind) && copper(c.kind) {
+        if a.net > 0 && a.net == c.net {
+            if too_close(a,c,0,true) { sets.join(i,j) }
+        } else {
+            let limit = spacing(r,a,c)
+            if too_close(a,c,limit,limit == 0) {
+                out.add(b,r,i,.Some(j),"clearance","Copper clearance violation (minimum $limit nm)")
+            }
+        }
+    }
+    if a.kind is .Silk && c.kind is .Silk && too_close(a,c,r.silk_clearance,r.silk_clearance == 0) {
+        out.add(b,r,i,.Some(j),"silk_overlap","Silkscreen items overlap")
+    }
+    if a.kind is .Footprint && c.kind is .Footprint && a.courtyard && c.courtyard &&
+       too_close(a,c,0,false) {
+        out.add(b,r,i,.Some(j),"courtyards_overlap","Footprint courtyards overlap")
+    }
+}
+
+/// Reports borrow no geometry. Keep the board in the same order for writers.
+pub fn check(board: DrcBoard, rules: DrcRules) -> Report {
+    let result = Report {}
+    let sets = forest(board.items.len())
+    for i in 0..board.items.len() { single(mut result,board,rules,i) }
+    let pairs = candidates(board,rules)
+    result.candidates = pairs.len()
+    for p in pairs { inspect(mut result,mut sets,board,rules,p) }
+    nets(mut result,mut sets,board,rules)
+    result
+}

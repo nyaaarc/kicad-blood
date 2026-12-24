@@ -1,0 +1,193 @@
+namespace gui
+
+/// Inclusive 45-degree leg length, calculated entirely on the nm lattice.
+pub fn bend(a: geom.Pt, b: geom.Pt, posture: Posture) -> geom.Pt {
+    if posture == .Orthogonal { return geom.Pt { x: b.x, y: a.y } }
+    let dx = std.num.max(a.x, b.x).to_u64().wrapping_sub(std.num.min(a.x, b.x).to_u64())
+    let dy = std.num.max(a.y, b.y).to_u64().wrapping_sub(std.num.min(a.y, b.y).to_u64())
+    let d = std.num.min(dx, dy)
+    let x = if a.x > b.x { 0u64.wrapping_sub(d) } else { d }
+    let y = if a.y > b.y { 0u64.wrapping_sub(d) } else { d }
+    if posture == .DiagonalFirst {
+        return geom.Pt { x: a.x.to_u64().wrapping_add(x).to_i64(), y: a.y.to_u64().wrapping_add(y).to_i64() }
+    }
+    geom.Pt { x: b.x.to_u64().wrapping_sub(x).to_i64(), y: b.y.to_u64().wrapping_sub(y).to_i64() }
+}
+
+fn leg(mut items: Vec<Item>, e: Editor, a: geom.Pt, b: geom.Pt) {
+    if a != b {
+        items.push(Item { kind: .Track, a, b, layer: e.layers.active, width: e.track_width, net: e.route_net.clone() })
+    }
+}
+
+// A matching pad or via takes precedence over the grid. Use the same
+// endpoint for both the live preview and the command recorded on click.
+fn route_end(e: Editor) -> geom.Pt {
+    let raw = e.camera.screen_to_world(e.pointer)
+    if e.hit_test(raw) is .Some(id) {
+        let item = e.scene.items[id]
+        if (item.kind is .Pad | .Via) && item.net == e.route_net
+            && (item.kind == .Via || item.layer == e.layers.active) {
+            return item.a
+        }
+    }
+    e.cursor()
+}
+
+fn route_legs(e: Editor, end: geom.Pt) -> Vec<Item> {
+    let items: Vec<Item> = []
+    if e.route_start is .Some(start) {
+        let corner = bend(start, end, e.posture)
+        leg(mut items, e, start, corner)
+        leg(mut items, e, corner, end)
+    }
+    move items
+}
+
+pub fn Editor.route_preview(e: Editor) -> Vec<Item> {
+    route_legs(e, route_end(e))
+}
+
+fn route_click(mut e: Editor, next_layer: u64) {
+    if e.route_start.is_none() {
+        e.route_start = .Some(e.cursor())
+        e.route_net = ""
+        if e.hit_test(e.camera.screen_to_world(e.pointer)) is .Some(id) {
+            let item = e.scene.items[id]
+            if item.layer <= BACK {
+                e.route_net = item.net.clone()
+                if item.kind is .Pad | .Via { e.route_start = .Some(item.a) }
+                if item.kind != .Via { let _ok = e.layers.activate(item.layer) }
+            }
+        }
+        return
+    }
+    let p = route_end(e)
+    let items = route_legs(e, p)
+    if next_layer != e.layers.active {
+        if e.via_drill <= 0 || e.via_drill >= e.via_diameter { return }
+        items.push(Item { kind: .Via, layer: e.layers.active, a: p, width: e.via_diameter,
+                          drill: e.via_drill, net: e.route_net.clone() })
+    }
+    if items.is_empty() { return }
+    let cmd = Command { after: move items, layer_before: e.layers.active, layer_after: next_layer }
+    commit(mut e, move cmd)
+    e.route_start = .Some(p)
+}
+
+pub fn Editor.switch_layer(mut e: Editor, layer: u64) {
+    if layer > BACK || !e.layers.contains(layer) { return }
+    if e.route_start.is_some() && layer != e.layers.active {
+        route_click(mut e, layer)
+    } else {
+        let _ok = e.layers.activate(layer)
+    }
+}
+
+fn press(mut e: Editor) {
+    let p = e.cursor()
+    if e.tool == .Measure {
+        if e.ruler is .Some(r) && !r.complete {
+            e.ruler = .Some(Ruler { a: r.a, b: p, complete: true })
+        } else { e.ruler = .Some(Ruler { a: p, b: p }) }
+        return
+    }
+    if e.tool == .Route {
+        route_click(mut e, e.layers.active)
+        return
+    }
+    let hit = e.hit_test(e.camera.screen_to_world(e.pointer))
+    if e.tool == .Highlight {
+        e.highlighted = ""
+        if hit is .Some(id) { e.highlighted = e.scene.items[id].net.clone() }
+        return
+    }
+    e.selected = hit
+    e.drag = .None
+    if hit is .Some(id) {
+        let item = e.scene.items[id]
+        if e.tool == .Move || item.group != 0 || item.kind is .Footprint | .Symbol {
+            e.drag = .Some(Drag { id, group: item.group, start: p })
+        }
+    }
+}
+
+fn motion(mut e: Editor, p: Pixel) {
+    e.pointer = p
+    if e.ruler is .Some(r) && !r.complete { e.ruler = .Some(Ruler { a: r.a, b: e.cursor() }) }
+}
+
+/// Translate platform keystrokes into these semantic commands. Hosts own
+/// text editing and send the complete filter string in Query.
+@derive(Copy, Eq)
+pub enum Key { Escape, V, Posture, CtrlF, CtrlZ, CtrlY, Flip, NextViolation, PreviousViolation }
+
+pub enum Input {
+    Down(Pixel), Motion(Pixel), Up(Pixel), Pan(Pixel),
+    Zoom { at: Pixel, factor: f64 }, Fit(geom.BBox), Resize(Pixel),
+    Choose(Tool), Press(Key), Toggle(u64), Activate(u64),
+    Query(str), Focus(u64), Jump(u64),
+}
+
+fn keypress(mut e: Editor, key: Key) {
+    match key {
+        .Escape => {
+            e.choose(.Select)
+            e.highlighted = ""
+        },
+        .V => {
+            if e.route_start.is_some() {
+                e.switch_layer(if e.layers.active == FRONT { BACK } else { FRONT })
+            }
+        },
+        .Posture => {
+            e.posture = match e.posture {
+                .StraightFirst => .DiagonalFirst, .DiagonalFirst => .Orthogonal, .Orthogonal => .StraightFirst,
+            }
+        },
+        .CtrlF => { e.searching = true },
+        .CtrlZ => { let _ok = e.undo() },
+        .CtrlY => { let _ok = e.redo() },
+        .Flip => e.camera.flip(),
+        .NextViolation => e.navigate(true),
+        .PreviousViolation => e.navigate(false),
+    }
+}
+
+pub fn Editor.input(mut e: Editor, event: Input) {
+    match event {
+        .Down(p) => {
+            motion(mut e, p)
+            press(mut e)
+        },
+        .Motion(p) => motion(mut e, p),
+        .Up(p) => {
+            motion(mut e, p)
+            if e.drag is .Some(d) {
+                let drag = d
+                e.drag = .None
+                try { finish_drag(mut e, drag)? } catch { std.Overflow {} => { return } }
+            }
+        },
+        .Pan(d) => e.camera.pan(d.x, d.y),
+        .Zoom { at, factor } => {
+            e.camera.zoom_at(at, factor)
+            motion(mut e, at)
+        },
+        .Fit(bounds) => e.camera.fit(bounds, 24.0),
+        .Resize(size) => {
+            e.camera.width = size.x.max(1.0)
+            e.camera.height = size.y.max(1.0)
+        },
+        .Choose(t) => e.choose(t),
+        .Press(key) => keypress(mut e, key),
+        .Toggle(id) => e.layers.toggle(id),
+        .Activate(id) => e.switch_layer(id),
+        .Query(q) => {
+            e.query = q.clone()
+            e.searching = true
+        },
+        .Focus(id) => { let _ok = e.focus_item(id) },
+        .Jump(id) => { let _ok = e.jump(id) },
+    }
+}

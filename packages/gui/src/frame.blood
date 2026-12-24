@@ -1,0 +1,115 @@
+namespace gui
+
+/// Host draws a repeating dot grid behind the mesh at this origin and
+/// spacing. Coarsening the visible pitch never changes snapping.
+@derive(Copy)
+pub struct GridPattern { origin: Pixel, spacing: f64 }
+
+pub fn Editor.grid_pattern(e: Editor) -> Option<GridPattern> {
+    if !e.grid.enabled || e.grid.pitch <= 0 { return .None }
+    let step = e.grid.pitch.to_f64() * scale(e.camera)
+    if !(step > 0.0) { return .None }
+    while step < 8.0 { step *= 2.0 }
+    .Some(GridPattern { origin: e.camera.world_to_screen(e.grid.origin), spacing: step })
+}
+
+fn dim(rgba: u32) -> u32 { ((rgba >> 2) & 0x3f3f3f00u32) | (rgba & 255u32) }
+
+pub fn Editor.color(e: Editor, id: u64, layer_color: u32) -> u32 {
+    if e.selected == .Some(id) { return 0xffef86ff }
+    if !e.highlighted.is_empty() {
+        if e.scene.items[id].net == e.highlighted { return 0xffce54ff }
+        return dim(layer_color)
+    }
+    if e.scene.items[id].kind == .Footprint { return dim(layer_color) }
+    layer_color
+}
+
+fn offscreen(item: Item, c: Camera) -> bool {
+    if item.kind == .Zone || item.kind == .Arc { return false }
+    let a = c.world_to_screen(item.a)
+    let body = item.kind is .Via | .Pad | .Footprint | .Symbol
+    let b = if body { a } else { c.world_to_screen(item.b) }
+    let pad = if body { item.width.to_f64().hypot(item.height.to_f64()) } else { item.width.to_f64() }
+    let r = (pad * 0.5 * scale(c)).max(1.0)
+    a.x.max(b.x) < -r || a.y.max(b.y) < -r || a.x.min(b.x) > c.width + r || a.y.min(b.y) > c.height + r
+}
+
+fn paint_item(e: Editor, mut f: GuiFrame, id: u64, color: u32) {
+    let item = e.scene.items[id]
+    let c = e.camera
+    if e.drag is .Some(d) && in_group(item, id, d.id, d.group) {
+        // Translate the view for this item only; never mutate the scene in a preview.
+        let delta = drag_delta(e, d) ?? geom.Vec2 { x: 0, y: 0 }
+        c.center.x = c.center.x.saturating_sub(delta.x)
+        c.center.y = c.center.y.saturating_sub(delta.y)
+    }
+    if !offscreen(item, c) { f.tessellate(item, id, c, e.color(id, color)) }
+}
+
+fn paint_layer(e: Editor, mut f: GuiFrame, row: Layer, ids: Vec<u64>) {
+    if !row.visible { return }
+    // Draw pours and bodies behind conductors, even if the source file
+    // supplies footprints after their pads.
+    for phase in 0u64..3 {
+        for id in ids {
+            let k = e.scene.items[id].kind
+            let pass = if k == .Zone { 0u64 } else if k == .Footprint || k == .Symbol { 1u64 } else { 2u64 }
+            if pass == phase { paint_item(e, mut f, id, row.rgba) }
+        }
+    }
+}
+
+fn mark(mut f: GuiFrame, p: Pixel, r: f64, color: u32) {
+    f.stroke(Pixel { x: p.x - r, y: p.y - r }, Pixel { x: p.x + r, y: p.y + r }, 2.0, color)
+    f.stroke(Pixel { x: p.x + r, y: p.y - r }, Pixel { x: p.x - r, y: p.y + r }, 2.0, color)
+}
+
+fn overlay(e: Editor, mut f: GuiFrame) {
+    let first = f.triangles.len()
+    if e.layers.visible(MARKERS) {
+        for i in 0..e.scene.violations.len() {
+            let p = e.camera.world_to_screen(e.scene.violations[i].at)
+            if e.violation == .Some(i) { mark(mut f, p, 9.0, 0xffcb52ff) }
+            else { mark(mut f, p, 5.0, 0xff324cff) }
+        }
+    }
+    if e.ruler is .Some(r) {
+        let a = e.camera.world_to_screen(r.a)
+        let b = e.camera.world_to_screen(r.b)
+        f.stroke(a, b, 1.5, 0x61f6ffff)
+        mark(mut f, a, 3.0, 0x61f6ffff)
+        mark(mut f, b, 3.0, 0x61f6ffff)
+    }
+    if f.triangles.len() != first {
+        f.batches.push(Batch { item: NO_ITEM, layer: MARKERS, first, count: f.triangles.len() - first })
+    }
+    if e.route_start.is_some() {
+        let preview = e.route_preview()
+        for item in preview { f.tessellate(item, NO_ITEM, e.camera, 0xffe481ff) }
+    }
+}
+
+/// Reuse the host's frame allocations. Draw back-to-front, with the active
+/// copper layer above other copper and annotations above the board.
+pub fn Editor.render(e: Editor, mut f: GuiFrame) {
+    f.clear()
+    let buckets: Vec<Vec<u64>> = []
+    for _ in 0u64..42 { buckets.push([]) }
+    for id in 0..e.scene.items.len() {
+        let layer = e.scene.items[id].layer
+        if layer < buckets.len() { buckets[layer].push(id) }
+    }
+    for i in 0..e.layers.rows.len() {
+        let index = if e.camera.flipped { i } else { e.layers.rows.len() - 1 - i }
+        let row = e.layers.rows[index]
+        if row.id <= BACK && row.id != e.layers.active { paint_layer(e, mut f, row, buckets[row.id]) }
+    }
+    for row in e.layers.rows {
+        if row.id == e.layers.active { paint_layer(e, mut f, row, buckets[row.id]) }
+    }
+    for row in e.layers.rows {
+        if row.id > BACK { paint_layer(e, mut f, row, buckets[row.id]) }
+    }
+    overlay(e, mut f)
+}

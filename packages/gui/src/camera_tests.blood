@@ -1,0 +1,64 @@
+namespace gui
+
+fn pt(x: i64, y: i64) -> geom.Pt { geom.Pt { x, y } }
+fn px(x: f64, y: f64) -> Pixel { Pixel { x, y } }
+fn close(a: f64, b: f64) -> bool { (a - b).abs() < 0.0001 }
+fn camera() -> Camera { Camera { width: 800.0, height: 600.0, px_per_mm: 10.0 } }
+
+test "round trips on both sides even far from zero" {
+    let c = camera()
+    c.center = pt(9007199254740993, -9007199254740993)
+    for _ in 0u64..2 {
+        for i in -64i64..65 {
+            let p = pt(c.center.x + i * 100001, c.center.y - i * 77663)
+            assert c.screen_to_world(c.world_to_screen(p)) == p
+        }
+        c.flip()
+    }
+    let p = pt(c.center.x + 1000000, c.center.y)
+    assert close(c.world_to_screen(p).x, 410.0)
+    c.flip()
+    assert close(c.world_to_screen(p).x, 390.0)
+}
+
+test "pan cursor zoom and fit retain the anchor" {
+    let c = camera()
+    c.pan(10.0, -20.0)
+    assert c.center == pt(-1000000, 2000000)
+    c.flip()
+    c.pan(10.0, 20.0)
+    assert c.center == pt(0, 0)
+    let cursor = px(107.125, 201.25)
+    let anchor = c.screen_to_world(cursor)
+    c.zoom_at(cursor, 3.25)
+    assert c.screen_to_world(cursor) == anchor
+    assert close(c.px_per_mm, 32.5)
+    c.zoom_at(cursor, 0.0)
+    assert close(c.px_per_mm, 32.5)
+    c.fit(geom.BBox.new(pt(-3000000, 0), pt(5000000, 4000000)), 40.0)
+    assert c.center == pt(1000000, 2000000)
+    assert close(c.px_per_mm, 90.0)
+    assert close(c.world_to_screen(pt(5000000, 0)).x, 40.0)
+    c.fit(geom.BBox.new(pt(11, 33), pt(11, 33)), 0.0)
+    assert c.center == pt(11, 33) && close(c.px_per_mm, 90.0)
+}
+
+test "metric and imperial grids handle negative ties offsets and limits" {
+    assert Grid.metric(50).pitch == 50000
+    assert Grid.metric(5000).pitch == 5000000
+    assert Grid.imperial(100).pitch == 2540000
+    let g = Grid.imperial(1)
+    assert g.snap(pt(-12700, 12700)) == pt(-25400, 25400)
+    g.origin = pt(1, -1)
+    assert g.snap(pt(12700, -12700)) == g.origin
+    g.enabled = false
+    assert g.snap(pt(555, 9)) == pt(555, 9)
+    let limits = Grid { pitch: 10 }
+    assert limits.snap(pt(std.i64.MIN, std.i64.MAX)) == pt(-9223372036854775800, 9223372036854775800)
+    let e = Editor.new(Scene {}, 0)
+    e.grid = Grid.metric(50)
+    let .Some(pattern) = e.grid_pattern() else { assert false
+        return
+    }
+    assert close(pattern.spacing, 8.0)
+}

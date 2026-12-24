@@ -1,0 +1,150 @@
+namespace gui
+
+pub const FRONT: u64 = 0
+pub const BACK: u64 = 31
+pub const F_SILK: u64 = 32
+pub const B_SILK: u64 = 33
+pub const F_MASK: u64 = 34
+pub const B_MASK: u64 = 35
+pub const F_COURTYARD: u64 = 36
+pub const B_COURTYARD: u64 = 37
+pub const EDGE: u64 = 38
+pub const RATSNEST: u64 = 39
+pub const MARKERS: u64 = 40
+pub const SCHEMATIC: u64 = 41
+pub const NO_ITEM: u64 = 18446744073709551615u64
+
+@derive(Copy)
+pub struct Layer {
+    id: u64
+    visible: bool = true
+    rgba: u32
+}
+
+pub fn Layer.name(l: Layer) -> str {
+    match l.id {
+        0 => "F.Cu", 31 => "B.Cu",
+        32 => "F.SilkS", 33 => "B.SilkS",
+        34 => "F.Mask", 35 => "B.Mask",
+        36 => "F.CrtYd", 37 => "B.CrtYd",
+        38 => "Edge.Cuts", 39 => "Ratsnest",
+        40 => "DRC/ERC", 41 => "Schematic",
+        _ => "In${l.id}.Cu",
+    }
+}
+
+pub struct Layers {
+    rows: Vec<Layer>
+    active: u64 = FRONT
+}
+
+pub fn Layers.new(inner_count: u64) -> Layers {
+    let rows: Vec<Layer> = [Layer { id: FRONT, rgba: 0xe45950ff }]
+    let inner_colors: [u32; 4] = [0x59c689ff, 0xe79745ff, 0x9685eaff, 0x67d9e9ff]
+    for i in 0u64..std.num.min(inner_count, 30u64) {
+        rows.push(Layer { id: i + 1, rgba: inner_colors[i % 4] })
+    }
+    let colors: [u32; 11] = [0x528de4ff, 0xf2f4e6ff, 0xb4bfd1ff, 0xaf6ecccc, 0x78a0cacc,
+        0xf374d4ff, 0x87c1ebff, 0xeac852ff, 0x9db8ccff, 0xff324cff, 0x63caaaff]
+    for i in 0u64..11 { rows.push(Layer { id: BACK + i, rgba: colors[i] }) }
+    Layers { rows: move rows }
+}
+
+pub fn Layers.contains(l: Layers, id: u64) -> bool {
+    for row in l.rows { if row.id == id { return true } }
+    false
+}
+
+pub fn Layers.visible(l: Layers, id: u64) -> bool {
+    for row in l.rows { if row.id == id { return row.visible } }
+    false
+}
+
+pub fn Layers.toggle(mut l: Layers, id: u64) {
+    for i in 0..l.rows.len() {
+        if l.rows[i].id == id { l.rows[i].visible = !l.rows[i].visible }
+    }
+}
+
+pub fn Layers.activate(mut l: Layers, id: u64) -> bool {
+    for i in 0..l.rows.len() {
+        if l.rows[i].id == id && id <= BACK {
+            l.active = id
+            l.rows[i].visible = true
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Track, Arc, Pad, Via, Zone, Outline, Silk, Courtyard, Rat, Footprint, Wire, Symbol }
+
+@derive(Copy, Eq)
+pub enum PadShape { Circle, Rect, Oval, RoundRect }
+
+/// Positions are absolute nm. Strokes use a/b and width, arcs also use mid.
+/// Pads, footprint bodies and symbols use center a, full width/height and
+/// clockwise degrees. Vias use width as outside diameter. A zone is one
+/// simple ring. Link footprint graphics and pads by a shared nonzero group.
+pub struct Item {
+    kind: Kind
+    layer: u64 = FRONT
+    a: geom.Pt
+    b: geom.Pt = geom.Pt { x: 0, y: 0 }
+    mid: geom.Pt = geom.Pt { x: 0, y: 0 }
+    width: i64 = 200000
+    height: i64 = 200000
+    shape: PadShape = .Rect
+    radius: i64 = 0
+    degrees: f64 = 0.0
+    drill: i64 = 0
+    polygon: Vec<geom.Pt> = []
+    group: u64 = 0
+    reference: str = ""
+    value: str = ""
+    net: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum CheckKind { Drc, Erc }
+
+pub struct Violation { kind: CheckKind, at: geom.Pt, message: str }
+
+pub struct Scene {
+    items: Vec<Item> = []
+    violations: Vec<Violation> = []
+}
+
+/// IDs are stable vector indices. Populate the scene before editing.
+pub fn Scene.add(mut s: Scene, move item: Item) -> u64 {
+    let id = s.items.len()
+    s.items.push(move item)
+    id
+}
+
+pub fn Scene.search(s: Scene, query: str) -> Vec<u64> {
+    let q = std.text.lower(query)
+    let hits: Vec<u64> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if q.is_empty() || std.text.contains(std.text.lower(item.reference), q)
+            || std.text.contains(std.text.lower(item.value), q)
+            || std.text.contains(std.text.lower(item.net), q) { hits.push(i) }
+    }
+    move hits
+}
+
+fn corner_radius(item: Item) -> f64 {
+    let limit = std.num.min(item.width, item.height).to_f64() * 0.5
+    if item.kind != .Pad { return 0.0 }
+    match item.shape {
+        .Rect => 0.0, .Circle => item.width.to_f64() * 0.5,
+        .Oval => limit, .RoundRect => item.radius.to_f64().max(0.0).min(limit),
+    }
+}
+
+fn in_group(item: Item, id: u64, target: u64, group: u64) -> bool {
+    id == target || (group != 0 && group == item.group)
+}
+

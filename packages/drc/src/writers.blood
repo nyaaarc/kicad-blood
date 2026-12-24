@@ -1,0 +1,94 @@
+namespace drc
+
+/// Supply the board filename, RFC 3339 creation time and target KiCad
+/// version at the application boundary. The writers have no clock or I/O.
+pub struct ReportInfo { source: str, date: str, kicad_version: str }
+
+fn severity_name(v: Violation) -> str {
+    if v.severity is .Warning { "warning" } else { "error" }
+}
+
+fn describe(a: Item) -> str {
+    if !a.description.is_empty() { return a.description.clone() }
+    match a.kind {
+        .Track => if a.shape is .Bend(_) { "Arc" } else { "Track" },
+        .Via => if a.microvia { "Microvia" } else { "Via" },
+        .Pad => "Pad",
+        .Npth => "Non-plated hole",
+        .Zone => "Zone",
+        .Edge => "Edge.Cuts",
+        .Silk => "Silkscreen",
+        .Footprint => "Footprint",
+        .Keepout => "Keepout",
+    }
+}
+
+fn json_item(mut out: str, a: Item) {
+    let p = a.shape.anchor()
+    out.push("{\"uuid\":")
+    out.push(std.json.encode(a.uuid))
+    out.push(",\"description\":")
+    out.push(std.json.encode(describe(a)))
+    out.push(",\"pos\":{\"x\":${geom.format_mm(p.x)},\"y\":${geom.format_mm(p.y)}}}")
+}
+
+fn json_section(mut out: str, b: DrcBoard, violations: Vec<Violation>) {
+    out.push("[")
+    for i in 0..violations.len() {
+        let v: view Violation = violations[i]
+        if i != 0 { out.push(",") }
+        out.push("{\"type\":")
+        out.push(std.json.encode(v.code))
+        out.push(",\"description\":")
+        out.push(std.json.encode(v.description))
+        out.push(",\"severity\":\"${severity_name(v)}\",\"excluded\":${v.excluded},\"items\":[")
+        json_item(mut out,b.items[v.first])
+        if v.second is .Some(j) {
+            out.push(",")
+            json_item(mut out,b.items[j])
+        }
+        out.push("]}")
+    }
+    out.push("]")
+}
+
+/// DRC v1 JSON. Item UUIDs are preserved verbatim from the board adapter.
+pub fn json_report(b: DrcBoard, result: Report, info: ReportInfo) -> str {
+    let out = "{\"$$schema\":\"https://schemas.kicad.org/drc.v1.json\",\"source\":"
+    out.push(std.json.encode(info.source))
+    out.push(",\"date\":")
+    out.push(std.json.encode(info.date))
+    out.push(",\"kicad_version\":")
+    out.push(std.json.encode(info.kicad_version))
+    out.push(",\"coordinate_units\":\"mm\",\"violations\":")
+    json_section(mut out,b,result.violations)
+    out.push(",\"unconnected_items\":")
+    json_section(mut out,b,result.unconnected_items)
+    out.push(",\"schematic_parity\":[]}\n")
+    out
+}
+
+fn text_item(mut out: str, item: Item) {
+    let p = item.shape.anchor()
+    out.push("    @(${geom.format_mm(p.x)} mm, ${geom.format_mm(p.y)} mm): ${describe(item)}\n")
+}
+
+fn text_section(mut out: str, b: DrcBoard, violations: Vec<Violation>) {
+    for v in violations {
+        out.push("[${v.code}]: ${v.description}\n    Rule: ${v.code}; ${severity_name(v)}")
+        if v.excluded { out.push(" (excluded)") }
+        out.push("\n")
+        text_item(mut out,b.items[v.first])
+        if v.second is .Some(j) { text_item(mut out,b.items[j]) }
+    }
+}
+
+pub fn text_report(b: DrcBoard, result: Report, info: ReportInfo) -> str {
+    let out = "** Drc report for ${info.source} **\n** Created on ${info.date} **\n\n"
+    out.push("** Found ${result.violations.len()} DRC violations **\n")
+    text_section(mut out,b,result.violations)
+    out.push("\n** Found ${result.unconnected_items.len()} unconnected pads **\n")
+    text_section(mut out,b,result.unconnected_items)
+    out.push("\n** Found 0 Footprint errors **\n\n** End of Report **\n")
+    out
+}

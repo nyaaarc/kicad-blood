@@ -1,0 +1,89 @@
+namespace drc
+
+struct Forest { parent: Vec<u64>, size: Vec<u64> }
+
+fn forest(n: u64) -> Forest {
+    let parent = Vec.with_capacity<u64>(n)
+    let size = Vec.with_capacity<u64>(n)
+    for i in 0..n { parent.push(i)
+        size.push(1) }
+    Forest { parent: move parent, size: move size }
+}
+
+fn Forest.root(mut f: Forest, index: u64) -> u64 {
+    let i = index
+    while f.parent[i] != i {
+        let grand = f.parent[f.parent[i]]
+        f.parent[i] = grand
+        i = grand
+    }
+    i
+}
+
+fn Forest.join(mut f: Forest, a: u64, b: u64) {
+    let x = f.root(a)
+    let y = f.root(b)
+    if x == y { return }
+    if f.size[x] < f.size[y] {
+        f.parent[x] = y
+        let count = f.size[x]
+        f.size[y] += count
+    } else {
+        f.parent[y] = x
+        let count = f.size[y]
+        f.size[x] += count
+    }
+}
+
+// Routing lengths are measured per primitive, rounded to the nearest nm.
+// An adapter may provide a measured length, including vertical via travel.
+fn route_length(item: Item) -> i64 {
+    if item.length_nm is .Some(n) { return n }
+    if !(item.kind is .Track) { return 0 }
+    if bend(item.shape) is .Some(a) {
+        let angle = std.f64.atan2(a.start.cross(a.end).to_f64(),a.start.dot(a.end).to_f64())
+        if angle < 0.0 { angle += std.f64.TAU }
+        let radius = std.f64.sqrt(a.r2.to_f64()) / a.d.to_f64()
+        return (radius*angle+0.5).to_i64()
+    }
+    let line = simple_line(item.shape)
+    let dx = line.b.x.to_f64()-line.a.x.to_f64()
+    let dy = line.b.y.to_f64()-line.a.y.to_f64()
+    (std.f64.sqrt(dx*dx+dy*dy)+0.5).to_i64()
+}
+
+fn nets(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules) {
+    let first = Map.new<i64,u64>()
+    let totals = Map.new<i64,i64>()
+    let measure = !r.lengths.is_empty() || !r.pairs.is_empty()
+    // Emit one missing connection per additional component on each net.
+    for i in 0..b.items.len() {
+        let item: view Item = b.items[i]
+        if !copper(item.kind) || item.net <= 0 { continue }
+        if measure {
+            let current = totals.get(item.net) ?? 0
+            totals.insert(item.net,current.checked_add(route_length(item)) ?? std.i64.MAX)
+        }
+        if sets.root(i) != i { continue }
+        if first.lookup(item.net) is .Some(j) {
+            out.add(b,r,j,.Some(i),"unconnected_items","Missing connection on net ${item.net}")
+        } else { first.insert(item.net,i) }
+    }
+    for rule in r.lengths {
+        let .Some(i) = first.lookup(rule.net) else { continue }
+        let length = totals.get(rule.net) ?? 0
+        if length < rule.minimum || length > rule.maximum {
+            out.add(b,r,i,.None,"length_out_of_range","Routed length $length nm outside allowed range")
+        }
+    }
+    for pair in r.pairs {
+        let .Some(i) = first.lookup(pair.positive) else { continue }
+        let .Some(j) = first.lookup(pair.negative) else { continue }
+        let a = totals.get(pair.positive) ?? 0
+        let c = totals.get(pair.negative) ?? 0
+        let skew = std.num.max(a,c)-std.num.min(a,c)
+        if skew > pair.max_skew {
+            out.add(b,r,i,.Some(j),"skew_out_of_range","Differential pair skew $skew nm exceeds ${pair.max_skew} nm")
+        }
+    }
+}

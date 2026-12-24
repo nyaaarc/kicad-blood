@@ -1,0 +1,132 @@
+namespace gui
+
+fn draw(item: Item) -> GuiFrame {
+    let f = GuiFrame {}
+    f.tessellate(item, 7, camera(), 0x123456ff)
+    move f
+}
+
+fn at(f: GuiFrame, id: u32) -> Pixel {
+    let p = f.vertices[id.to_u64()]
+    px(p.x.to_f64(), p.y.to_f64())
+}
+
+fn covers(f: GuiFrame, point: Pixel) -> bool {
+    for t in f.triangles {
+        let a = at(f, t.a)
+        let b = at(f, t.b)
+        let c = at(f, t.c)
+        let x = area2(a, b, point)
+        let y = area2(b, c, point)
+        let z = area2(c, a, point)
+        if (x >= 0.0 && y >= 0.0 && z >= 0.0) || (x <= 0.0 && y <= 0.0 && z <= 0.0) { return true }
+    }
+    false
+}
+
+fn bounds_match(f: GuiFrame, lo: Pixel, hi: Pixel) -> bool {
+    let min = px(1.0e10, 1.0e10)
+    let max = px(-1.0e10, -1.0e10)
+    for t in f.triangles {
+        let vertices = [t.a, t.b, t.c]
+        for id in vertices {
+            let v = at(f, id)
+            min.x = min.x.min(v.x)
+            min.y = min.y.min(v.y)
+            max.x = max.x.max(v.x)
+            max.y = max.y.max(v.y)
+        }
+    }
+    close(min.x, lo.x) && close(min.y, lo.y) && close(max.x, hi.x) && close(max.y, hi.y)
+}
+
+test "capsule bounds and degenerate segment" {
+    let track = Item { kind: .Track, a: pt(0, 0), b: pt(2000000, 0), width: 1000000 }
+    let f = draw(track)
+    assert f.triangles.len() == 18 && f.lines.len() == 1
+    assert f.batches[0].item == 7 && f.batches[0].count == 18
+    assert bounds_match(f, px(395.0, 295.0), px(425.0, 305.0))
+    assert covers(f, px(396.0, 300.0))
+    assert !covers(f, px(396.0, 296.0))
+    track.b = track.a
+    let dot = draw(track)
+    assert dot.triangles.len() == 16
+    assert bounds_match(dot, px(395.0, 295.0), px(405.0, 305.0))
+}
+
+test "rect circle oval rotated and roundrect pad bounds" {
+    let pad = Item { kind: .Pad, a: pt(0, 0), width: 2000000, height: 1000000 }
+    let rect = draw(pad)
+    assert rect.triangles.len() == 2 && bounds_match(rect, px(390.0, 295.0), px(410.0, 305.0))
+    pad.degrees = 90.0
+    let turned = draw(pad)
+    assert bounds_match(turned, px(395.0, 290.0), px(405.0, 310.0))
+    pad.shape = .Oval
+    let oval = draw(pad)
+    assert oval.triangles.len() == 18 && bounds_match(oval, px(395.0, 290.0), px(405.0, 310.0))
+    pad.shape = .RoundRect
+    pad.radius = 300000
+    let rounded_pad = draw(pad)
+    assert rounded_pad.triangles.len() == 18
+    assert bounds_match(rounded_pad, px(395.0, 290.0), px(405.0, 310.0))
+    assert !covers(rounded_pad, px(395.2, 290.2))
+    pad.shape = .Circle
+    let disk = draw(pad)
+    assert disk.triangles.len() == 24 && bounds_match(disk, px(390.0, 290.0), px(410.0, 310.0))
+}
+
+test "annulus has a real unpainted drill" {
+    let via = Item { kind: .Via, a: pt(0, 0), width: 1000000, drill: 500000 }
+    let f = draw(via)
+    assert f.triangles.len() == 32 && f.vertices.len() == 32
+    assert bounds_match(f, px(395.0, 295.0), px(405.0, 305.0))
+    assert !covers(f, px(400.0, 300.0)) && !covers(f, px(402.0, 300.0))
+    assert covers(f, px(403.0, 300.0))
+    via.drill = via.width
+    assert draw(via).triangles.is_empty()
+}
+
+test "ear clipping keeps a concavity open in either winding" {
+    let polygon: Vec<geom.Pt> = [pt(0,0), pt(3000000,0), pt(3000000,1000000),
+        pt(1000000,1000000), pt(1000000,3000000), pt(0,3000000), pt(0,0)]
+    let f = GuiFrame {}
+    for _ in 0u64..2 {
+        f.clear()
+        assert f.zone(polygon, camera(), 0xffffffff)
+        assert f.triangles.len() == 4 && f.vertices.len() == 6
+        assert bounds_match(f, px(400.0, 300.0), px(430.0, 330.0))
+        assert !covers(f, px(420.0, 320.0)) && covers(f, px(405.0, 320.0))
+        polygon.reverse()
+    }
+    let flat: Vec<geom.Pt> = [pt(0, 0), pt(1, 1), pt(2, 2)]
+    assert !f.zone(flat, camera(), 0xffffffff)
+    assert f.rejected_zones == 1 && f.triangles.len() == 4 && f.vertices.len() == 6
+}
+
+test "arc uses its midpoint and survives flip and collinearity" {
+    let arc = Item { kind: .Arc, a: pt(-1000000, 0), mid: pt(0, -1000000), b: pt(1000000, 0), width: 200000 }
+    let c = camera()
+    for _ in 0u64..2 {
+        let f = GuiFrame {}
+        f.tessellate(arc, 4, c, 1)
+        assert f.lines.len() == 12 && f.triangles.len() == 40
+        assert covers(f, px(400.0, 290.0)) && !covers(f, px(400.0, 300.0))
+        assert bounds_match(f, px(389.0, 289.0), px(411.0, 301.0))
+        c.flip()
+    }
+    arc.mid = pt(0, 0)
+    assert draw(arc).lines.len() == 1
+}
+
+test "all annotation strokes batch beyond 256 and buffers reset" {
+    let kinds = [Kind.Outline, Kind.Silk, Kind.Courtyard, Kind.Rat, Kind.Wire]
+    let f = GuiFrame {}
+    for i in 0u64..600 {
+        let item = Item { kind: kinds[i % 5], a: pt(0,0), b: pt(2000000, 0) }
+        f.tessellate(item, i, camera(), 1)
+    }
+    assert f.lines.len() == 600 && f.batches.len() == 600 && f.triangles.len() == 10800
+    assert f.batches[599].first == 10782
+    f.clear()
+    assert f.lines.is_empty() && f.batches.is_empty() && f.vertices.is_empty() && f.triangles.is_empty()
+}

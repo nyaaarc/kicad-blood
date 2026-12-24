@@ -1,0 +1,184 @@
+namespace drc
+
+// Arc predicates use numerators over a positive common denominator.
+// All radical comparisons check signs before squaring, including equality.
+// No angle sampling, epsilon or floating point is involved in clearance.
+fn big(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(n) }
+fn sq(n: std.bigint.BigInt) -> std.bigint.BigInt { n.mul(n) }
+fn sign(n: std.bigint.BigInt) -> i64 {
+    if n.is_zero() { 0 } else if n.is_neg() { -1 } else { 1 }
+}
+
+struct V { x: std.bigint.BigInt, y: std.bigint.BigInt }
+
+fn vec(p: geom.Pt) -> V { V { x: big(p.x), y: big(p.y) } }
+fn V.minus(a: V, b: V) -> V { V { x: a.x.sub(b.x), y: a.y.sub(b.y) } }
+fn V.plus(a: V, b: V) -> V { V { x: a.x.add(b.x), y: a.y.add(b.y) } }
+fn V.scale(a: V, n: std.bigint.BigInt) -> V { V { x: a.x.mul(n), y: a.y.mul(n) } }
+fn V.dot(a: V, b: V) -> std.bigint.BigInt { a.x.mul(b.x).add(a.y.mul(b.y)) }
+fn V.cross(a: V, b: V) -> std.bigint.BigInt { a.x.mul(b.y).sub(a.y.mul(b.x)) }
+fn V.norm(a: V) -> std.bigint.BigInt { a.dot(a) }
+fn V.normal(a: V) -> V { V { x: a.y.neg(), y: a.x.clone() } }
+
+// Sign of a + b sqrt(c).
+fn radical(a: std.bigint.BigInt, b: std.bigint.BigInt, c: std.bigint.BigInt) -> i64 {
+    if b.is_zero() || c.is_zero() { return sign(a) }
+    if a.is_zero() || sign(a) == sign(b) { return sign(b) }
+    sign(a) * sign(sq(a).sub(sq(b).mul(c)))
+}
+
+// Sign of a + b sqrt(c) + e sqrt(f).
+fn two_roots(a: std.bigint.BigInt, b: std.bigint.BigInt, c: std.bigint.BigInt,
+             e: std.bigint.BigInt, f: std.bigint.BigInt) -> i64 {
+    let left = radical(a,b,c)
+    if e.is_zero() || f.is_zero() { return left }
+    if left == 0 || left == sign(e) { return sign(e) }
+    let base = sq(a).add(sq(b).mul(c)).sub(sq(e).mul(f))
+    left * radical(base, a.mul(b).mul(big(2)), c)
+}
+
+// Sign of sqrt(a) + s sqrt(b) + t sqrt(c) - d, s,t in {-1,1}.
+fn three_roots(a: std.bigint.BigInt, b: std.bigint.BigInt, s: i64,
+               c: std.bigint.BigInt, t: i64, d: std.bigint.BigInt) -> i64 {
+    let left = if s < 0 { sign(a.sub(b)) } else { sign(a.add(b)) }
+    let right = radical(d,big(-t),c)
+    if left != right { return left - right }
+    let base = a.add(b).sub(sq(d)).sub(c)
+    left * two_roots(base,big(2*s),a.mul(b),d.mul(big(2*t)),c)
+}
+
+fn within(comparison: i64, inclusive: bool) -> bool {
+    comparison < 0 || (inclusive && comparison == 0)
+}
+
+// |sqrt(a) - sqrt(b)| compared with sqrt(limit).
+fn radial(a: std.bigint.BigInt, b: std.bigint.BigInt,
+          limit: std.bigint.BigInt, inclusive: bool) -> bool {
+    within(radical(a.add(b).sub(limit),big(-2),a.mul(b)),inclusive)
+}
+
+struct CircleArc {
+    arc: geom.Arc
+    center: V
+    d: std.bigint.BigInt
+    r2: std.bigint.BigInt
+    start: V
+    end: V
+}
+
+// Solve the two perpendicular bisector equations relative to start.
+// Normalize to a counterclockwise sweep. Collinear bends become segments.
+fn circle(a: geom.Arc) -> Option<CircleArc> {
+    let base = vec(a.start)
+    let u = vec(a.mid).minus(base)
+    let v = vec(a.end).minus(base)
+    let det = u.cross(v)
+    if det.is_zero() { return .None }
+    let d = det.abs().mul(big(2))
+    let offset = u.normal().scale(v.norm()).minus(v.normal().scale(u.norm())).scale(big(sign(det)))
+    let center = base.scale(d).plus(offset)
+    let first = offset.scale(big(-1))
+    let last = v.scale(d).minus(offset)
+    if det.is_neg() {
+        return .Some(CircleArc { arc: a, center: move center, d: move d, r2: offset.norm(), start: move last, end: move first })
+    }
+    .Some(CircleArc { arc: a, center: move center, d: move d, r2: offset.norm(), start: move first, end: move last })
+}
+
+// Test a direction x + y sqrt(q) against the sweep, including major arcs.
+fn CircleArc.covers(a: CircleArc, x: V, y: V, q: std.bigint.BigInt) -> bool {
+    let after = radical(a.start.cross(x),a.start.cross(y),q) >= 0
+    let before = radical(x.cross(a.end),y.cross(a.end),q) >= 0
+    if a.start.cross(a.end).is_neg() { after || before } else { after && before }
+}
+
+fn CircleArc.has(a: CircleArc, v: V) -> bool {
+    a.covers(v,v,big(0))
+}
+
+fn CircleArc.relative(a: CircleArc, p: geom.Pt) -> V {
+    vec(p).scale(a.d).minus(a.center)
+}
+
+fn arc_point(a: CircleArc, p: geom.Pt, gap: i64, inclusive: bool) -> bool {
+    let v = a.relative(p)
+    if !a.has(v) { return false }
+    radial(v.norm().mul(big(4)), a.r2.mul(big(4)), sq(a.d.mul(big(gap))),inclusive)
+}
+
+fn arc_line(a: CircleArc, l: geom.Seg, gap: i64, inclusive: bool) -> bool {
+    if lines_near(point_line(a.arc.start),l,gap,inclusive) ||
+       lines_near(point_line(a.arc.end),l,gap,inclusive) ||
+       arc_point(a,l.a,gap,inclusive) || arc_point(a,l.b,gap,inclusive) { return true }
+    if l.a == l.b { return false }
+    let u = a.relative(l.a)
+    let v = a.relative(l.b).minus(u)
+    let n = v.norm()
+    let k = v.cross(u)
+    let foot = v.normal().scale(k)
+    let t = v.dot(u).neg()
+    let q = n.mul(a.r2).sub(sq(k))
+    if !q.is_neg() && (gap > 0 || inclusive) {
+        for s in [-1i64,1i64] {
+            if radical(t,big(s),q) >= 0 && radical(t.sub(n),big(s),q) <= 0 &&
+               a.covers(foot,v.scale(big(s)),q) { return true }
+        }
+    }
+    // An interior stationary minimum lies on the normal to the line.
+    !t.is_neg() && t <= n && a.has(foot) &&
+        radial(sq(k).mul(big(4)),n.mul(a.r2).mul(big(4)),n.mul(sq(a.d.mul(big(gap)))),inclusive)
+}
+
+fn arcs_near(a: CircleArc, b: CircleArc, gap: i64, inclusive: bool) -> bool {
+    if arc_line(a,point_line(b.arc.start),gap,inclusive) || arc_line(a,point_line(b.arc.end),gap,inclusive) ||
+       arc_point(b,a.arc.start,gap,inclusive) || arc_point(b,a.arc.end,gap,inclusive) { return true }
+    let delta = b.center.scale(a.d).minus(a.center.scale(b.d))
+    let n = delta.norm()
+    if n.is_zero() { return false }
+    let ra = a.r2.mul(sq(b.d))
+    let rb = b.r2.mul(sq(a.d))
+    let k = n.add(ra).sub(rb)
+    let q = n.mul(ra).mul(big(4)).sub(sq(k))
+    if !q.is_neg() && (gap > 0 || inclusive) {
+        let from_a = delta.scale(k)
+        let from_b = delta.scale(k.sub(n.mul(big(2))))
+        for s in [-1i64,1i64] {
+            let normal = delta.normal().scale(big(s))
+            if a.covers(from_a,normal,q) && b.covers(from_b,normal,q) { return true }
+        }
+    }
+    // At any other interior minimum both normals lie on the centre line.
+    let limit = a.d.mul(b.d).mul(big(gap))
+    for i in [-1i64,1i64] {
+        if !a.has(delta.scale(big(i))) { continue }
+        for j in [-1i64,1i64] {
+            if !b.has(delta.scale(big(j))) { continue }
+            let d = n.mul(big(4))
+            let x = ra.mul(big(4))
+            let y = rb.mul(big(4))
+            if within(three_roots(d,x,-i,y,j,limit),inclusive) &&
+               within(-three_roots(d,x,-i,y,j,limit.neg()),inclusive) { return true }
+        }
+    }
+    false
+}
+
+fn coord(n: std.bigint.BigInt, d: std.bigint.BigInt) -> i64 {
+    let v = n.div(d) ?? big(0)
+    v.to_i64_checked() ?? (if v.is_neg() { std.i64.MIN } else { std.i64.MAX })
+}
+
+// Only include cardinal extrema on the actual sweep. An upper bound on
+// the radius using the L1 norm avoids rounding an irrational number down.
+fn arc_bounds(arc: geom.Arc) -> geom.BBox {
+    let box = geom.BBox.new(arc.start,arc.end)
+    let .Some(a) = circle(arc) else { return box }
+    let r = a.start.x.abs().add(a.start.y.abs()).add(a.d)
+    let x = vec(geom.Pt { x: 1, y: 0 })
+    let y = x.normal()
+    if a.has(x) { box.max.x = coord(a.center.x.add(r),a.d) }
+    if a.has(y) { box.max.y = coord(a.center.y.add(r),a.d) }
+    if a.has(x.scale(big(-1))) { box.min.x = coord(a.center.x.sub(r),a.d) }
+    if a.has(y.scale(big(-1))) { box.min.y = coord(a.center.y.sub(r),a.d) }
+    box
+}

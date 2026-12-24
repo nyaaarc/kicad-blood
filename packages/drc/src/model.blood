@@ -1,0 +1,139 @@
+namespace drc
+
+/// One electrically continuous feature per item. Supply one zone per filled
+/// island and one footprint per side, with already transformed outlines.
+@derive(Copy, Eq)
+pub enum Kind { Track, Via, Pad, Npth, Zone, Edge, Silk, Footprint, Keepout }
+
+/// Point + width is a disk. Line + width is a capsule. Area is a filled
+/// polygon, optionally dilated by half the width. Holes are unfilled rings.
+pub enum Shape {
+    Point(geom.Pt)
+    Line(geom.Seg)
+    Bend(geom.Arc)
+    Area(geom.Poly)
+}
+
+pub const BAN_TRACKS: u64 = 1
+pub const BAN_VIAS: u64 = 2
+pub const BAN_PADS: u64 = 4
+pub const BAN_FOOTPRINTS: u64 = 8
+
+pub struct Item {
+    uuid: str
+    description: str = ""
+    kind: Kind
+    shape: Shape
+    holes: Vec<geom.Poly> = []
+    width: i64 = 0
+    /// Bitset, one bit per stackup layer. Map silk, mask and courtyard
+    /// onto the corresponding outer copper bit. Edge applies to all.
+    layers: u64 = 1
+    net: i64 = 0
+    netclass: str = ""
+    /// Drill diameter. Defaults to a circular hole at the shape anchor.
+    /// For slots or offset holes supply the explicit drill centre line.
+    drill: i64 = 0
+    slot: Option<geom.Seg> = .None
+    microvia: bool = false
+    mask_layers: u64 = 0
+    mask_expansion: i64 = 0
+    bans: u64 = 15
+    /// False for footprints represented only by body geometry or an anchor.
+    courtyard: bool = true
+    /// Optional measured routed length, including any vertical via span.
+    length_nm: Option<i64> = .None
+}
+
+pub struct DrcBoard { items: Vec<Item> = [] }
+
+pub struct NetClass { name: str, clearance: i64 }
+
+/// Last matching override wins. Empty names, zero layer mask and -1
+/// nets match anything. Pair selectors are symmetric.
+pub struct ClearanceRule {
+    net_a: i64 = -1
+    net_b: i64 = -1
+    uuid_a: str = ""
+    uuid_b: str = ""
+    class_a: str = ""
+    class_b: str = ""
+    layers: u64 = 0
+    clearance: i64
+}
+
+@derive(Copy, Eq)
+pub enum Severity { Error, Warning, Ignore, Exclusion }
+pub struct Level { code: str, severity: Severity }
+@derive(Copy)
+pub struct LengthRule {
+    net: i64
+    minimum: i64 = 0
+    maximum: i64 = std.i64.MAX
+}
+@derive(Copy)
+pub struct DiffPair { positive: i64, negative: i64, max_skew: i64 }
+
+/// Nonnegative dimensions in nm, except signed mask_expansion on Item.
+pub struct DrcRules {
+    clearance: i64 = 0
+    netclasses: Vec<NetClass> = []
+    overrides: Vec<ClearanceRule> = []
+    track_width: i64 = 0
+    via_diameter: i64 = 0
+    via_drill: i64 = 0
+    microvia_diameter: i64 = 0
+    microvia_drill: i64 = 0
+    annular_width: i64 = 0
+    hole_clearance: i64 = 0
+    hole_to_copper: i64 = 0
+    copper_edge_clearance: i64 = 0
+    silk_clearance: i64 = 0
+    solder_mask_bridge: i64 = 0
+    lengths: Vec<LengthRule> = []
+    pairs: Vec<DiffPair> = []
+    levels: Vec<Level> = []
+    exclusions: Vec<str> = []
+    cell_size: i64 = 1000000
+}
+
+pub struct Violation {
+    code: str
+    description: str
+    severity: Severity
+    excluded: bool
+    key: str
+    first: u64
+    second: Option<u64>
+}
+
+@derive(Copy)
+pub struct Summary {
+    errors: u64 = 0
+    warnings: u64 = 0
+    exclusions: u64 = 0
+    unconnected: u64 = 0
+}
+
+pub struct Report {
+    violations: Vec<Violation> = []
+    unconnected_items: Vec<Violation> = []
+    summary: Summary = Summary {}
+    candidates: u64 = 0
+}
+
+pub fn Shape.anchor(s: Shape) -> geom.Pt {
+    match s {
+        .Point(p) => p,
+        .Line(l) => l.a,
+        .Bend(a) => a.start,
+        .Area(poly) => if poly.vertices.is_empty() { geom.Pt { x: 0, y: 0 } } else { poly.vertices[0] },
+    }
+}
+
+fn copper(k: Kind) -> bool { k is .Track | .Via | .Pad | .Zone }
+
+fn drill_path(i: Item) -> geom.Seg {
+    let p = i.shape.anchor()
+    i.slot ?? geom.Seg { a: p, b: p }
+}

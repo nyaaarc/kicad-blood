@@ -1,0 +1,118 @@
+namespace gui
+
+const PI: f64 = 3.141592653589793
+const TAU: f64 = 6.283185307179586
+
+// Local f64 vectors for display and picking only. Never store rounded
+// projected geometry back in the document.
+fn relative(p: geom.Pt, origin: geom.Pt) -> Pixel {
+    Pixel { x: difference(p.x, origin.x), y: difference(p.y, origin.y) }
+}
+
+fn add_xy(a: Pixel, b: Pixel) -> Pixel { Pixel { x: a.x + b.x, y: a.y + b.y } }
+fn subtract(a: Pixel, b: Pixel) -> Pixel { Pixel { x: a.x - b.x, y: a.y - b.y } }
+fn times_xy(a: Pixel, k: f64) -> Pixel { Pixel { x: a.x * k, y: a.y * k } }
+fn length(a: Pixel) -> f64 { a.x.hypot(a.y) }
+fn cross(a: Pixel, b: Pixel) -> f64 { a.x * b.y - a.y * b.x }
+fn unit(angle: f64) -> Pixel { Pixel { x: angle.cos(), y: angle.sin() } }
+fn rotate(p: Pixel, axis: Pixel) -> Pixel {
+    Pixel { x: axis.x * p.x - axis.y * p.y, y: axis.y * p.x + axis.x * p.y }
+}
+
+fn segment_gap(p: Pixel, b: Pixel) -> f64 {
+    let d = b.x * b.x + b.y * b.y
+    if d == 0.0 { return length(p) }
+    let t = ((p.x * b.x + p.y * b.y) / d).clamp(0.0, 1.0)
+    length(subtract(p, times_xy(b, t)))
+}
+
+@derive(Copy)
+struct Sweep { center: Pixel, radius: f64, start: f64, angle: f64 }
+
+fn forward(angle: f64) -> f64 { if angle < 0.0 { angle + TAU } else { angle } }
+
+fn sweep(item: Item) -> Option<Sweep> {
+    let m = relative(item.mid, item.a)
+    let b = relative(item.b, item.a)
+    let determinant = 2.0 * cross(m, b)
+    if determinant == 0.0 { return .None }
+    let mm = m.x * m.x + m.y * m.y
+    let bb = b.x * b.x + b.y * b.y
+    let center = Pixel { x: (mm * b.y - bb * m.y) / determinant, y: (bb * m.x - mm * b.x) / determinant }
+    let start = (-center.y).atan2(-center.x)
+    let middle = forward((m.y - center.y).atan2(m.x - center.x) - start)
+    let end = forward((b.y - center.y).atan2(b.x - center.x) - start)
+    .Some(Sweep { center, radius: length(center), start, angle: if middle <= end { end } else { end - TAU } })
+}
+
+fn arc_gap(item: Item, p: Pixel) -> f64 {
+    let b = relative(item.b, item.a)
+    let .Some(s) = sweep(item) else { return segment_gap(p, b) }
+    let v = subtract(p, s.center)
+    let da = forward(v.y.atan2(v.x) - s.start)
+    if (s.angle > 0.0 && da <= s.angle) || (s.angle < 0.0 && da >= TAU + s.angle) {
+        return (length(v) - s.radius).abs()
+    }
+    length(p).min(length(subtract(p, b)))
+}
+
+fn zone_gap(vertices: Vec<geom.Pt>, p: geom.Pt) -> f64 {
+    if vertices.len() < 3 { return 1.0e100 }
+    let inside = false
+    let gap: f64 = 1.0e100
+    let a = relative(vertices[vertices.len() - 1], p)
+    for point in vertices {
+        let b = relative(point, p)
+        if (a.y > 0.0) != (b.y > 0.0) && a.x + (b.x - a.x) * (-a.y / (b.y - a.y)) > 0.0 {
+            inside = !inside
+        }
+        gap = gap.min(segment_gap(times_xy(a, -1.0), subtract(b, a)))
+        a = b
+    }
+    if inside { 0.0 } else { gap }
+}
+
+fn gap_to(item: Item, point: geom.Pt) -> f64 {
+    let p = relative(point, item.a)
+    let r = item.width.to_f64() * 0.5
+    if item.kind == .Zone { return zone_gap(item.polygon, point) }
+    if item.kind == .Via || (item.kind == .Pad && item.shape == .Circle) {
+        return (length(p) - r).max(0.0)
+    }
+    if item.kind == .Pad || item.kind == .Footprint || item.kind == .Symbol {
+        let local = rotate(p, unit(-item.degrees * PI / 180.0))
+        let radius = corner_radius(item)
+        let x = (local.x.abs() - r + radius).max(0.0)
+        let y = (local.y.abs() - item.height.to_f64() * 0.5 + radius).max(0.0)
+        return (x.hypot(y) - radius).max(0.0)
+    }
+    let d = if item.kind == .Arc { arc_gap(item, p) } else { segment_gap(p, relative(item.b, item.a)) }
+    (d - r).max(0.0)
+}
+
+fn priority(kind: Kind) -> u64 {
+    match kind {
+        .Pad => 5, .Via => 5, .Track => 4, .Arc => 4, .Wire => 4,
+        .Symbol => 3, .Footprint => 3, .Zone => 1, .Rat => 0, _ => 2,
+    }
+}
+
+/// Distance to visible geometry, with pads preferred to overlapping bodies.
+/// The drill center remains pickable for routing and inspection.
+pub fn Scene.hit_test(s: Scene, point: geom.Pt, tolerance: i64, layers: Layers) -> Option<u64> {
+    let distance = tolerance.to_f64()
+    let best = 0u64
+    let result: Option<u64> = .None
+    for i in 0..s.items.len() {
+        let item = s.items[i]
+        if !layers.visible(item.layer) { continue }
+        let gap = gap_to(item, point)
+        let rank = priority(item.kind) * 2 + (if item.layer == layers.active { 1u64 } else { 0u64 })
+        if gap < distance || (gap == distance && rank >= best) {
+            distance = gap
+            best = rank
+            result = .Some(i)
+        }
+    }
+    result
+}

@@ -1,0 +1,178 @@
+namespace gui
+
+@derive(Copy, Eq)
+pub enum Tool { Select, Move, Route, Measure, Highlight }
+@derive(Copy, Eq)
+pub enum Posture { StraightFirst, DiagonalFirst, Orthogonal }
+
+@derive(Copy)
+pub struct Ruler { a: geom.Pt, b: geom.Pt, complete: bool = false }
+pub fn Ruler.mm(r: Ruler) -> f64 { length(relative(r.b, r.a)) / 1000000.0 }
+pub fn Ruler.degrees(r: Ruler) -> f64 {
+    let v = relative(r.b, r.a)
+    v.y.atan2(v.x) * 180.0 / PI
+}
+
+@derive(Copy)
+pub struct Drag { id: u64, group: u64, start: geom.Pt }
+
+/// A move stores only changed items. An insertion stores the added tail.
+/// Each route click, including both legs and an optional via, is atomic.
+struct Command {
+    ids: Vec<u64> = []
+    before: Vec<Item> = []
+    after: Vec<Item> = []
+    layer_before: u64
+    layer_after: u64
+}
+
+pub struct Editor {
+    scene: Scene
+    layers: Layers
+    camera: Camera = Camera {}
+    grid: Grid = Grid {}
+    tool: Tool = .Select
+    selected: Option<u64> = .None
+    pointer: Pixel = Pixel {}
+    drag: Option<Drag> = .None
+    ruler: Option<Ruler> = .None
+    highlighted: str = ""
+    posture: Posture = .StraightFirst
+    route_start: Option<geom.Pt> = .None
+    route_net: str = ""
+    track_width: i64 = 250000
+    via_diameter: i64 = 600000
+    via_drill: i64 = 300000
+    violation: Option<u64> = .None
+    searching: bool = false
+    query: str = ""
+    priv past: Vec<Command> = []
+    priv future: Vec<Command> = []
+}
+
+pub fn Editor.new(move scene: Scene, inner_count: u64) -> Editor {
+    Editor { scene: move scene, layers: Layers.new(inner_count) }
+}
+
+pub fn Editor.cursor(e: Editor) -> geom.Pt { e.grid.snap(e.camera.screen_to_world(e.pointer)) }
+
+pub fn Editor.hit_test(e: Editor, world_pt: geom.Pt) -> Option<u64> {
+    e.scene.hit_test(world_pt, rounded(5.0 / scale(e.camera)), e.layers)
+}
+
+pub fn Editor.inspector(e: Editor) -> Option<view Item> {
+    if e.selected is .Some(i) && i < e.scene.items.len() { return .Some(e.scene.items[i]) }
+    .None
+}
+
+pub fn Editor.choose(mut e: Editor, tool: Tool) {
+    e.drag = .None
+    e.route_start = .None
+    e.ruler = .None
+    e.searching = false
+    e.tool = tool
+}
+
+pub fn Editor.jump(mut e: Editor, index: u64) -> bool {
+    if index >= e.scene.violations.len() { return false }
+    e.violation = .Some(index)
+    e.camera.center = e.scene.violations[index].at
+    if !e.layers.visible(MARKERS) { e.layers.toggle(MARKERS) }
+    true
+}
+
+pub fn Editor.navigate(mut e: Editor, next: bool) {
+    let n = e.scene.violations.len()
+    if n == 0 { return }
+    let i = if next { n - 1 } else { 0u64 }
+    if e.violation is .Some(v) { i = v }
+    let _ok = e.jump(if next { (i + 1) % n } else { (i + n - 1) % n })
+}
+
+pub fn Editor.find(mut e: Editor, query: str) -> Vec<u64> {
+    e.query = query.clone()
+    e.searching = true
+    e.scene.search(query)
+}
+
+pub fn Editor.focus_item(mut e: Editor, id: u64) -> bool {
+    if id >= e.scene.items.len() { return false }
+    let item = e.scene.items[id]
+    e.camera.center = item.a
+    if item.kind == .Zone && !item.polygon.is_empty() { e.camera.center = item.polygon[0] }
+    if !e.layers.visible(item.layer) { e.layers.toggle(item.layer) }
+    e.selected = .Some(id)
+    true
+}
+
+fn apply_command(mut e: Editor, cmd: Command, forward_edit: bool) {
+    if cmd.ids.is_empty() {
+        if forward_edit {
+            for item in cmd.after { e.scene.items.push(item.clone()) }
+        } else {
+            e.scene.items.truncate(e.scene.items.len() - cmd.after.len())
+        }
+    } else {
+        for i in 0..cmd.ids.len() {
+            if forward_edit { e.scene.items[cmd.ids[i]] = cmd.after[i].clone() }
+            else { e.scene.items[cmd.ids[i]] = cmd.before[i].clone() }
+        }
+    }
+    if cmd.layer_before != cmd.layer_after {
+        let _ok = e.layers.activate(if forward_edit { cmd.layer_after } else { cmd.layer_before })
+    }
+}
+
+fn commit(mut e: Editor, move cmd: Command) {
+    apply_command(mut e, cmd, true)
+    e.past.push(move cmd)
+    e.future.clear()
+}
+
+pub fn Editor.undo(mut e: Editor) -> bool {
+    if e.past.is_empty() { return false }
+    e.choose(.Select)
+    e.selected = .None
+    apply_command(mut e, e.past[e.past.len() - 1], false)
+    try { e.future.push(e.past.pop()?) } catch { std.NotFound {} => { return false } }
+    true
+}
+
+pub fn Editor.redo(mut e: Editor) -> bool {
+    if e.future.is_empty() { return false }
+    e.choose(.Select)
+    e.selected = .None
+    apply_command(mut e, e.future[e.future.len() - 1], true)
+    try { e.past.push(e.future.pop()?) } catch { std.NotFound {} => { return false } }
+    true
+}
+
+fn drag_delta(e: Editor, drag: Drag) -> geom.Vec2 fails { std.Overflow } {
+    let p = e.cursor()
+    geom.Vec2 { x: p.x.checked_sub(drag.start.x)?, y: p.y.checked_sub(drag.start.y)? }
+}
+
+fn translated(item: Item, d: geom.Vec2) -> Item fails { std.Overflow } {
+    let next = item.clone()
+    let t = geom.Transform { offset: d }
+    next.a = t.apply(item.a)?
+    if !(item.kind is .Via | .Pad | .Footprint | .Symbol | .Zone) { next.b = t.apply(item.b)? }
+    if item.kind == .Arc { next.mid = t.apply(item.mid)? }
+    for i in 0..item.polygon.len() { next.polygon[i] = t.apply(item.polygon[i])? }
+    move next
+}
+
+fn finish_drag(mut e: Editor, drag: Drag) fails { std.Overflow } {
+    let d = drag_delta(e, drag)?
+    if d.x == 0 && d.y == 0 { return }
+    let cmd = Command { layer_before: e.layers.active, layer_after: e.layers.active }
+    for i in 0..e.scene.items.len() {
+        let item = e.scene.items[i]
+        if in_group(item, i, drag.id, drag.group) {
+            cmd.ids.push(i)
+            cmd.before.push(item.clone())
+            cmd.after.push(translated(item, d)?)
+        }
+    }
+    commit(mut e, move cmd)
+}

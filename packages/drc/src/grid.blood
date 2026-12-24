@@ -1,0 +1,106 @@
+namespace drc
+
+@derive(Copy, Eq, Hash)
+struct Cell { x: i64, y: i64 }
+
+@derive(Copy)
+struct Link { index: u64, next: u64 }
+
+@derive(Copy)
+struct Pair { a: u64, b: u64 }
+
+struct Grid {
+    heads: Map<Cell,u64> = Map.new<Cell,u64>()
+    links: Vec<Link> = []
+    broad: Vec<u64> = []
+    boxes: Vec<geom.BBox> = []
+    seen: Vec<u64> = []
+    pairs: Vec<Pair> = []
+}
+
+fn grow(b: geom.BBox, by: i64) -> geom.BBox {
+    geom.BBox {
+        min: geom.Pt { x: b.min.x.checked_sub(by) ?? std.i64.MIN, y: b.min.y.checked_sub(by) ?? std.i64.MIN },
+        max: geom.Pt { x: b.max.x.checked_add(by) ?? std.i64.MAX, y: b.max.y.checked_add(by) ?? std.i64.MAX },
+    }
+}
+
+fn envelope(item: Item, margin: i64) -> geom.BBox {
+    let extra = std.num.max(item.mask_expansion,0)
+    let box = grow(shape_box(item.shape),item.width/2 + item.width%2 + extra + margin)
+    if item.drill > 0 {
+        let hole = grow(drill_path(item).bounds(),item.drill/2 + item.drill%2 + margin)
+        box.min = geom.BBox.new(box.min,hole.min).min
+        box.max = geom.BBox.new(box.max,hole.max).max
+    }
+    box
+}
+
+fn reach(r: DrcRules) -> i64 {
+    let v = std.num.max(r.clearance,r.hole_clearance)
+    v = std.num.max(v,r.hole_to_copper)
+    v = std.num.max(v,r.copper_edge_clearance)
+    v = std.num.max(v,r.silk_clearance)
+    v = std.num.max(v,r.solder_mask_bridge)
+    for c in r.netclasses { v = std.num.max(v,c.clearance) }
+    for c in r.overrides { v = std.num.max(v,c.clearance) }
+    v
+}
+
+fn floor_cell(n: i64, step: i64) -> i64 {
+    if n % step < 0 { n / step - 1 } else { n / step }
+}
+
+fn Grid.visit(mut g: Grid, i: u64, j: u64, box: geom.BBox) {
+    if g.seen[j] == i { return }
+    g.seen[j] = i
+    if g.boxes[j].intersects(box) { g.pairs.push(Pair { a: j, b: i }) }
+}
+
+// Bucket heads are 1-based indices into a contiguous link vector. A visit
+// stamp deduplicates multi-cell pairs without a per-pair hash set. Expected
+// linear work for bounded local density. Very large zones avoid exploding
+// cell counts by testing bounding boxes directly against earlier items.
+fn Grid.insert(mut g: Grid, box: geom.BBox, step: i64) {
+    let i = g.boxes.len()
+    let x0 = floor_cell(box.min.x,step)
+    let y0 = floor_cell(box.min.y,step)
+    let x1 = floor_cell(box.max.x,step)
+    let y1 = floor_cell(box.max.y,step)
+    let nx = x1.checked_sub(x0) ?? std.i64.MAX
+    let ny = y1.checked_sub(y0) ?? std.i64.MAX
+    if nx >= 4096 || ny >= 4096 || (nx+1)*(ny+1) > 4096 {
+        for j in 0..i { g.visit(i,j,box) }
+        g.broad.push(i)
+    } else {
+        for k in 0..g.broad.len() {
+            let j = g.broad[k]
+            g.visit(i,j,box)
+        }
+        for dx in 0..(nx+1) {
+            for dy in 0..(ny+1) {
+                let cell = Cell { x: x0+dx, y: y0+dy }
+                let head = g.heads.get(cell) ?? 0
+                let cursor = head
+                while cursor != 0 {
+                    let old = g.links[cursor-1]
+                    g.visit(i,old.index,box)
+                    cursor = old.next
+                }
+                g.links.push(Link { index: i, next: head })
+                g.heads.insert(cell,g.links.len())
+            }
+        }
+    }
+    g.boxes.push(box)
+    g.seen.push(0)
+}
+
+fn candidates(board: DrcBoard, rules: DrcRules) -> Vec<Pair> {
+    let grid = Grid {}
+    let dist = reach(rules)
+    let margin = dist/2 + dist%2
+    let step = std.num.max(1i64,rules.cell_size)
+    for item in board.items { grid.insert(envelope(item,margin),step) }
+    move grid.pairs
+}

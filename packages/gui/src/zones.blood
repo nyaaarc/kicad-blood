@@ -1,0 +1,84 @@
+namespace gui
+
+fn area2(a: Pixel, b: Pixel, c: Pixel) -> f64 {
+    cross(subtract(b, a), subtract(c, a))
+}
+
+fn blocks_ear(points: Vec<Pixel>, ring: Vec<u64>, a: u64, b: u64, c: u64, sign: f64) -> bool {
+    for j in ring {
+        if j == a || j == b || j == c { continue }
+        let p = points[j]
+        if sign * area2(points[a], points[b], p) >= 0.0
+            && sign * area2(points[b], points[c], p) >= 0.0
+            && sign * area2(points[c], points[a], p) >= 0.0 { return true }
+    }
+    false
+}
+
+// Ear clipping is independent of winding and camera orientation. Work in
+// local coordinates so zoom and pan cannot change the triangulation.
+fn clip_ring(mut f: GuiFrame, points: Vec<Pixel>, first: u32) -> bool {
+    let ring: Vec<u64> = []
+    let area: f64 = 0.0
+    for i in 0..points.len() {
+        let next = (i + 1) % points.len()
+        area += cross(points[i], points[next])
+        ring.push(i)
+    }
+    if area == 0.0 { return false }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 }
+    while ring.len() >= 3 {
+        let cut = false
+        let n = ring.len()
+        for i in 0..n {
+            let a = ring[(i + n - 1) % n]
+            let b = ring[i]
+            let c = ring[(i + 1) % n]
+            let turn = sign * area2(points[a], points[b], points[c])
+            if turn < 0.0 { continue }
+            if turn > 0.0 {
+                if blocks_ear(points, ring, a, b, c, sign) { continue }
+                tri(mut f, first + a.to_u32(), first + b.to_u32(), first + c.to_u32())
+            }
+            let _removed = ring.remove(i) ?? 0u64
+            cut = true
+            break
+        }
+        if !cut { return false }
+    }
+    true
+}
+
+pub fn GuiFrame.zone(mut f: GuiFrame, vertices: Vec<geom.Pt>, c: Camera, color: u32) -> bool {
+    let start = f.vertices.len()
+    let before = f.triangles.len()
+    let points: Vec<Pixel> = []
+    for i in 0..vertices.len() {
+        if vertices[i] == vertices[(i + 1) % vertices.len()] { continue }
+        points.push(relative(vertices[i], vertices[0]))
+        let _v = vertex(mut f, c.world_to_screen(vertices[i]), color)
+    }
+    if points.len() >= 3 && clip_ring(mut f, points, start.to_u32()) { return true }
+    f.triangles.truncate(before)
+    f.vertices.truncate(start)
+    f.rejected_zones += 1
+    false
+}
+
+pub fn GuiFrame.tessellate(mut f: GuiFrame, item: Item, id: u64, c: Camera, color: u32) {
+    let first = f.triangles.len()
+    let width = item.width.to_f64() * scale(c)
+    let center = c.world_to_screen(item.a)
+    match item.kind {
+        .Pad => box_shape(mut f, item, c, color),
+        .Symbol => box_shape(mut f, item, c, color),
+        .Footprint => box_shape(mut f, item, c, color),
+        .Via => disc(mut f, center, width * 0.5, item.drill.to_f64() * scale(c) * 0.5, color),
+        .Arc => curved(mut f, item, c, color),
+        .Zone => { let _ok = f.zone(item.polygon, c, color) },
+        .Rat => f.stroke(center, c.world_to_screen(item.b), 1.0, color),
+        _ => f.stroke(center, c.world_to_screen(item.b), width, color),
+    }
+    let count = f.triangles.len() - first
+    if count > 0 { f.batches.push(Batch { item: id, layer: item.layer, first, count }) }
+}
