@@ -33,7 +33,7 @@ test "MCP lifecycle 2024 and 2025, negotiation and readiness" {
         assert field(member(response, "serverInfo"), "name") == "kicad-blood"
         assert has(member(response, "capabilities"), "tools")
         let tools = member(result_of(mut m, mut s, list)?, "tools")
-        assert tools.len() == 24
+        assert tools.len() == 25
         let seen = Set.new<str>()
         for i in 0..tools.len() {
             let t = tools.at(i) ?? .Null
@@ -84,6 +84,11 @@ test "MCP parse errors, bad params, unknown tools and notification suppression" 
     let _ = handshake(mut m, mut s, "2025-03-26")?
     for input in [
         r#"{"name":"no_such_tool"}"#,
+        r#"{"name":"kicad_add_track","arguments":{"net":"GND","layer":"F.Cu","x":9.18e12,"y":0,"end_x":2,"end_y":2,"width":0.2}}"#,
+        r#"{"name":"kicad_move_item","arguments":{"id":"a","x":0,"y":-10000.01}}"#,
+        r#"{"name":"kicad_autoroute","arguments":{"width":1000.001}}"#,
+        r#"{"name":"kicad_query_items","arguments":{"bbox":[0,0,10001,1]}}"#,
+        r#"{"name":"kicad_save_project","arguments":{"path":"other.kicad_pcb"}}"#,
         r#"{"name":"kicad_add_track","arguments":{"net":"GND"}}"#,
         r#"{"name":"kicad_query_items","arguments":{"bbox":[0,1,2]}}"#,
         r#"{"name":"kicad_query_items","arguments":{"bbox":[1,1,0,0]}}"#,

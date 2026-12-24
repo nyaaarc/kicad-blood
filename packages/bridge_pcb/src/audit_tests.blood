@@ -1,0 +1,215 @@
+namespace bridge_pcb
+
+fn reported(r: drc.Report, code: str) -> bool {
+    for v in r.violations { if v.code == code { return true } }
+    false
+}
+
+test "annulus activation agrees across clearance, plot and pour" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (net 1 "A") (net 2 "B")
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (2 "B.Cu" signal))
+        (via (at 5 5) (size 1.2) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1)
+            (remove_unused_layers yes) (keep_end_layers yes))
+        (segment (start 5.55 4) (end 5.55 6) (width 0.1) (layer "In1.Cu") (net 2)))"#)?
+    for connected in [false,true] {
+        if connected {
+            b.segments.push(pcb.Segment { net: 1, width: 100000, layer: "In1.Cu",
+                start: pt(3000000,5000000), end: pt(5000000,5000000) })
+        }
+        let plot = export_gerbers(b,["In1.Cu"])?
+        assert plot[0].text.contains("X5000000Y-5000000D03*") == connected
+        assert reported(run_drc(b,.None,.None)?,"clearance") == connected
+        let obstacles = obstacles_for(b,stack(b),PourRules {},active_via_layers(b)?)?
+        let found = false
+        for o in obstacles {
+            if o.layer == 1 && o.feature is .Via { diameter, .. } {
+                assert diameter == (if connected { 1200000 } else { 300000 })
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "custom polygon pad uses full six millimetres in checks, aperture and fill" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (net 1 "A") (net 2 "B")
+        (footprint "Demo" (layer "F.Cu") (at 5 5)
+            (pad "1" smd custom (at 0 0) (size 0.1 0.1) (layers "F.Cu") (net 1)
+                (options (anchor rect))
+                (primitives (gr_poly (pts (xy -3 -3) (xy 3 -3) (xy 3 3) (xy -3 3)) (width 0) (fill yes)))))
+        (segment (start 7 1) (end 7 9) (width 0.1) (layer "F.Cu") (net 2))
+        (zone (net 2) (layer "F.Cu") (connect_pads yes (clearance 0.1))
+            (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))))"#)?
+    assert reported(run_drc(b,.None,.None)?,"clearance")
+    let g = export_gerbers(b,["F.Cu"])?
+    assert g[0].text.contains("*4,1,4,") && g[0].text.contains("-3.000,3.000")
+    assert !g[0].text.contains("R,0.100X0.100")
+    b.segments.clear()
+    assert refill_zones(mut b)? == 1
+    let ring = zr(b.zones[0].filled_polygons[0].points.vertices,identity())
+    assert ring.locate(zone.pt(7000000,5000000)) == .Outside
+    assert !reported(run_drc(b,.None,.None)?,"clearance")
+    b.footprints[0].pads[0].extra = ["(primitives (unknown_shape))"]
+    let bad: Option<Vec<Plot>> = try export_gerbers(b,["F.Cu"])
+    assert bad.is_none() && reported(run_drc(b,.None,.None)?,"invalid_pad")
+}
+
+test "trapezoid corners preserve taper through rotation" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (net 1 "A") (net 2 "B")
+        (footprint "Demo" (layer "F.Cu") (at 5 5 90)
+            (pad "1" smd trapezoid (at 0 0 90) (size 4 2) (rect_delta 1 0) (layers "F.Cu") (net 1)))
+        (segment (start 5.9 3.1) (end 5.9 3.2) (width 0.1) (layer "F.Cu") (net 2)))"#)?
+    assert !reported(run_drc(b,.None,.None)?,"clearance")
+    b.segments[0].start.y = 6800000
+    b.segments[0].end.y = 6900000
+    assert reported(run_drc(b,.None,.None)?,"clearance")
+    let g = export_gerbers(b,["F.Cu"])?
+    assert g[0].text.contains("-2.000,1.500") && g[0].text.contains("2.000,0.500")
+}
+
+fn contains_bytes(data: Vec<u8>, token: str) -> bool {
+    let pattern = std.bytes.of_str(token)
+    if data.len() < pattern.len() { return false }
+    for i in 0..=(data.len()-pattern.len()) {
+        let found = true
+        for j in 0..pattern.len() {
+            if data[i+j] != pattern[j] { found = false; break }
+        }
+        if found { return true }
+    }
+    false
+}
+
+test "ZIP placement and pad flash use board origin despite auxiliary axes" {
+    let b = fixture()?
+    b.setup.aux_axis_origin = .Some(pt(1000000,94000000))
+    b.footprints[0].pads[0].kind = .ThruHole
+    b.footprints[0].pads[0].drill = .Some(pcb.Drill { size: pt(300000,300000) })
+    let zip = export_fab_zip(b,[])?
+    assert contains_bytes(zip,"X2.000Y-4.000")
+    assert contains_bytes(zip,"X+002000Y-004000")
+    assert contains_bytes(zip,"X2000000Y-4000000D03*")
+    assert contains_bytes(zip,"U2000000,2.000000mm,-4.000000mm,Top")
+    assert !contains_bytes(zip,"90.000000mm")
+}
+
+test "stencil-only dimensions, paste inheritance and independent via tenting" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb
+        (setup (pad_to_paste_clearance -0.1) (pad_to_paste_clearance_ratio -0.05) (tenting front))
+        (footprint "Demo" (layer "F.Cu")
+            (pad "" smd rect (size 0.3 0.6) (layers "F.Paste") (solder_paste_margin -0.05))
+            (pad "1" smd rect (size 2 1) (layers "F.Cu" "F.Paste")))
+        (footprint "Demo" (layer "B.Cu") (solder_paste_margin -0.05) (solder_paste_ratio -0.1)
+            (pad "1" smd rect (size 2 1) (layers "B.Cu" "B.Paste"))
+            (pad "2" smd rect (size 2 1) (layers "B.Cu" "B.Paste")
+                (solder_paste_margin 0) (solder_paste_margin_ratio 0)))
+        (via (at 3 5) (size 0.6) (drill 0.3))
+        (via (at 4 5) (size 0.5) (drill 0.3) (tenting (front no) (back yes))))"#)?
+    let fab = to_fab(pcb.parse_pcb(pcb.write_pcb(b)?)?)?
+    assert fab.layers[4].pads[0].width == 300000 && fab.layers[4].pads[0].height == 600000
+    assert fab.layers[4].pads[1].width == 1600000 && fab.layers[4].pads[1].height == 700000
+    assert fab.layers[5].pads[0].width == 1500000 && fab.layers[5].pads[0].height == 700000
+    assert fab.layers[5].pads[1].width == 2000000 && fab.layers[5].pads[1].height == 1000000
+    assert fab.layers[2].vias.len() == 1 && fab.layers[2].vias[0].diameter == 500000
+    assert fab.layers[3].vias.len() == 1 && fab.layers[3].vias[0].diameter == 600000
+    assert fab.tests.len() == 5
+}
+
+test "conditional track width, disallow, physical and edge constraints" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (net 1 "A") (net 2 "B")
+        (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+        (segment (start 1 0.25) (end 8 0.25) (width 0.1) (layer "F.Cu") (net 1))
+        (segment (start 1 0.55) (end 8 0.55) (width 0.1) (layer "F.Cu") (net 1)))"#)?
+    let set = kicad_pro.parse_dru(r#"(version 1)
+        (rule "A" (layer "F.Cu") (condition "A.NetName == 'A' && A.Type == 'Track'")
+            (constraint track_width (min 0.2mm) (max 0.4mm))
+            (constraint disallow track) (constraint edge_clearance (min 0.4mm)))
+        (rule "air" (condition "A.NetName == 'A' && B.NetName == 'A'")
+            (constraint physical_clearance (min 0.25mm)))"#)?
+    let errors = run_drc(b,.None,.Some(set.clone()))?
+    for code in ["track_width","disallow","copper_edge_clearance","physical_clearance"] {
+        assert reported(errors,code)
+    }
+    for track in mut b.segments { track.net = 2 }
+    assert run_drc(b,.None,.Some(move set))?.violations.is_empty()
+}
+
+test "plated hole minima, slot annulus and NPTH edge distance" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts"))
+        (footprint "Demo" (layer "F.Cu") (at 0 0)
+            (pad "1" thru_hole oval (at 4 5) (size 0.8 0.5) (drill oval 0.7 0.2) (layers "*.Cu"))
+            (pad "" np_thru_hole circle (at 0.6 3) (size 1 1) (drill 1) (layers "*.Cu"))))"#)?
+    let p = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{
+        "min_through_hole_diameter":0.3,"min_annular_width":0.1,"min_copper_edge_clearance":0.2}}}}"#)?
+    let errors = run_drc(b,.Some(p.clone()),.None)?
+    assert reported(errors,"drill_out_of_range") && reported(errors,"annular_width")
+    assert reported(errors,"hole_edge_clearance")
+    b.footprints[0].pads[0].drill = .Some(pcb.Drill { oval: true, size: pt(600000,300000) })
+    b.footprints[0].pads[1].at.x = 700000
+    assert run_drc(b,.Some(move p),.None)?.summary.errors == 0
+}
+
+test "open outline, outside copper and clean closed outline" {
+    let b = fixture()?
+    b.segments.push(pcb.Segment { start: pt(11000000,1000000), end: pt(12000000,1000000),
+        layer: "F.Cu", width: 100000, net: 7 })
+    b.graphics.push(pcb.Graphic { kind: .Line, layer: "Edge.Cuts", start: pt(20000000,0), end: pt(20000000,5000000) })
+    let errors = run_drc(b,.None,.None)?
+    assert reported(errors,"outside_board") && reported(errors,"invalid_outline")
+    let _ = b.graphics.pop() ?? return
+    b.segments[0].start = pt(2000000,4000000)
+    b.segments[0].end = pt(8000000,4000000)
+    assert run_drc(b,.None,.None)?.summary.errors == 0
+}
+
+test "project refill respects both nets and drilled clearance" {
+    let b = fixture()?
+    b.vias.push(pcb.Via { at: pt(5000000,4000000), size: 600000, drill: 400000, net: 17 })
+    b.segments.push(pcb.Segment { start: pt(5000000,4000000), end: pt(5000000,6000000),
+        layer: "F.Cu", width: 200000, net: 17 })
+    b.zones.push(pcb.Zone { net: 7, layers: ["F.Cu"], connect_pads: "yes",
+        polygons: [pcb.Polygon { points: pcb.Points { vertices: corners(identity(),pt(0,0),pt(10000000,8000000)) } }] })
+    let p = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_hole_clearance":0.6,
+        "min_copper_edge_clearance":0.15}}},"net_settings":{"classes":[{"name":"Default","clearance":0.1},
+        {"name":"Power","nets":["GND"],"clearance":0.35}]}}"#)?
+    assert refill_zones_with_project(mut b,.Some(p.clone()))? == 1
+    assert b.zones[0].clearance.is_none()
+    let ring = zr(b.zones[0].filled_polygons[0].points.vertices,identity())
+    assert ring.locate(zone.pt(4250000,4000000)) == .Outside
+    assert ring.locate(zone.pt(4600000,5600000)) == .Outside
+    assert run_drc(b,.Some(move p),.None)?.summary.errors == 0
+}
+
+test "excessive copper stack returns an error before constructing masks" {
+    let b = fixture()?
+    for i in 1..=63i64 { b.layers.push(pcb.Layer { name: "In$i.Cu", id: i, kind: .Signal }) }
+    let input: Option<DrcInput> = try to_drc(b,.None,.None)
+    assert input.is_none()
+}
+
+test "ratsnest uses arc contact, via barrel and filled island across layers" {
+    let b = fixture()?
+    b.footprints[1].pads[0].layers = ["B.Cu"]
+    b.arcs.push(pcb.Arc { start: pt(2000000,4000000), mid: pt(4000000,2000000),
+        end: pt(6000000,4000000), width: 200000, net: 7, layer: "F.Cu" })
+    b.vias.push(pcb.Via { at: pt(4000000,2000000), size: 600000, drill: 300000, net: 7,
+        extra: ["(remove_unused_layers yes)","(keep_end_layers no)"] })
+    b.zones.push(pcb.Zone { net: 7, layers: ["B.Cu"], filled_polygons: [
+        pcb.Polygon { layer: "B.Cu", points: pcb.Points {
+            vertices: corners(identity(),pt(3900000,1900000),pt(8100000,4100000)) } }] })
+    assert active_via_layers(b)? == [3u64]
+    assert compute_ratsnest(b)?.wires.is_empty() && run_drc(b,.None,.None)?.summary.unconnected == 0
+    b.vias.clear()
+    assert compute_ratsnest(b)?.wires.len() == 1 && run_drc(b,.None,.None)?.summary.unconnected == 1
+}
+
+test "blind via keeps only its span endpoints when intermediate layers are unused" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (layers (0 "F.Cu" signal) (4 "In1.Cu" signal)
+        (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (via blind (at 2 2) (size 0.5) (drill 0.3) (layers "In2.Cu" "F.Cu")
+            (remove_unused_layers yes) (keep_end_layers yes)))"#)?
+    assert active_via_layers(b)? == [5u64]
+    let fab = to_fab(b)?
+    assert fab.layers[0].vias.len() == 1 && fab.layers[1].vias.is_empty()
+    assert fab.layers[2].vias.len() == 1 && fab.layers[3].vias.is_empty()
+}

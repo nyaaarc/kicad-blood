@@ -29,9 +29,18 @@ test "symbol library inheritance, graphics, visibility and editable writer" {
     lib.symbols[0].units[1].pins[0].name = "input \"1\"\nµ"
     let saved = write_library(lib)
     assert saved.contains("(fill (type none))")
+    assert saved.contains("(pin_names (offset 0.000001) (hide yes))")
     let round = parse_library(saved.clone())?
     assert round.symbols[0].units[1].pins[0].name == "input \"1\"\nµ"
     assert write_library(round) == saved
+}
+
+test "pin name visibility follows the schematic format version" {
+    let s = parse("(kicad_sch (version 20240101) (lib_symbols (symbol A (pin_names hide))))")?
+    assert write(s).contains("(pin_names (hide yes))")
+    assert parse(write(s))?.lib_symbols[0].pin_names_hidden
+    s.version = 20231231
+    assert write(s).contains("(pin_names hide)")
 }
 
 test "schematic headers, markers, buses, graphics, fields and extension retention" {

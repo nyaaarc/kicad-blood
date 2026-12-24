@@ -197,7 +197,7 @@ priv fn edit(mut d: Document, cmd: Command, generated: Vec<str>) -> Response {
                         let target = member(item, key).as_f64() ?? origin
                         let previous = member(old, end).as_f64() ?? origin
                         let value = previous + (target - origin)
-                        if !(value >= -9.22e12 && value <= 9.22e12) { return invalid("Coordinate out of range") }
+                        if !valid_coordinate(value) { return invalid("Coordinate out of range") }
                         merged = overlay(merged, pair(end, std.json.Value.from_f64(value)))
                     }
                 }
@@ -232,6 +232,7 @@ priv fn mutate(mut s: Session, cmd: Command) -> Response {
 }
 
 pub fn Session.dispatch(mut s: Session, cmd: Command) -> Response {
+    if !valid_inputs(cmd.args) { return invalid("Invalid coordinate or dimension") }
     match cmd.name {
         "Ping" => success(empty()),
         "GetVersion" => success(pair("version", string("10.0.0"))),

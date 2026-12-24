@@ -50,6 +50,29 @@ test "CSV escapes multiline UTF-8 data and embedded quotes" {
     assert kicad_csv(group(parts, BomOptions {})).ends_with(",C123,\"A, B\"\r\n")
 }
 
+test "CSV neutralizes formulas inside quoted and plain BOM cells" {
+    let part = resistor("R1")
+    part.value = "=HYPERLINK(\"https://example.invalid\",\"open\")"
+    part.fields.insert("Description", "=1+1")
+    part.fields.insert("MPN", "@SUM(1)")
+    let rows = group([move part], BomOptions {})
+    let csv = kicad_csv(rows)
+    let link = "\"'=HYPERLINK(\"\"https://example.invalid\"\",\"\"open\"\")\""
+    assert csv.contains("R1,$link,R_0603,1,")
+    assert csv.ends_with(",'@SUM(1),C123,'=1+1\r\n")
+    assert jlcpcb_bom(rows).ends_with("$link,R1,R_0603,C123\r\n")
+    assert rows[0].item.value.starts_with("=HYPERLINK")
+    assert csv_field("+cmd") == "'+cmd"
+    assert csv_field("-cmd") == "'-cmd"
+    assert csv_field("-3.3+1") == "'-3.3+1"
+    assert csv_field("  =1") == "'  =1"
+    assert csv_field("\t=1") == "'\t=1"
+    assert csv_field("\r=1") == "\"'\r=1\""
+    assert csv_field("\n=1") == "\"'\n=1\""
+    assert csv_field("-5") == "-5" && csv_field("-3.3") == "-3.3"
+    assert csv_field("+5") == "+5"
+}
+
 test "tables escape markup and JSON round trips custom fields" {
     let part = resistor("R1")
     part.fields.insert("Description", "<b>|&\nA")

@@ -128,7 +128,7 @@ priv fn write_pin(mut out: str, pin: SymbolPin) {
     finish(mut out, pin.extra, "")
 }
 
-priv fn definitions(mut out: str, symbols: Vec<SymbolDef>) {
+priv fn definitions(mut out: str, symbols: Vec<SymbolDef>, version: i64) {
     for def in symbols {
         out.push("\n  (symbol")
         quoted(mut out, def.name)
@@ -146,7 +146,7 @@ priv fn definitions(mut out: str, symbols: Vec<SymbolDef>) {
                 out.push(geom.format_mm(offset))
                 out.push(")")
             }
-            if def.pin_names_hidden { out.push(" hide") }
+            if def.pin_names_hidden { out.push(if version >= 20240101 { " (hide yes)" } else { " hide" }) }
             out.push(")")
         }
         if def.extends.is_empty() {
@@ -185,7 +185,7 @@ priv fn header(mut out: str, version: i64, generator: str, generator_version: st
 pub fn write_library(lib: SymbolLibrary) -> str {
     let out = "(kicad_symbol_lib"
     header(mut out, lib.version, lib.generator, lib.generator_version)
-    definitions(mut out, lib.symbols)
+    definitions(mut out, lib.symbols, lib.version)
     out.push(lib.extra)
     out.push("\n)\n")
     move out
@@ -304,7 +304,7 @@ pub fn write(s: Schematic) -> str {
         finish(mut out, t.extra, "")
     }
     out.push("\n  (lib_symbols")
-    definitions(mut out, s.lib_symbols)
+    definitions(mut out, s.lib_symbols, s.version)
     out.push(")")
     markers(mut out, "junction", s.junctions)
     markers(mut out, "no_connect", s.no_connects)

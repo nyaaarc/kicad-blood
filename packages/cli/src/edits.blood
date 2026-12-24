@@ -121,6 +121,9 @@ fn move_item(mut b: pcb.Board, v: std.json.Value, id: str, at: geom.Pt) fails { 
         }
         t.end.x = if v.get_view("end_x").is_some() { nm(v,"end_x")? } else { at.x.checked_add(dx)? }
         t.end.y = if v.get_view("end_y").is_some() { nm(v,"end_y")? } else { at.y.checked_add(dy)? }
+        if t.end.x < -10000000000 || t.end.x > 10000000000 || t.end.y < -10000000000 || t.end.y > 10000000000 {
+            fail Problem { message: "Translated endpoint out of range" }
+        }
         t.start = at
         if !layer.is_empty() { t.layer = layer.clone() }
         if v.get_view("width").is_some() { t.width = dimension(v,"width")? }

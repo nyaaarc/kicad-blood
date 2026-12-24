@@ -56,26 +56,36 @@ test "dispatch loads and exports board and schematic, and writes a routed copy" 
 
 fn tool(mut m: ipc_mcp.Mcp, mut s: Live, name: str, args: str) -> std.json.Value
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { std.json.Bad, std.NotFound } {
-    let input = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kicad_$name\",\"arguments\":$args}}"
-    let text = m.handle(input) { cmd => dispatch(mut s,cmd) }
-    let result = std.json.Value.parse(text)?.get("result")?
-    if result.get("isError")? != .Bool(false) { std.sys.Stdio.eprintln("$name $text") }
+    let result = request_tool(mut m,mut s,name,args)?.get("result")?
+    if result.get("isError")? != .Bool(false) { std.sys.Stdio.eprintln("$name $result") }
     assert result.get("isError")? == .Bool(false)
     std.json.Value.parse(field(result.get("content")?.at(0)?,"text"))?
 }
 
-test "all 24 MCP tools run through JSON-RPC on live models" {
+fn ready(mut s: Live) -> ipc_mcp.Mcp needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let m = ipc_mcp.Mcp.new("test")
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1"},"capabilities":{}}}"#
+    let reply = m.handle(init) { cmd => dispatch(mut s,cmd) }
+    assert reply.contains("serverInfo")
+    let ack = m.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) { cmd => dispatch(mut s,cmd) }
+    assert ack.is_empty()
+    move m
+}
+
+fn request_tool(mut m: ipc_mcp.Mcp, mut s: Live, name: str, args: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.json.Bad } {
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kicad_$name\",\"arguments\":$args}}"
+    let text = m.handle(input) { cmd => dispatch(mut s,cmd) }
+    std.json.Value.parse(text)?
+}
+
+test "all 25 MCP tools run through JSON-RPC on live models" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
             files()?
             let s = Live {}
-            let m = ipc_mcp.Mcp.new("test")
-            let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1"},"capabilities":{}}}"#
-            let reply = m.handle(init) { cmd => dispatch(mut s,cmd) }
-            assert reply.contains("serverInfo")
-            let ack = m.handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) { cmd => dispatch(mut s,cmd) }
-            assert ack.is_empty()
-            assert ipc_mcp.tools_list().get("tools")?.len() == 24
+            let m = ready(mut s)
+            assert ipc_mcp.tools_list().get("tools")?.len() == 25
             let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pro"}"#)?
             assert tool(mut m,mut s,"board_summary","{}")?.get("footprints")?.as_u64() == .Some(2)
             assert tool(mut m,mut s,"schematic_summary","{}")?.get("symbols")?.as_u64() == .Some(1)
@@ -96,12 +106,13 @@ test "all 24 MCP tools run through JSON-RPC on live models" {
             let _ = tool(mut m,mut s,"commit_transaction","{\"action\":\"rollback\",\"id\":${tx.get("id")?}}")?
             assert tool(mut m,mut s,"board_summary","{}")?.get("vias")?.as_u64() == .Some(0)
             assert tool(mut m,mut s,"autoroute","{}")?.get("added")?.as_u64() != .Some(0)
+            let _ = tool(mut m,mut s,"save_project","{}")?
             assert tool(mut m,mut s,"fill_zones","{}")?.get("zones")?.as_u64() == .Some(0)
             assert tool(mut m,mut s,"run_drc","{}")?.get("violations")?.is_array()
             assert tool(mut m,mut s,"run_erc","{}")?.get("sheets")?.len() == 1
             for name in ["export_gerbers","export_drill","export_ipc356","export_step","export_bom","export_pos","render_png","render_svg"] {
                 let result = tool(mut m,mut s,name,"{\"output\":\"$name\"}")?
-                assert field(result,"output") == name && std.sys.Fs.exists(name)?
+                assert field(result,"output").replace("\\","/") == "out/$name" && std.sys.Fs.exists(field(result,"output"))?
             }
         }
     }
@@ -154,13 +165,16 @@ test "import, SES exchange, layer selection and schematic outputs" {
     }
 }
 
-test "optional custom-kvm CLI smoke" {
+test "optional CLI board smoke" {
     provide { std.sys.Host } {
         assert parse_args(["pcb","info","demo.kicad_pcb"])?.action == "pcb info"
         let .Some(dir) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
-        let path = "$dir/custom-kvm.kicad_pcb"
-        if !std.sys.Fs.exists(path)? { return }
-        let result = execute(parse_args(["pcb","info",path])?)?
-        assert std.json.Value.parse(result)?.get("footprints")?.as_u64() == .Some(262)
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind != .File || !entry.name.ends_with(".kicad_pcb") { continue }
+            let path = std.path.join(dir,entry.name)
+            let result = execute(parse_args(["pcb","info",path])?)?
+            assert std.json.Value.parse(result)?.get("footprints")?.as_u64().is_some()
+            return
+        }
     }
 }

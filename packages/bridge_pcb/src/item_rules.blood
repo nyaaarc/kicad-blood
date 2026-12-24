@@ -1,0 +1,71 @@
+namespace bridge_pcb
+
+fn selector(b: pcb.Board, item: drc.Item, layer: str) -> kicad_pro.Item {
+    let kind = match item.kind {
+        .Track => "Track", .Via => "Via", .Pad | .Npth => "Pad", .Zone => "Zone",
+        .Footprint => "Footprint", .Keepout => "RuleArea", .Silk | .Edge => "Graphic",
+    }
+    let query = kicad_pro.Item { net: net_name(b,item.net), netclass: item.netclass.clone(),
+        layer: layer.clone(), item_type: kind }
+    if item.owner > 0 && item.owner <= b.footprints.len() {
+        let f: view pcb.Footprint = b.footprints[item.owner-1]
+        query.reference = field(f,"Reference")
+        query.footprint = f.library_link.clone()
+    }
+    move query
+}
+
+// Resolve unary constraints on actual board items. Pair queries only need
+// candidates within the largest physical gap, including same-net pairs.
+fn item_rules(mut out: drc.DrcBoard, b: pcb.Board, names: Vec<str>, rules: drc.DrcRules, set: kicad_pro.RuleSet) {
+    for item in mut out.items {
+        if item.kind is .Silk | .Keepout | .Edge { continue }
+        for k in 0..names.len() {
+            if (item.layers & bit(k)) == 0 { continue }
+            let a = selector(b,item,names[k])
+            if set.query(.Disallow,a) is .Some(hit) && hit.severity != .Ignore {
+                item.disallowed = .Some(severity(hit.severity))
+            }
+            if item.kind == .Track && set.query(.TrackWidth,a) is .Some(hit) && hit.severity != .Ignore {
+                item.width_min = hit.constraint.min
+                item.width_max = hit.constraint.max
+                item.width_level = .Some(severity(hit.severity))
+            }
+            let minimum = rules.copper_edge_clearance
+            let level: Option<drc.Severity> = .None
+            if set.query(.EdgeClearance,a) is .Some(hit) {
+                minimum = if hit.severity == .Ignore { -1 } else { hit.constraint.min ?? minimum }
+                level = .Some(severity(hit.severity))
+            }
+            if item.edge_min.is_none() || minimum > (item.edge_min ?? 0) {
+                item.edge_min = .Some(minimum)
+                item.edge_level = level
+            }
+        }
+    }
+    let reach = 0i64
+    for rule in set.rules {
+        for c in rule.constraints {
+            if c.kind == .PhysicalClearance { reach = std.num.max(reach,c.min ?? 0) }
+        }
+    }
+    if reach <= 0 { return }
+    for pair in drc.candidates(out,drc.DrcRules { clearance: reach }) {
+        let shared = out.items[pair.a].layers & out.items[pair.b].layers
+        if shared == 0 || !physical_item(out.items[pair.a]) || !physical_item(out.items[pair.b]) { continue }
+        for k in 0..names.len() {
+            if (shared & bit(k)) == 0 { continue }
+            let a = selector(b,out.items[pair.a],names[k])
+            let other = selector(b,out.items[pair.b],names[k])
+            if set.query_pair(.PhysicalClearance,a,other) is .Some(hit) &&
+                hit.severity != .Ignore && hit.constraint.min is .Some(m) && m > 0 {
+                out.items[pair.a].physical.push(drc.PhysicalRule { other: pair.b, layers: bit(k),
+                    clearance: m, severity: severity(hit.severity) })
+            }
+        }
+    }
+}
+
+fn physical_item(item: drc.Item) -> bool {
+    item.kind is .Track | .Pad | .Npth | .Zone | .Via
+}

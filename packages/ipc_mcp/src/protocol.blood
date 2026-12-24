@@ -74,6 +74,27 @@ priv fn strings(names: Vec<str>) -> std.json.Value {
 
 priv fn invalid(message: str) -> Response { problem(3, message) }
 
+priv fn valid_coordinate(n: f64) -> bool { n >= -10000.0 && n <= 10000.0 }
+
+priv fn valid_geometry(v: std.json.Value) -> bool {
+    for k in ["x","y","end_x","end_y","mid_x","mid_y","width","diameter","drill","clearance","rotation","bbox","dpi"] {
+        if v.get_view(k) is .Some(value) && !valid_arg(k,value) { return false }
+    }
+    true
+}
+
+/// Validate both standalone requests and every member of an IPC edit batch.
+pub fn valid_inputs(args: std.json.Value) -> bool {
+    if !valid_geometry(args) { return false }
+    if args.get_view("items") is .Some(items) {
+        if !items.is_array() { return false }
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) && !valid_geometry(item) { return false }
+        }
+    }
+    true
+}
+
 priv fn debug_command(frame: str, token: str, dispatch: Command -> Response) -> Response {
     let v = std.json.Value.parse(frame) ?? .Null
     let h = member(v, "header")
@@ -88,6 +109,7 @@ priv fn debug_command(frame: str, token: str, dispatch: Command -> Response) -> 
     if name.is_empty() || !args.is_object() || (has(v, "header") && !h.is_object()) {
         return invalid("Expected command, optional header and object args")
     }
+    if !valid_inputs(args) { return invalid("Invalid coordinate or dimension") }
     dispatch(Command { name, client: field(h, "clientName"), args })
 }
 

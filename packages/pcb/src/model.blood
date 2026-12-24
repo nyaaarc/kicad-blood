@@ -62,6 +62,8 @@ pub struct Stackup {
 pub struct Setup {
     stackup: Stackup = Stackup {}
     pad_to_mask_clearance: Option<i64> = .None
+    solder_paste_margin: Option<i64> = .None
+    solder_paste_margin_ratio: Option<f64> = .None
     solder_mask_min_width: Option<i64> = .None
     aux_axis_origin: Option<geom.Pt> = .None
     grid_origin: Option<geom.Pt> = .None
@@ -228,6 +230,8 @@ pub struct Footprint {
     descr: str = ""
     tags: str = ""
     attr: Attributes = Attributes {}
+    solder_paste_margin: Option<i64> = .None
+    solder_paste_margin_ratio: Option<f64> = .None
     properties: Vec<Property> = []
     graphics: Vec<Graphic> = []
     pads: Vec<Pad> = []

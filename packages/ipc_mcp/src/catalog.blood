@@ -13,6 +13,7 @@ priv fn tool(name: str, command: str, help: str, fields: Vec<str>) -> Tool {
 priv fn catalog() -> Vec<Tool> {
     [
         tool("open_project", "OpenProject", "Open a KiCad project or board by path.", ["path"]),
+        tool("save_project", "SaveDocument", "Atomically save the committed board or standalone schematic to its open path.", []),
         tool("board_summary", "BoardSummary", "Inspect the active board, net and item counts.", []),
         tool("schematic_summary", "SchematicSummary", "Inspect sheets, symbols and connections.", []),
         tool("query_items", "GetItems", "Find items matching all supplied filters. Coordinates are in mm.",
@@ -53,8 +54,8 @@ priv fn key_name(spec: str) -> str {
 
 priv fn description(k: str) -> str {
     match k {
-        "path" => "Path to a .kicad_pro or .kicad_pcb file",
-        "output" => "Destination file or directory path",
+        "path" => "Path to a .kicad_pro, .kicad_pcb or .kicad_sch file",
+        "output" => "Destination under the server output root (default: project out/ directory)",
         "id" => "Item or transaction UUID",
         "footprint" => "Library nickname and footprint name, e.g. Resistor_SMD:R_0603_1608Metric",
         "ref" => "Reference designator, e.g. R1",
@@ -68,12 +69,12 @@ priv fn description(k: str) -> str {
 
 priv fn property(k: str) -> std.json.Value {
     let schema = match k {
-        "x" | "y" | "end_x" | "end_y" => r#"{"type":"number","description":"Absolute coordinate in mm"}"#,
+        "x" | "y" | "end_x" | "end_y" => r#"{"type":"number","minimum":-10000,"maximum":10000,"description":"Absolute coordinate in mm"}"#,
         "width" | "diameter" | "drill" | "clearance" =>
-            r#"{"type":"number","exclusiveMinimum":0,"description":"Distance in mm"}"#,
+            r#"{"type":"number","exclusiveMinimum":0,"maximum":1000,"description":"Distance in mm"}"#,
         "rotation" => r#"{"type":"number","description":"Rotation in degrees"}"#,
         "dpi" => r#"{"type":"integer","minimum":1,"description":"Dots per inch"}"#,
-        "bbox" => r#"{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,"description":"[minX,minY,maxX,maxY] in mm"}"#,
+        "bbox" => r#"{"type":"array","items":{"type":"number","minimum":-10000,"maximum":10000},"minItems":4,"maxItems":4,"description":"[minX,minY,maxX,maxY] in mm"}"#,
         "ids" | "layers" => r#"{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"uniqueItems":true}"#,
         "action" => r#"{"type":"string","enum":["begin","commit","rollback"]}"#,
         "severity" => r#"{"type":"string","enum":["error","warning","all"]}"#,
@@ -117,6 +118,7 @@ priv fn valid_bbox(v: std.json.Value) -> bool {
     let coords: Vec<f64> = []
     for i in 0u64..4 {
         let .Some(n) = (v.at(i) ?? .Null).as_f64() else { return false }
+        if !valid_coordinate(n) { return false }
         coords.push(n)
     }
     coords[0] <= coords[2] && coords[1] <= coords[3]
@@ -124,8 +126,12 @@ priv fn valid_bbox(v: std.json.Value) -> bool {
 
 priv fn valid_arg(k: str, v: std.json.Value) -> bool {
     match k {
-        "x" | "y" | "end_x" | "end_y" | "rotation" => v.as_f64().is_some(),
-        "width" | "diameter" | "drill" | "clearance" => (v.as_f64() ?? 0.0) > 0.0,
+        "x" | "y" | "end_x" | "end_y" | "mid_x" | "mid_y" => if v.as_f64() is .Some(n) { valid_coordinate(n) } else { false },
+        "rotation" => if v.as_f64() is .Some(angle) { angle.is_finite() } else { false },
+        "width" | "diameter" | "drill" | "clearance" => {
+            let n = v.as_f64() ?? 0.0
+            n > 0.0 && n <= 1000.0
+        },
         "dpi" => (v.as_u64() ?? 0) > 0,
         "action" => {
             let a = v.as_str() ?? ""

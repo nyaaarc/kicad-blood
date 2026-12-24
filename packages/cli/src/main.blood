@@ -82,8 +82,11 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock }
                     "pcb info" => return "${board_summary(b,a.input)}\n",
                     "pcb drc" => return board_report(b,a,"all")?,
                     "pcb import ses" => { let _ = bridge_pcb.apply_ses(mut b,std.sys.Fs.read_text(a.session)?)? },
-                    "pcb fill-zones" => { let _ = bridge_pcb.refill_zones(mut b)? },
-                    "pcb route" => { let _ = route(mut b,router.Rules {})? },
+                    "pcb fill-zones" => fill_board(mut b,settings(a)?)?,
+                    "pcb route" => {
+                        let opts = routing_rules(b,settings(a)?,.Null)?
+                        let _ = route(mut b,opts)?
+                    },
                     _ => { export_board(b,a)?; return "" },
                 }
                 save_board(b,a.output)?

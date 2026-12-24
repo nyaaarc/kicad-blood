@@ -299,7 +299,7 @@ test "KiCad JSON parses with escaped metadata and precise mm positions and text 
     assert doc.field("$$schema")?.as_str()? == "https://schemas.kicad.org/drc.v1.json"
     assert doc.field("source")?.as_str()? == info.source
     assert doc.field("coordinate_units")?.as_str()? == "mm"
-    assert doc.field("kicad_version")?.as_str()? == info.kicad_version
+    assert doc.field("kicad_version")?.as_str()? == "kicad-blood 0.1.0"
     assert json.contains("\"schematic_parity\":[]")
     assert json.contains("\"unconnected_items\":[{\"type\":\"unconnected_items\"")
     assert json.contains("\"x\":-0.000001,\"y\":1.234567")
@@ -465,4 +465,11 @@ test "indexed contour agrees with exhaustive predicates across cutouts and tange
             }
         }
     }
+}
+
+test "extreme diameters and clearances cannot wrap into a negative gap" {
+    let b = DrcBoard { items: [disk(.Pad,0,0,1,std.i64.MAX),disk(.Pad,100,0,2,std.i64.MAX)] }
+    assert count(check(b,DrcRules {}),"clearance") == 1
+    b.items[0].mask_expansion = std.i64.MAX
+    assert count(check(b,DrcRules { clearance: std.i64.MAX }),"clearance") == 1
 }

@@ -52,46 +52,37 @@ fn check_symbols(sch: ErcSchematic, opts: ErcOptions, mut r: ErcReport) {
     }
 }
 
-// Case-only differences always qualify. Also catch adjacent transpositions
-// and one-letter spelling errors in longer names. Preserve numbered buses,
-// polarities, and short mnemonics such as SCL/SDA or TX/RX.
-fn typo(a: str, b: str) -> bool {
-    if a == b { return true }
-    if a.len() < b.len() { return typo(b, a) }
-    if b.len() < 3 || a.len() - b.len() > 1 { return false }
-    let i = 0u64
-    while i < b.len() && a.byte(i) == b.byte(i) { i += 1 }
-    if !std.text.is_ascii_lower(a.byte(i)) { return false }
-    if a.len() > b.len() { return a[i+1..a.len()] == b[i..b.len()] }
-    if !std.text.is_ascii_lower(b.byte(i)) { return false }
-    if a.len() >= 4 && a[i+1..a.len()] == b[i+1..b.len()] { return true }
-    i + 1 < a.len() && a.byte(i) == b.byte(i+1) && a.byte(i+1) == b.byte(i) &&
-        a[i+2..a.len()] == b[i+2..b.len()]
+fn folded_name(name: str) -> str {
+    let key = ""
+    for c in std.text.chars(name.trim()) {
+        std.text.push_char(mut key, std.text.fold_char(c))
+    }
+    move key
 }
 
 fn Index.label(id: Index, sch: ErcSchematic) -> view Label { sch.sheets[id.sheet].labels[id.index] }
 
-struct Spelling { id: Index, folded: str }
-
 fn check_names(sch: ErcSchematic, opts: ErcOptions, mut r: ErcReport) {
     let seen = Set.new<str>()
-    let names = Vec.new<Spelling>()
+    let names = Map.new<str, Vec<Index>>()
     for i in 0..sch.sheets.len() {
         for j in 0..sch.sheets[i].labels.len() {
             let label = sch.sheets[i].labels[j]
             let scope = if label.kind == .Global { "global" } else { "$i" }
             if !seen.insert("$scope/${label.name}") { continue }
-            let folded = std.text.lower(label.name)
-            for prev in names {
-                let other = prev.id.label(sch)
-                if prev.id.sheet != i && label.kind != .Global && other.kind != .Global { continue }
-                if label.name != other.name && typo(folded, prev.folded) {
+            let folded = folded_name(label.name)
+            let matches = names.remove(folded) ?? []
+            for prev in matches {
+                let other = prev.label(sch)
+                if prev.sheet != i && label.kind != .Global && other.kind != .Global { continue }
+                if label.name != other.name {
                     r.emit(opts, i, "similar_labels", .Warning,
                         "Labels '${label.name}' and '${other.name}' are similar",
                         [label.item.clone(), other.item.clone()])
                 }
             }
-            names.push(Spelling { id: Index { sheet: i, index: j }, folded: move folded })
+            matches.push(Index { sheet: i, index: j })
+            names.insert(move folded, move matches)
         }
     }
 }

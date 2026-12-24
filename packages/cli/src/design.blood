@@ -1,0 +1,73 @@
+namespace kicad
+
+// The board bridge uses one routing profile for all nets, including existing
+// copper. Take the greatest resolved requirement of the nets on this board.
+fn routing_rules(b: pcb.Board, project: Option<kicad_pro.Project>, args: std.json.Value) -> router.Rules
+    fails { Problem, std.Overflow } {
+    let opts = router.Rules {}
+    let width = 0i64
+    let gap = -1i64
+    let drill = 0i64
+    let size = 0i64
+    let ring = 0i64
+    if project is .Some(p) {
+        for n in b.nets {
+            if n.id <= 0 { continue }
+            let resolved = p.resolve(n.name)
+            let c: view kicad_pro.NetClass = resolved.netclass
+            width = std.num.max(width,c.track_width ?? 0)
+            gap = std.num.max(gap,c.clearance ?? -1)
+            drill = std.num.max(drill,c.via_drill ?? 0)
+            size = std.num.max(size,c.via_diameter ?? 0)
+            ring = std.num.max(ring,resolved.rules.min_annular_width ?? 0)
+        }
+    }
+    if width > 0 { opts.width = width }
+    if gap >= 0 { opts.clearance = gap }
+    if drill > 0 { opts.drill = drill }
+    if size > 0 { opts.via_diameter = size }
+    if ring > 0 { opts.via_diameter = std.num.max(opts.via_diameter,opts.drill.checked_add(ring)?.checked_add(ring)?) }
+    if args.get_view("width").is_some() { opts.width = dimension(args,"width")? }
+    if args.get_view("clearance").is_some() { opts.clearance = dimension(args,"clearance")? }
+    if opts.width < width || opts.clearance < gap {
+        fail Problem { message: "Requested route violates project width or clearance" }
+    }
+    opts
+}
+
+// Bound the expanded layer/obstacle work before constructing pour geometry.
+// A zone can interact with each obstacle and every higher priority zone.
+fn check_fill_work(b: pcb.Board) fails { Problem } {
+    let layers = copper_layers(b).len()
+    let features = b.graphics.len()+b.segments.len()+b.arcs.len()*64+b.vias.len()*layers
+    for g in b.graphics { features += g.points.vertices.len() }
+    for f in b.footprints {
+        features += (f.pads.len()+f.zones.len())*layers
+        for z in f.zones { for poly in z.polygons { features += poly.points.vertices.len()*layers } }
+    }
+    let pours = 0u64
+    for z in b.zones {
+        for poly in z.polygons { features += poly.points.vertices.len() }
+        let span = if z.layers.contains("*.Cu") { layers } else if z.layers.contains("F&B.Cu") { 2u64 } else { z.layers.len() }
+        if z.keepout.is_none() { pours += span }
+        else { features += span }
+    }
+    if layers > 64 || pours > 1024 || features > 250000 || pours*(features+pours) > 2000000 {
+        fail Problem { message: "Zone fill exceeds geometry work limit" }
+    }
+}
+
+fn fill_board(mut b: pcb.Board, project: Option<kicad_pro.Project>) fails { Problem, std.Overflow } {
+    if b.zones.is_empty() { return }
+    check_fill_work(b)?
+    if project is .Some(p) {
+        let r: view kicad_pro.DesignRules = p.board.design_settings.rules
+        for size in [r.min_clearance,r.min_hole_clearance,r.min_copper_edge_clearance] {
+            if (size ?? 0) > 1000000000 { fail Problem { message: "Project clearance exceeds 1000 mm" } }
+        }
+        for c in p.net_settings.classes {
+            if (c.clearance ?? 0) > 1000000000 { fail Problem { message: "Netclass clearance exceeds 1000 mm" } }
+        }
+    }
+    let _ = bridge_pcb.refill_zones_with_project(mut b,project)?
+}

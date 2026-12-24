@@ -45,9 +45,27 @@ fn board_bom(b: pcb.Board) -> Vec<bom.BomItem> {
         footprint: f.library_link.clone(), dnp: f.attr.dnp, exclude_from_bom: f.attr.exclude_from_bom } for f in b.footprints]
 }
 
+// The fabrication bridge uses the title as its file prefix. Supply a safe
+// stem on a private copy, preserving the source title for future saves.
+fn fabrication_board(b: pcb.Board, input: str) -> pcb.Board {
+    let raw = stem(std.path.file_name(input.replace("\\","/")) ?? "")
+    let name = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' { name.push_byte(c) }
+        else { name.push_byte('_') }
+    }
+    let copy = b.clone()
+    let prefix = name.to_str() ?? ""
+    copy.title_block.title = if safe_component(prefix) { prefix } else { "board" }
+    move copy
+}
+
 fn plot(dir: str, name: str, text: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
-    if name.contains("/") || name.contains("\\") || name.contains(":") { fail Problem { message: "Invalid plot filename $name" } }
-    std.sys.write_text(std.path.join(dir,name),text)?
+    if !safe_component(name) { fail Problem { message: "Invalid plot filename $name" } }
+    let path = std.path.join(dir,name)
+    check_output_entry(path)?
+    std.sys.Fs.write_atomic(path,text)?
 }
 
 fn export_board(b: pcb.Board, a: Args) needs { std.sys.Fs }
@@ -55,20 +73,20 @@ fn export_board(b: pcb.Board, a: Args) needs { std.sys.Fs }
     let path = a.output
     match a.action {
         "pcb export gerbers" => {
-            let plots = bridge_pcb.export_gerbers(b,a.layers)?
+            let plots = bridge_pcb.export_gerbers(fabrication_board(b,a.input),a.layers)?
             std.sys.Fs.make_dir_all(path)?
             for file in plots { plot(path,file.name,file.text)? }
         },
         "pcb export drill" => {
-            let files = bridge_pcb.export_drill(b)?
+            let files = bridge_pcb.export_drill(fabrication_board(b,a.input))?
             std.sys.Fs.make_dir_all(path)?
             for file in files { plot(path,file.name,file.text)? }
         },
-        "pcb export ipc356" => std.sys.write_text(path,bridge_pcb.export_ipc356(b)?)?,
-        "pcb export dsn" => std.sys.write_text(path,bridge_pcb.export_dsn(b)?)?,
+        "pcb export ipc356" => std.sys.Fs.write_atomic(path,bridge_pcb.export_ipc356(b)?)?,
+        "pcb export dsn" => std.sys.Fs.write_atomic(path,bridge_pcb.export_dsn(b)?)?,
         "pcb export step" => {
             let model = bridge_pcb.export_step(b,step_options(b,a.board_only)) ?? fail Problem { message: "Invalid STEP outline, dimension or rotation" }
-            std.sys.write_text(path,model)?
+            std.sys.Fs.write_atomic(path,model)?
         },
         "pcb export pos" => {
             let opts = bom.PlacementOptions {}
@@ -77,14 +95,14 @@ fn export_board(b: pcb.Board, a: Args) needs { std.sys.Fs }
                 "csv" => bom.pos_csv(bridge_pcb.to_placements(b),opts),
                 _ => bridge_pcb.export_pos(b,opts),
             }
-            std.sys.write_text(path,text)?
+            std.sys.Fs.write_atomic(path,text)?
         },
-        "pcb export svg" => std.sys.write_text(path,bridge_pcb.render_svg(b,render_options(a)?)?)?,
-        "pcb export png" => std.sys.Fs.write(path,bridge_pcb.render_png(b,render_options(a)?)?)?,
+        "pcb export svg" => std.sys.Fs.write_atomic(path,bridge_pcb.render_svg(b,render_options(a)?)?)?,
+        "pcb export png" => std.sys.Fs.write_atomic(path,bridge_pcb.render_png(b,render_options(a)?)?)?,
         "pcb export fab-zip" => {
             let items = if a.schematic.is_empty() { board_bom(b) } else { bridge_sch.to_bom_items(sch.load_project(a.schematic)?)? }
-            let zip = bridge_pcb.export_fab_zip(b,items) ?? fail Problem { message: "Could not generate fabrication archive" }
-            std.sys.Fs.write(path,zip)?
+            let zip = bridge_pcb.export_fab_zip(fabrication_board(b,a.input),items) ?? fail Problem { message: "Could not generate fabrication archive" }
+            std.sys.Fs.write_atomic(path,zip)?
         },
         _ => fail Problem { message: "Unknown board export" },
     }

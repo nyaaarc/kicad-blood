@@ -1,7 +1,7 @@
 # Architecture
 
 [workspace.blood](workspace.blood) pins Blood 0.0.22 and includes the root
-executable and every package under `packages/*`. The layers describe roles.
+executable and 20 packages under `packages/*`. The layers describe roles.
 An arrow points from a package to a **direct local dependency** in its
 `package.blood`. A package with no outgoing arrows uses no other workspace
 package. The graph omits the Blood standard library.
@@ -41,7 +41,11 @@ flowchart TB
     end
 
     app --> cli
-    cli --> sexpr
+    cli --> bridge_pcb & bridge_sch
+    cli --> gerber & step & svg & bom & ipc_mcp & gui
+    cli --> drc & erc & zone & router & spice
+    cli --> kicad_pro & pcb & sch & importers
+    cli --> sexpr & geom
     bridge_pcb --> pcb & kicad_pro & importers & sexpr & geom
     bridge_pcb --> drc & zone & router
     bridge_pcb --> gerber & step & svg & bom & gui
@@ -77,23 +81,68 @@ flowchart TB
 | 3 | [step](packages/step) | Build STEP AP214 solids and assemblies from board profiles, holes and component bodies. |
 | 3 | [svg](packages/svg) | Lay out board and schematic scenes and render SVG or rasterized PNG. |
 | 3 | [bom](packages/bom) | Group parts, export placements and netlists, and package files in ZIP archives. |
-| 3 | [ipc_mcp](packages/ipc_mcp) | Serve MCP over standard I/O and a subset of KiCad IPC against an in-memory session. Has its own `ipc_mcp.main`. |
+| 3 | [ipc_mcp](packages/ipc_mcp) | Define MCP tools, handle KiCad IPC and MCP framing and validate commands and transactions. |
 | 3 | [gui](packages/gui) | Manage the viewport, hit testing, tools, edit history and indexed triangle buffers. |
 | 4 | [bridge_pcb](packages/bridge_pcb) | Adapt board and project data for checks, routing, zone fills, fabrication and display. |
 | 4 | [bridge_sch](packages/bridge_sch) | Adapt schematic and project data for ERC, parts lists, simulation and display. |
-| 4 | [cli](packages/cli) | Implement command dispatch, file I/O, diagnostics and exit status in namespace `kicad`. |
+| 4 | [cli](packages/cli) | Dispatch commands, connect live IPC and MCP sessions to designs, and manage file I/O, diagnostics and exit status. |
+
+## Command and protocol flow
 
 The [root entrypoint](src/app.blood) supplies `std.sys.Host` and passes
-`std.os.args()` to `kicad.run`. That function explicitly requires filesystem
-and standard I/O capabilities. A workspace member can be tested without
-being reachable from the root executable.
+`std.os.args()` to `kicad.run`. The CLI declares direct dependencies on the
+other 19 packages. Use `blood pkg info kicad-cli` to check this list.
+The graph includes declared dependencies even when a command reaches an
+engine through a bridge.
+
+- `sexpr` checks syntax or reports tree statistics without building a typed design.
+- `pcb` and `sch` load designs and project settings for inspection, checks,
+  editing and export. `import` converts EAGLE and EasyEDA input into boards.
+  `bench` times board operations in the same executable.
+- `ipc serve` accepts varint-framed protobuf messages or, with `--json`,
+  one JSON command per line. `mcp serve` exposes 25 tools over standard I/O.
+  The [protocol package](packages/ipc_mcp) owns decoding, validation and
+  session state. The [CLI](packages/cli) connects requests to the filesystem,
+  loaded designs and engines.
 
 The bridges own conversions between packages. For example, `pcb` owns the
 file's board model, while `gerber` consumes a `FabLayer` and `step` consumes
 a `StepBoard`. Neither exporter needs to parse a board. Keep file-specific
 defaults, coordinate conversions and mappings from source IDs to engine
-IDs explicit at these boundaries. A declared dependency alone does not
-guarantee that every conversion or CLI command is implemented.
+IDs explicit at these boundaries.
+
+## Input and output boundaries
+
+**Schematic hierarchy.** Resolve each relative `Sheetfile` from its parent
+sheet's directory. The root sheet's directory bounds the entire hierarchy.
+Reject absolute paths and paths that escape this directory. A reference
+such as `sub/../power.kicad_sch` can stay inside the root. The loader
+limits expansion to **512 page instances** including the root and a
+**maximum depth of 32** with the root at depth zero. Each placement counts,
+even when the loader reuses a parsed file. This bounds repeated expansion
+of shared sheets as well as long chains of child sheets.
+
+**Protocol numbers.** MCP and IPC validate coordinate and dimension inputs
+before applying edits. Coordinates must be finite and in the inclusive
+range −10,000 to +10,000 mm (±10,000,000,000 nm). Track widths must be
+positive and at most 1,000 mm. A move must also leave the translated
+endpoints in range. These limits apply at the protocol boundary. The
+geometry library's integer representation is described below.
+
+**MCP exports and renders.** The server confines generated files to the
+output root selected by `mcp serve --output-root DIR` (by default, the
+project's `out/` directory). Resolve relative output names under this root.
+Reject `..` components and destinations outside the root. Even within the
+root, exports and renders cannot overwrite KiCad design files, including
+`.kicad_pcb`, `.kicad_sch`, `.kicad_pro`, `.kicad_sym`,
+`.kicad_mod`, `.kicad_dru` and `.kicad_wks`.
+
+**Explicit saves.** Committing a transaction updates the session. IPC
+`SaveDocument` and MCP `kicad_save_project` write the open design back to
+disk. MCP accepts no save-as path. In a mixed project it saves the board
+and leaves companion sheets alone. A schematic-only session saves the root
+sheet. The export root does not isolate the open design from explicit
+saves. Use a working copy when testing a client that can save.
 
 ## KiCad file compatibility
 

@@ -2,9 +2,11 @@ namespace kicad
 
 struct Snapshot { board: pcb.Board, selection: Vec<str> = [] }
 struct Live {
+    output_root: str = ""
     board_path: str = ""
     sheet_path: str = ""
     project_path: str = ""
+    project: Option<kicad_pro.Project> = .None
     current: Option<Snapshot> = .None
     sheets: Option<sch.Project> = .None
     before: Option<Snapshot> = .None
@@ -23,7 +25,7 @@ fn open_project(path: str) -> Live needs { std.sys.Fs, std.sys.Random }
     let s = Live {}
     if path.ends_with(".kicad_pro") || std.sys.Fs.exists("$base.kicad_pro")? {
         s.project_path = "$base.kicad_pro"
-        let _ = kicad_pro.parse(std.sys.Fs.read_text(s.project_path)?)?
+        s.project = .Some(kicad_pro.parse(std.sys.Fs.read_text(s.project_path)?)?)
     }
     if path.ends_with(".kicad_pcb") || std.sys.Fs.exists("$base.kicad_pcb")? {
         s.board_path = "$base.kicad_pcb"
@@ -39,13 +41,13 @@ fn open_project(path: str) -> Live needs { std.sys.Fs, std.sys.Random }
     move s
 }
 
-fn refill(mut b: pcb.Board, ids: Vec<str>) -> std.json.Value fails { Problem, std.Overflow } {
+fn refill(mut b: pcb.Board, ids: Vec<str>, project: Option<kicad_pro.Project>) -> std.json.Value fails { Problem, std.Overflow } {
     let old = b.zones.clone()
     for id in ids {
         let found = for z in old { if z.uuid == id && z.keepout.is_none() { break true } } else { false }
         if !found { fail Problem { message: "Unknown copper zone $id" } }
     }
-    let _ = bridge_pcb.refill_zones(mut b)?
+    fill_board(mut b,project)?
     let count = 0u64
     for i in 0..old.len() {
         if !ids.is_empty() && !ids.contains(old[i].uuid) { b.zones[i] = old[i].clone() }
@@ -54,11 +56,9 @@ fn refill(mut b: pcb.Board, ids: Vec<str>) -> std.json.Value fails { Problem, st
     pair("zones",std.json.Value.from_u64(count))
 }
 
-fn autoroute(mut b: pcb.Board, args: std.json.Value) -> std.json.Value needs { std.sys.Random }
+fn autoroute(mut b: pcb.Board, args: std.json.Value, project: Option<kicad_pro.Project>) -> std.json.Value needs { std.sys.Random }
     fails { Problem, std.Overflow } {
-    let rules = router.Rules {}
-    if args.get_view("width").is_some() { rules.width = dimension(args,"width")? }
-    if args.get_view("clearance").is_some() { rules.clearance = dimension(args,"clearance")? }
+    let rules = routing_rules(b,project,args)?
     let filter = field(args,"net")
     let layers = strings(args,"layers")
     let stack = copper_layers(b)
@@ -111,8 +111,8 @@ fn modify(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
             if (result.get("items") ?? .Null).len() != draft.selection.len() { fail Problem { message: "Unknown or duplicate selection" } }
             move result
         },
-        "RefillZones" => refill(mut draft.board,strings(cmd.args,"ids"))?,
-        "Autoroute" => autoroute(mut draft.board,cmd.args)?,
+        "RefillZones" => refill(mut draft.board,strings(cmd.args,"ids"),s.project)?,
+        "Autoroute" => autoroute(mut draft.board,cmd.args,s.project)?,
         _ => edit_items(mut draft.board,s.board_path,cmd)?,
     }
     if cmd.name == "DeleteItems" { draft.selection.retain { id => has_id(draft.board,id) } }
@@ -120,7 +120,7 @@ fn modify(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
     move result
 }
 
-fn export_tool(b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value needs { std.sys.Fs }
+fn export_tool(s: Live, b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value needs { std.sys.Fs }
     fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, gerber.Invalid, svg.InvalidSize } {
     let action = match cmd.name {
         "ExportGerbers" => "pcb export gerbers", "ExportDrill" => "pcb export drill",
@@ -128,7 +128,8 @@ fn export_tool(b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value needs { std
         "ExportPos" => "pcb export pos", "RenderPng" => "pcb export png", "RenderSvg" => "pcb export svg",
         _ => fail Problem { message: "Unknown command ${cmd.name}" },
     }
-    let a = Args { action, format: "csv", output: field(cmd.args,"output"), layers: strings(cmd.args,"layers") }
+    let a = Args { action, input: s.board_path.clone(), format: "csv", output: safe_output(s,field(cmd.args,"output"))?,
+        layers: strings(cmd.args,"layers") }
     if (cmd.args.get("dpi") ?? .Null).as_u64() is .Some(dpi) {
         let opts = render_options(a)?
         let bounds = bridge_pcb.to_svg_scene(b,opts)?.view_box(opts.style)
@@ -166,7 +167,9 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
         },
         "OpenProject" => {
             let path = field(args,"path")
-            s = open_project(path)?
+            let next = open_project(path)?
+            next.output_root = s.output_root.clone()
+            s = move next
             return pair("path",.Str(path))
         },
         "SchematicSummary" | "RunErc" | "ExportBom" => {
@@ -174,8 +177,8 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
             if name == "SchematicSummary" { return schematic_summary(p)? }
             let a = Args { action: "sch erc", input: s.sheet_path.clone(), format: "json" }
             if name == "RunErc" { return std.json.Value.parse(sheet_report(p,a,field(args,"severity"))?)? }
-            let path = field(args,"output")
-            std.sys.write_text(path,bridge_sch.export_bom_csv(p)?)?
+            let path = safe_output(s,field(args,"output"))?
+            std.sys.Fs.write_atomic(path,bridge_sch.export_bom_csv(p)?)?
             return pair("output",.Str(path))
         },
         "BeginCommit" => {
@@ -196,6 +199,7 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
             s.owner = ""
             return pair("action",.Str(action))
         },
+        "SaveDocument" => return save_document(s,args)?,
         "Undo" | "Redo" => return history(mut s,name == "Undo")?,
         "CreateItems" | "UpdateItems" | "DeleteItems" | "SetSelection" | "Autoroute" | "RefillZones" => return modify(mut s,cmd)?,
         "RevertDocument" => {
@@ -210,11 +214,6 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
     let .Some(doc) = s.current else { fail Problem { message: "No active board" } }
     let b: view pcb.Board = doc.board
     match name {
-        "SaveDocument" => {
-            let path = (args.get("path") ?? .Null).as_str() ?? s.board_path.clone()
-            save_board(b,path)?
-            pair("saved",.Str(path))
-        },
         "BoardSummary" => board_summary(b,s.board_path),
         "GetNets" => pair("nets",names([n.name.clone() for n in b.nets if !n.name.is_empty()])),
         "GetBoardStackup" => pair("layers",names(copper_layers(b))),
@@ -224,6 +223,6 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
             let a = Args { action: "pcb drc", input: s.board_path.clone(), format: "json" }
             std.json.Value.parse(board_report(b,a,field(args,"severity"))?)?
         },
-        _ => export_tool(b,cmd)?,
+        _ => export_tool(s,b,cmd)?,
     }
 }

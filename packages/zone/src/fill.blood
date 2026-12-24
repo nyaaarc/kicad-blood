@@ -131,7 +131,17 @@ priv fn hatch_with_lands(copper: ZMultiPoly, hatch: Hatch, anchors: ZMultiPoly, 
     intersection(copper, strips)
 }
 
-priv fn add_feature(z: Zone, o: Obstacle, mut copper: ZMultiPoly, mut cuts: ZMultiPoly, mut anchors: ZMultiPoly) {
+// A conservative broad phase before tessellation. Full dimensions and
+// double the radial growth cover rotated corners and tangent arc chords.
+// Saturating bounds keep the test safe near either i64 endpoint.
+priv fn nearby(zone_box: ZBox, shape: ZBox, size: i64, gap: i64) -> bool {
+    let radial = gap.checked_add(gap) ?? std.i64.MAX
+    let margin = std.num.max(0, size).checked_add(radial) ?? std.i64.MAX
+    let padded = margin.checked_add(4) ?? std.i64.MAX
+    padded == std.i64.MAX || expanded(shape, padded).intersects(zone_box)
+}
+
+priv fn add_feature(z: Zone, zone_box: ZBox, o: Obstacle, mut copper: ZMultiPoly, mut cuts: ZMultiPoly, mut anchors: ZMultiPoly) {
     if o.layer != -1 && o.layer != z.layer { return }
     let same = z.net != 0 && z.net == o.net
     let gap = std.num.max(0, std.num.max(z.clearance, o.clearance))
@@ -140,21 +150,29 @@ priv fn add_feature(z: Zone, o: Obstacle, mut copper: ZMultiPoly, mut cuts: ZMul
             let edge_gap = std.num.max(o.clearance, z.edge_clearance ?? z.clearance)
             copper = intersection(copper, board_inset(board, edge_gap))
         },
-        .Keepout(shape) => collect(mut cuts, offset(shape, gap, .Round)),
+        .Keepout(shape) => {
+            let .Some(box) = shape.bbox() else { return }
+            if nearby(zone_box, box, 0, gap) { collect(mut cuts, offset(shape, gap, .Round)) }
+        },
         .Pour { copper: higher, priority } => {
             if priority > z.priority {
                 let separation = if same { 0 } else { gap }
-                collect(mut cuts, offset(higher, separation, .Round))
+                let .Some(box) = higher.bbox() else { return }
+                if nearby(zone_box, box, 0, separation) { collect(mut cuts, offset(higher, separation, .Round)) }
             }
         },
         .Track { a, b, width } => {
-            if !same { collect(mut cuts, track_clearance(a, b, width, gap)) }
+            if !same && nearby(zone_box, bounds(a, b), width, gap) { collect(mut cuts, track_clearance(a, b, width, gap)) }
         },
         .Via { center, diameter } => {
+            // A hatch collar can extend beyond the land itself.
+            if !(same && z.hatch.is_some()) && !nearby(zone_box, bounds(center, center), diameter, gap) { return }
             if same { collect(mut anchors, via_clearance(center, diameter, 0)) }
             else { collect(mut cuts, via_clearance(center, diameter, gap)) }
         },
         .Land(pad) => {
+            let reach = if same && z.connection == .Thermal { std.num.max(gap, z.thermal_gap) } else { gap }
+            if !(same && z.hatch.is_some()) && !nearby(zone_box, bounds(pad.center, pad.center), std.num.max(pad.width, pad.height), reach) { return }
             if !same || z.connection == .None {
                 collect(mut cuts, pad_clearance(pad, gap))
             } else {
@@ -186,7 +204,7 @@ priv fn rescale_ring(mut ring: ZRing, origin: ZPt, to_half_nm: bool) {
 // At a diameter equal to the width a polygonal erosion loses its last
 // centerline. Work on a half-nm grid so only widths strictly below the
 // threshold disappear. Retain headroom for constructing offset vertices.
-priv fn opening(copper: ZMultiPoly, width: i64) -> ZMultiPoly {
+priv fn open_geometry(copper: ZMultiPoly, width: i64) -> ZMultiPoly {
     let .Some(box) = copper.bbox() else { return ZMultiPoly {} }
     let dx = delta(box.hi.x, box.lo.x)
     let dy = delta(box.hi.y, box.lo.y)
@@ -202,8 +220,116 @@ priv fn opening(copper: ZMultiPoly, width: i64) -> ZMultiPoly {
     intersection(copper, opened)
 }
 
-priv fn finish_fill(z: Zone, move base: ZMultiPoly, cuts: ZMultiPoly, anchors: ZMultiPoly) -> ZMultiPoly {
-    let copper = difference(base, cuts)
+priv fn ring_boxes(mut boxes: Vec<ZBox>, r: ZRing) {
+    for i in 0..r.points.len() {
+        boxes.push(bounds(r.points[i], r.points[(i + 1) % r.points.len()]))
+    }
+}
+
+priv fn expanded(box: ZBox, margin: i64) -> ZBox {
+    ZBox {
+        lo: pt(box.lo.x.checked_sub(margin) ?? std.i64.MIN, box.lo.y.checked_sub(margin) ?? std.i64.MIN),
+        hi: pt(box.hi.x.checked_add(margin) ?? std.i64.MAX, box.hi.y.checked_add(margin) ?? std.i64.MAX),
+    }
+}
+
+// Erosion and dilation each reach about half the minimum width. A collar
+// of two widths plus rounding slack isolates a hole through both offsets.
+// Work in a local frame only when the half-nm grid is safe. Keep quadrants
+// separate: final intersections round ties away from zero.
+priv fn opening(copper: ZMultiPoly, width: i64) -> ZMultiPoly {
+    let .Some(extent) = copper.bbox() else { return ZMultiPoly {} }
+    let limit = wide(std.i64.MAX / 4)
+    if width > std.i64.MAX / 8 || delta(extent.hi.x, extent.lo.x).compare(limit) >= 0 || delta(extent.hi.y, extent.lo.y).compare(limit) >= 0 {
+        return open_geometry(copper, width)
+    }
+    let boxes: Vec<ZBox> = []
+    for p in copper.polys {
+        for h in p.holes {
+            let .Some(box) = h.bbox() else { return open_geometry(copper, width) }
+            boxes.push(box)
+        }
+    }
+    if boxes.len() < 2 { return open_geometry(copper, width) }
+    for p in copper.polys { ring_boxes(mut boxes, p.outer) }
+    let tree = box_tree(boxes)
+    let cache = Map.new<Vec<ZPt>, u64>()
+    let shapes: Vec<ZRing> = []
+    let isolated: Vec<ZRing> = []
+    let work = ZMultiPoly {}
+    let i = 0u64
+    for p in copper.polys {
+        let poly = ZPolyWithHoles { outer: p.outer.clone() }
+        for h in p.holes {
+            let box = expanded(boxes[i], 2 * width + 8)
+            let separate = !overlaps(tree, box, i)
+            i += 1
+            if !separate || (box.lo.x < 0 && box.hi.x >= 0) || (box.lo.y < 0 && box.hi.y >= 0) {
+                poly.holes.push(h.clone())
+                continue
+            }
+            let key = [pt(q.x - box.lo.x, q.y - box.lo.y) for q in h.points]
+            key.push(pt(if box.lo.x < 0 { -1 } else { 1 }, if box.lo.y < 0 { -1 } else { 1 }))
+            let id = cache.lookup(key) ?? shapes.len()
+            if id == shapes.len() {
+                let local = rect(box.lo.x, box.lo.y, box.hi.x, box.hi.y)
+                local.polys[0].holes.push(h.clone())
+                let opened = open_geometry(local, width)
+                if opened.polys.len() != 1 || opened.polys[0].holes.len() != 1 {
+                    poly.holes.push(h.clone())
+                    continue
+                }
+                let ring: view ZRing = opened.polys[0].holes[0]
+                shapes.push(ZRing { points: [pt(q.x - box.lo.x, q.y - box.lo.y) for q in ring.points] })
+                cache.insert(move key, id)
+            }
+            isolated.push(ZRing { points: [pt(q.x + box.lo.x, q.y + box.lo.y) for q in shapes[id].points] })
+        }
+        work.polys.push(move poly)
+    }
+    let result = open_geometry(work, width)
+    attach_holes(mut result, move isolated, true)
+    move result
+}
+
+// Only intersecting boxes need the edge arrangement. A simple isolated
+// clearance has constant membership throughout its box. Assign it after
+// clipping so that cuts which split the zone cannot orphan a hole.
+priv fn subtract_cuts(base: ZMultiPoly, move cuts: ZMultiPoly) -> ZMultiPoly {
+    let .Some(zone_box) = base.bbox() else { return ZMultiPoly {} }
+    let boxes: Vec<ZBox> = []
+    let local: Vec<ZPolyWithHoles> = []
+    for p in move cuts.polys {
+        let .Some(box) = p.outer.bbox() else { continue }
+        if !box.intersects(zone_box) { continue }
+        boxes.push(box)
+        local.push(move p)
+    }
+    for p in base.polys {
+        ring_boxes(mut boxes, p.outer)
+        for h in p.holes { ring_boxes(mut boxes, h) }
+    }
+    let tree = box_tree(boxes)
+    let batch = ZMultiPoly {}
+    let holes: Vec<ZRing> = []
+    let i = 0u64
+    for p in move local {
+        if p.holes.is_empty() && !overlaps(tree, boxes[i], i) {
+            // Clearance constructors and boolean outputs are already CCW.
+            p.outer.points.reverse()
+            holes.push(move p.outer)
+        } else {
+            batch.polys.push(move p)
+        }
+        i += 1
+    }
+    let copper = difference(base, batch)
+    attach_holes(mut copper, move holes, true)
+    move copper
+}
+
+priv fn finish_fill(z: Zone, move base: ZMultiPoly, move cuts: ZMultiPoly, anchors: ZMultiPoly) -> ZMultiPoly {
+    let copper = subtract_cuts(base, move cuts)
     if z.hatch is .Some(h) {
         let margin = if z.connection == .Thermal { z.thermal_gap } else { 0 }
         copper = hatch_with_lands(copper, h, anchors, margin)
@@ -217,12 +343,13 @@ priv fn finish_fill(z: Zone, move base: ZMultiPoly, cuts: ZMultiPoly, anchors: Z
 }
 
 priv fn pour(z: Zone, obstacles: Vec<Obstacle>, previous: Vec<Obstacle>) -> ZMultiPoly {
+    let .Some(zone_box) = z.outline.bbox() else { return ZMultiPoly {} }
     let base = z.outline.clone()
     let cuts = ZMultiPoly {}
     let anchors = ZMultiPoly {}
-    for o in obstacles { add_feature(z, o, mut base, mut cuts, mut anchors) }
-    for o in previous { add_feature(z, o, mut base, mut cuts, mut anchors) }
-    finish_fill(z, move base, cuts, anchors)
+    for o in obstacles { add_feature(z, zone_box, o, mut base, mut cuts, mut anchors) }
+    for o in previous { add_feature(z, zone_box, o, mut base, mut cuts, mut anchors) }
+    finish_fill(z, move base, move cuts, anchors)
 }
 
 pub fn fill(z: Zone, obstacles: Vec<Obstacle>) -> ZMultiPoly { pour(z, obstacles, []) }

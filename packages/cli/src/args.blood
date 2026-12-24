@@ -15,7 +15,7 @@ Usage: kicad-blood <command> [options]
   pcb export svg|png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [-o FILE]
   pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
   pcb import ses BOARD SESSION [-o BOARD]
-  pcb fill-zones|route BOARD [-o BOARD]
+  pcb fill-zones|route BOARD [--project PRO] [-o BOARD]
   sch info ROOT
   sch erc ROOT [--project PRO] [--format report|json] [-o FILE]
   sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
@@ -25,9 +25,10 @@ Usage: kicad-blood <command> [options]
   sch annotate ROOT [-o ROOT]
   import eagle|easyeda FILE -o BOARD
   ipc serve [--json] [--project FILE]
-  mcp serve
+  mcp serve [--output-root DIR]
   bench BOARD
 
+MCP export and render paths are relative to DIR (default: project out/).
 PNG accepts --width PX and --height PX. Reports default to stdout.
 Exports default to files beside the input. Edits default to new files.
 IPC uses varint-framed protobuf on stdio, or one JSON command per line.
@@ -41,6 +42,7 @@ struct Args {
     session: str = ""
     output: str = ""
     project: str = ""
+    output_root: str = ""
     dru: str = ""
     schematic: str = ""
     format: str = ""
@@ -103,7 +105,9 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
     if words.len() < n { fail Usage { message: "Incomplete command" } }
     let action = std.text.join(words.slice(0,n)," ")
     let options = match action {
-        "version" | "mcp serve" | "sexpr check" | "sexpr stats" | "bench" | "pcb info" | "sch info" => "",
+        "version" | "sexpr check" | "sexpr stats" | "bench" | "pcb info" | "sch info" => "",
+        "mcp serve" => "--output-root",
+        "pcb fill-zones" | "pcb route" => "-o --project",
         "ipc serve" => "--json --project",
         "pcb drc" => "-o --project --dru --format",
         "sch erc" => "-o --project --format",
@@ -114,7 +118,7 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         "pcb export png" => "-o --theme --width --height",
         "sch export png" => "-o --width --height",
         "pcb export fab-zip" => "-o --sch",
-        "pcb export drill" | "pcb export ipc356" | "pcb export dsn" | "pcb fill-zones" | "pcb route" |
+        "pcb export drill" | "pcb export ipc356" | "pcb export dsn" |
         "pcb import ses" | "sch export svg" | "sch export spice" | "sch annotate" | "import eagle" | "import easyeda" => "-o",
         _ => fail Usage { message: "Unknown command $action" },
     }
@@ -136,6 +140,7 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         if !options.split(" ").contains(key) { fail Usage { message: "Invalid option $key for $action" } }
         let v = flags.lookup(key) ?? ""
         match key {
+            "--output-root" => a.output_root = v,
             "-o" => a.output = v, "--project" => a.project = v, "--dru" => a.dru = v,
             "--sch" => a.schematic = v, "--format" => a.format = v, "--theme" => a.theme = v,
             "--json" => a.json = true, "--board-only" => a.board_only = true,

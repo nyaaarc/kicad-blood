@@ -1,0 +1,91 @@
+namespace kicad
+
+test "MCP committed track is atomically saved to its open board and reloads" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            files()?
+            let s = Live {}
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pro"}"#)?
+            let tx = tool(mut m,mut s,"commit_transaction",r#"{"action":"begin"}"#)?
+            let track = tool(mut m,mut s,"add_track",r#"{"net":"DATA","layer":"F.Cu","x":2,"y":4,"end_x":8,"end_y":4,"width":0.2}"#)?
+            assert request_tool(mut m,mut s,"save_project","{}")?.get("result")?.get("isError")? == .Bool(true)
+            assert std.sys.Fs.read_text("demo.kicad_pcb")? == BOARD
+            let id = tx.get("id")?
+            let _ = tool(mut m,mut s,"commit_transaction","{\"action\":\"commit\",\"id\":$id}")?
+            let saved = tool(mut m,mut s,"save_project","{}")?
+            assert field(saved,"path") == "demo.kicad_pcb"
+            let text = std.sys.Fs.read_text("demo.kicad_pcb")?
+            assert saved.get("bytes")?.as_u64() == .Some(text.len())
+            let board = pcb.parse_pcb(text)?
+            assert board.segments.len() == 1 && board.segments[0].width == 200000
+            assert board.segments[0].uuid == field(track.get("items")?.at(0)?,"id")
+            assert std.sys.Fs.read_text("demo.kicad_sch")? == SHEET
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pcb"}"#)?
+            assert tool(mut m,mut s,"board_summary","{}")?.get("tracks")?.as_u64() == .Some(1)
+            std.sys.write_text("only.kicad_sch",SHEET)?
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"only.kicad_sch"}"#)?
+            let sheet = tool(mut m,mut s,"save_project","{}")?
+            assert field(sheet,"path") == "only.kicad_sch" && sch.load("only.kicad_sch")?.symbols.len() == 1
+        }
+    }
+}
+
+test "MCP rejects overflow then safely renders and confines all exports" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            files()?
+            let a = parse_args(["mcp","serve","--output-root","artifacts"])?
+            let s = Live { output_root: a.output_root }
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pcb"}"#)?
+            let bad = r#"{"net":"DATA","layer":"F.Cu","x":9.18e12,"y":4,"end_x":8,"end_y":4,"width":0.2}"#
+            assert request_tool(mut m,mut s,"add_track",bad)?.get("error")?.get("code")?.as_i64() == .Some(-32602)
+            assert tool(mut m,mut s,"board_summary","{}")?.get("tracks")?.as_u64() == .Some(0)
+            for target in ["demo.kicad_pcb","../../evil.svg","a\\..\\evil.svg","/outside.svg","D:\\escape.svg",
+                "test.KICAD_SCH","test.kicad_pro","test.kicad_sym","test.kicad_mod","test.kicad_dru","test.kicad_wks",
+                "demo.kicad_pcb. ","demo.kicad_pcb:stream","nul.svg"] {
+                let encoded = std.json.encode(target)
+                let result = request_tool(mut m,mut s,"render_svg","{\"output\":$encoded}")?
+                assert result.get("result")?.get("isError")? == .Bool(true)
+            }
+            for name in ["export_gerbers","export_drill","export_ipc356","export_step","export_bom","export_pos","render_png"] {
+                let result = request_tool(mut m,mut s,name,r#"{"output":"demo.kicad_pcb"}"#)?
+                assert result.get("result")?.get("isError")? == .Bool(true)
+            }
+            let rendered = tool(mut m,mut s,"render_svg",r#"{"output":"images/ok.svg"}"#)?
+            assert field(rendered,"output").replace("\\","/") == "artifacts/images/ok.svg"
+            assert std.sys.Fs.read_text(field(rendered,"output"))?.contains("<svg")
+            assert std.sys.Fs.read_text("demo.kicad_pcb")? == BOARD
+        }
+    }
+}
+
+test "MCP output refuses directory and leaf symlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.Fs.make_dir_all("elsewhere")?
+        std.sys.Fs.symlink("../elsewhere","out/link")?
+        std.sys.Fs.symlink("../demo.kicad_pcb","out/board.svg")?
+        let s = Live { board_path: "demo.kicad_pcb" }
+        let dir: Option<str> = try safe_output(s,"link/escape.svg")
+        let leaf: Option<str> = try safe_output(s,"board.svg")
+        assert dir.is_none() && leaf.is_none()
+    }
+}
+
+test "fabrication filenames use the board stem and preserve a freeform title" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let b = pcb.parse_pcb(BOARD)?
+        b.title_block.title = "Power/USB board — Rev: 2"
+        let path = "Power Board.kicad_pcb"
+        save_board(b,path)?
+        for action in ["gerbers","drill","fab-zip"] {
+            let _ = execute(parse_args(["pcb","export",action.clone(),path.clone()])?)?
+        }
+        assert std.sys.Fs.exists("Power Board-gerbers/Power_Board-F.Cu.gbr")?
+        assert std.sys.Fs.exists("Power Board-drill/Power_Board-PTH.drl")?
+        assert std.sys.Fs.read("Power Board-fab.zip")?[0] == 80
+        assert pcb.parse_pcb(std.sys.Fs.read_text(path)?)?.title_block.title == b.title_block.title
+    }
+}

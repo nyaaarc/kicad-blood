@@ -35,7 +35,7 @@ fn on(layers: Vec<str>, name: str) -> bool {
     (name.ends_with(".Paste") && layers.contains("*.Paste"))
 }
 fn spans(v: pcb.Via, names: Vec<str>, i: u64) -> bool {
-    if v.kind == .Through || v.layers.len() < 2 { return true }
+    if v.layers.len() < 2 { return true }
     let a = index(names,v.layers[0])
     let b = index(names,v.layers[1])
     (a <= i && i <= b) || (b <= i && i <= a)

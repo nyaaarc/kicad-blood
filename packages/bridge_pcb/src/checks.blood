@@ -2,7 +2,7 @@ namespace bridge_pcb
 
 pub struct DrcInput { board: drc.DrcBoard, rules: drc.DrcRules }
 
-fn bit(i: u64) -> u64 { 1u64 << i }
+fn bit(i: u64) -> u64 { if i >= 64 { 0 } else { 1u64 << i } }
 fn mask(names: Vec<str>, layers: Vec<str>) -> u64 {
     let bits = 0u64
     for i in 0..names.len() { if on(layers,names[i]) { bits |= bit(i) } }
@@ -22,6 +22,7 @@ fn project_rules(b: pcb.Board, project: Option<kicad_pro.Project>, mut classes: 
     rules.track_width = r.min_track_width ?? 0
     rules.via_diameter = r.min_via_diameter ?? 0
     rules.via_drill = r.min_via_drill ?? 0
+    rules.pad_drill = r.min_through_hole_diameter
     rules.microvia_diameter = r.min_microvia_diameter ?? 0
     rules.microvia_drill = r.min_microvia_drill ?? 0
     rules.annular_width = r.min_annular_width ?? 0
@@ -86,8 +87,18 @@ fn pad_item(b: pcb.Board, names: Vec<str>, f: pcb.Footprint, p: pcb.Pad) -> drc.
     if on(p.layers,"B.Mask") { masks |= bit(names.len()-1) }
     let item = drc.Item { uuid: p.uuid.clone(), description: "${field(f,"Reference")}.${p.number}",
         kind: if p.kind == .NpThruHole { .Npth } else { .Pad }, shape: .Point(t.at), net: p.net,
-        layers: mask(names,p.layers), mask_layers: masks, drill: drill(p), slot: slot(origin,p),
+        plated: p.kind == .ThruHole, center: .Some(t.at), layers: mask(names,p.layers), mask_layers: masks, drill: drill(p), slot: slot(origin,p),
         mask_expansion: p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0 }
+    if p.shape is .Custom | .Trapezoid {
+        if pad_polygon(p) is .Some(poly) {
+            item.shape = .Area(geom.Poly { vertices: [world(t,pt(q.x,q.y)) for q in poly.outer.points] })
+            for hole in poly.holes {
+                item.holes.push(geom.Poly { vertices: [world(t,pt(q.x,q.y)) for q in hole.points] })
+            }
+        } else { item.invalid_pad = true }
+        return move item
+    }
+    if p.kind == .NpThruHole { item.layers = mask(names,["*.Cu"]) }
     let r = radius(p)
     let x = p.size.x/2-r
     let y = p.size.y/2-r
@@ -226,7 +237,28 @@ fn courtyard_loops(f: pcb.Footprint, layer: str) -> Vec<geom.Poly> {
 }
 
 pub fn to_drc(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kicad_pro.RuleSet>) -> DrcInput fails { std.Overflow } {
+    build_board(b,project,dru,true)?
+}
+
+fn copper_board(b: pcb.Board) -> drc.DrcBoard fails { std.Overflow } {
+    let input = build_board(b,.None,.None,false)?
+    move input.board
+}
+
+// All consumers resolve annuli from the same pads, routed strokes, vias
+// and filled islands. Keep the drill span independent of the flash mask.
+fn active_via_layers(b: pcb.Board) -> Vec<u64> fails { std.Overflow } {
+    if b.vias.is_empty() {
+        if stack(b).len() > 64 { fail std.Overflow {} }
+        return []
+    }
+    let board = copper_board(b)?
+    [item.ring_layers for item in board.items if item.kind == .Via]
+}
+
+fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kicad_pro.RuleSet>, full: bool) -> DrcInput fails { std.Overflow } {
     let names = stack(b)
+    if names.len() > 64 { fail std.Overflow {} }
     let classes = Map.new<i64,str>()
     let rules = project_rules(b,project,mut classes)
     let out = drc.DrcBoard {}
@@ -236,6 +268,7 @@ pub fn to_drc(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kica
         owner += 1
         let allow = bridges || f.attr.extra.contains("allow_soldermask_bridges")
         for p in f.pads {
+            if p.kind != .NpThruHole && mask(names,p.layers) == 0 { continue }
             let pad = pad_item(b,names,f,p)?
             pad.owner = owner
             pad.allow_mask_bridges = allow
@@ -244,6 +277,8 @@ pub fn to_drc(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kica
                 rules.overrides.push(drc.ClearanceRule { uuid_a: p.uuid.clone(), clearance: m })
             }
         }
+        zone_items(mut out,names,f.zones,owner)
+        if !full { continue }
         let found = false
         for side in ["F.CrtYd","B.CrtYd"] {
             for contour in courtyard_loops(f,side) {
@@ -264,8 +299,6 @@ pub fn to_drc(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kica
             }
         }
         surfaces(mut out,names,f.graphics,pose(f),owner)
-        // KiCad stores embedded rule-area vertices in board coordinates.
-        zone_items(mut out,names,f.zones,owner)
     }
     for s in b.segments {
         out.items.push(drc.Item { kind: .Track, uuid: s.uuid.clone(), width: s.width, net: s.net,
@@ -281,10 +314,21 @@ pub fn to_drc(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kica
         out.items.push(drc.Item { kind: .Via, uuid: v.uuid.clone(), width: v.size, net: v.net, drill: v.drill,
             layers, ring_layers: annuli(v,names,layers), microvia: v.kind == .Micro, shape: .Point(v.at) })
     }
-    surfaces(mut out,names,b.graphics,identity(),owner+1)
     zone_items(mut out,names,b.zones,0)
+    if !b.vias.is_empty() { drc.resolve_rings(mut out) }
+    if !full { return DrcInput { board: move out, rules: move rules } }
+    surfaces(mut out,names,b.graphics,identity(),owner+1)
+    let closed = 0u64
+    for contour in pcb.outline_loops(b)? {
+        closed += contour.edges.len()
+        out.outlines.push(geom.Poly { vertices: loop_points(contour) })
+    }
+    out.open_outline = closed != pcb.outline_edges(b)?.len()
     for item in mut out.items { item.netclass = classes.lookup(item.net) ?? "" }
-    if dru is .Some(set) { custom_rules(mut rules,b,names,classes,set) }
+    if dru is .Some(set) {
+        custom_rules(mut rules,b,names,classes,set)
+        item_rules(mut out,b,names,rules,set)
+    }
     DrcInput { board: move out, rules: move rules }
 }
 

@@ -110,6 +110,8 @@ fn write_stackup(mut out: str, s: Stackup) {
 fn write_setup(mut out: str, s: Setup) {
     out.push(" (setup")
     write_stackup(mut out, s.stackup)
+    length(mut out, "pad_to_paste_clearance", s.solder_paste_margin)
+    ratio(mut out, "pad_to_paste_clearance_ratio", s.solder_paste_margin_ratio)
     length(mut out, "pad_to_mask_clearance", s.pad_to_mask_clearance)
     length(mut out, "solder_mask_min_width", s.solder_mask_min_width)
     if s.aux_axis_origin is .Some(p) { out.push(" (aux_axis_origin ${xy(p)})") }

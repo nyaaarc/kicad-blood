@@ -155,6 +155,9 @@ fn read_setup(d: sexpr.Document, id: u64) -> Setup fails { std.Malformed, std.Ov
     for i in fields(d, id, 1) {
         match key(d, i) {
             "stackup" => s.stackup = read_stackup(d, i)?,
+            "pad_to_paste_clearance" | "solder_paste_margin" => s.solder_paste_margin = .Some(nm(d, i, 1)?),
+            "pad_to_paste_clearance_ratio" | "solder_paste_margin_ratio" | "solder_paste_ratio" =>
+                s.solder_paste_margin_ratio = .Some(real(d, i, 1)?),
             "pad_to_mask_clearance" => s.pad_to_mask_clearance = .Some(nm(d, i, 1)?),
             "solder_mask_min_width" => s.solder_mask_min_width = .Some(nm(d, i, 1)?),
             "aux_axis_origin" => s.aux_axis_origin = .Some(point(d, i)?),

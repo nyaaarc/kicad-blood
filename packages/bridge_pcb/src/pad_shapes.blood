@@ -1,0 +1,43 @@
+namespace bridge_pcb
+
+// An extended pad is a union in pad-local coordinates. Rotate only after
+// the union so the plotter, checker and filler see the same contour.
+fn pad_polygon(p: pcb.Pad) -> Option<zone.ZPolyWithHoles> {
+    let decoded: Option<pcb.PadGeometry> = try pcb.pad_geometry(p)
+    let .Some(data) = decoded else { return .None }
+    let x = p.size.x/2
+    let y = p.size.y/2
+    if x <= 0 || y <= 0 { return .None }
+    let result = zone.ZMultiPoly {}
+    if p.shape == .Trapezoid {
+        let dx = data.delta.x/2
+        let dy = data.delta.y/2
+        if dx < -y || dx > y || dy < -x || dy > x || (dx != 0 && dy != 0) { return .None }
+        result = zone.polygon(zone.ZRing { points: [
+            zone.pt(-x+dy,-y-dx),zone.pt(x-dy,-y+dx),zone.pt(x+dy,y-dx),zone.pt(-x-dy,y+dx)] })
+    } else {
+        if data.primitives.is_empty() { return .None }
+        result = if data.rectangular_anchor { zone.rect(-x,-y,x,y) } else { zone.via_clearance(zone.pt(0,0),p.size.x,0) }
+        for g in data.primitives {
+            let width = g.width ?? 0
+            let closed = g.kind is .Circle | .Rect | .Poly
+            if !closed && !(g.kind is .Line | .Arc) { return .None }
+            if !g.points.inserts.is_empty() || width < 0 { return .None }
+            let points = path(g,identity())
+            if points.len() < 2 { return .None }
+            if closed && (g.fill == "yes" || g.fill == "solid" || (g.fill.is_empty() && width == 0)) {
+                let area = zone.polygon(zr(points,identity()))
+                if area.polys.is_empty() { return .None }
+                if width > 0 { area = zone.offset(area,width/2,.Round) }
+                result = zone.union(result,area)
+            } else {
+                if width <= 0 { return .None }
+                for i in 1..points.len() {
+                    result = zone.union(result,zone.track_clearance(zp(points[i-1]),zp(points[i]),width,0))
+                }
+            }
+        }
+    }
+    if result.polys.len() != 1 { return .None }
+    .Some(result.polys.pop() ?? return .None)
+}

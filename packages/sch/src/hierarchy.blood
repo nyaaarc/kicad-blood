@@ -37,9 +37,44 @@ priv fn check_cycle(pages: Vec<Page>, parent: u64, file: str, uuid: str) fails {
     }
 }
 
+// The root counts as one instance at depth zero. Shared files count once per placement.
+pub const MAX_SHEET_INSTANCES: u64 = 512
+pub const MAX_SHEET_DEPTH: u64 = 32
+
+// Resolve against a root-relative directory first so even an absolute project
+// root cannot silently clamp an escaping ".." at the filesystem root.
+priv fn sheet_path(root: str, dir: str, rel: str) -> str fails { ResolveError } {
+    if rel.starts_with("/") || rel.contains(":") || rel.contains("\u{0}") {
+        fail ResolveError { path: rel.clone(), message: "unsafe Sheetfile: expected a relative path" }
+    }
+    let local = std.path.normalize(std.path.join(dir, rel))
+    if local == ".." || local.starts_with("../") {
+        fail ResolveError { path: rel.clone(), message: "unsafe Sheetfile: path escapes root schematic directory" }
+    }
+    std.path.join(root, local)
+}
+
+priv fn check_sheet_links(root: str, file: str) needs { std.sys.Fs } fails { ResolveError, std.sys.IoError } {
+    let path = root.clone()
+    for part in std.path.relative(root, file).split("/") {
+        // Windows may trim trailing dots and spaces when opening a component.
+        if part.ends_with(".") || part.ends_with(" ") {
+            fail ResolveError { path: file.clone(), message: "unsafe Sheetfile: ambiguous path component" }
+        }
+        path = std.path.join(path, part)
+        if std.sys.Fs.lstat(path)?.kind == .Symlink {
+            fail ResolveError { path: move path, message: "unsafe Sheetfile: symbolic link in sheet path" }
+        }
+    }
+}
+
 pub fn load_project(file: str) -> Project needs { std.sys.Fs } fails { std.sys.IoError, sexpr.SyntaxError, std.Malformed, ResolveError } {
     let root_file = std.path.normalize(file.replace("\\", "/"))
+    let root_dir = std.path.parent(root_file) ?? ""
     let root = load(root_file)?
+    let loaded = Map.new<str, u64>()
+    loaded.insert(root_file.clone(), 0)
+    let depths: Vec<u64> = [0]
     let pages = Vec.new<Page>()
     pages.push(Page {
         file: move root_file, path: child_path("", root.uuid), name_path: "", schematic: move root,
@@ -47,8 +82,15 @@ pub fn load_project(file: str) -> Project needs { std.sys.Fs } fails { std.sys.I
     let parent = 0u64
     let seen = Set.new<str>()
     while parent < pages.len() {
-        let dir = std.path.parent(pages[parent].file) ?? "."
+        let dir = std.path.relative(root_dir, std.path.parent(pages[parent].file) ?? "")
         let count = pages[parent].schematic.sheets.len()
+        let depth = depths[parent] + 1
+        if count > 0 && depth > MAX_SHEET_DEPTH {
+            fail ResolveError { path: pages[parent].file.clone(), message: "sheet depth limit exceeded ($MAX_SHEET_DEPTH)" }
+        }
+        if count > MAX_SHEET_INSTANCES - pages.len() {
+            fail ResolveError { path: pages[parent].file.clone(), message: "sheet instance limit exceeded ($MAX_SHEET_INSTANCES)" }
+        }
         for i in 0..count {
             let sheet = pages[parent].schematic.sheets[i]
             let rel = sheet.file().replace("\\", "/")
@@ -57,8 +99,15 @@ pub fn load_project(file: str) -> Project needs { std.sys.Fs } fails { std.sys.I
                 fail ResolveError { path: move path, message: "missing sheet file or missing/duplicate sheet UUID" }
             }
             let name_path = child_path(pages[parent].name_path, sheet.name())
-            let filename = std.path.normalize(std.path.join(dir, rel))
-            let schematic = load(filename)?
+            let filename = sheet_path(root_dir, dir, rel)?
+            let schematic = if loaded.lookup(filename) is .Some(index) {
+                pages[index].schematic.clone()
+            } else {
+                check_sheet_links(root_dir, filename)?
+                loaded.insert(filename.clone(), pages.len())
+                load(filename)?
+            }
+            depths.push(depth)
             check_cycle(pages, parent, filename, schematic.uuid)?
             pages.push(Page {
                 file: move filename, path: move path, name_path: move name_path,

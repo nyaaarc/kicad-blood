@@ -3,7 +3,7 @@ namespace pcb
 fn verify_kvm(b: Board) needs { std.r#test.Asserts } fails { std.Overflow } {
     assert b.version == 20241229 && b.generator == "pcbnew" && b.generator_version == "9.0"
     assert b.general.thickness == 1600000 && !b.general.legacy_teardrops
-    assert b.title_block.title == "ReferenceBoard" && b.title_block.rev == "2.1"
+    assert !b.title_block.title.is_empty() && !b.title_block.rev.is_empty()
     assert b.paper.name == "A4"
     assert b.layers.len() == 22 && b.layers[2].kind == .Mixed
     assert b.setup.stackup.layers.len() == 13

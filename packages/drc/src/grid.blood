@@ -7,7 +7,7 @@ struct Cell { x: i64, y: i64 }
 struct Link { index: u64, next: u64 }
 
 @derive(Copy)
-struct Pair { a: u64, b: u64 }
+pub struct Pair { a: u64, b: u64 }
 
 struct Grid {
     heads: Map<Cell,u64> = Map.new<Cell,u64>()
@@ -27,9 +27,9 @@ fn grow(b: geom.BBox, by: i64) -> geom.BBox {
 
 fn envelope(item: Item, margin: i64) -> geom.BBox {
     let extra = std.num.max(item.mask_expansion,0)
-    let box = grow(shape_box(item.shape),item.width/2 + item.width%2 + extra + margin)
+    let box = grow(shape_box(item.shape),add_size(add_size(item.width/2 + item.width%2,extra),margin))
     if item.drill > 0 {
-        let hole = grow(drill_path(item).bounds(),item.drill/2 + item.drill%2 + margin)
+        let hole = grow(drill_path(item).bounds(),add_size(item.drill/2 + item.drill%2,margin))
         box.min = geom.BBox.new(box.min,hole.min).min
         box.max = geom.BBox.new(box.max,hole.max).max
     }
@@ -96,9 +96,13 @@ fn Grid.insert(mut g: Grid, box: geom.BBox, step: i64) {
     g.seen.push(0)
 }
 
-fn candidates(board: DrcBoard, rules: DrcRules) -> Vec<Pair> {
+pub fn candidates(board: DrcBoard, rules: DrcRules) -> Vec<Pair> {
     let grid = Grid {}
     let dist = reach(rules)
+    for item in board.items {
+        dist = std.num.max(dist,item.edge_min ?? 0)
+        for rule in item.physical { dist = std.num.max(dist,rule.clearance) }
+    }
     let margin = dist/2 + dist%2
     let step = std.num.max(1i64,rules.cell_size)
     for item in board.items { grid.insert(envelope(item,margin),step) }

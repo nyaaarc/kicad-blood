@@ -112,11 +112,37 @@ pub fn group(items: Vec<BomItem>, options: BomOptions) -> Vec<BomRow> {
     rows
 }
 
-pub fn csv_field(value: str) -> str {
-    if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
-        return "\"${value.replace("\"", "\"\"")}\""
+// Only a complete signed decimal may bypass the spreadsheet formula guard.
+// The placement exporter also writes signed millimetre coordinates with "mm".
+priv fn signed_decimal(value: str) -> bool {
+    let end = if value.ends_with("mm") { value.len() - 2 } else { value.len() }
+    let i = 1u64
+    while i < end && digit(value.byte(i)) { i += 1 }
+    if i == 1 { return false }
+    if i == end { return true }
+    if value.byte(i) != '.' || i + 1 == end { return false }
+    i += 1
+    while i < end && digit(value.byte(i)) { i += 1 }
+    i == end
+}
+
+priv fn formula_risk(value: str) -> bool {
+    let i = 0u64
+    while i < value.len() && value.byte(i) == ' ' { i += 1 }
+    if i == value.len() { return false }
+    match value.byte(i) {
+        '=' | '@' | '\t' | '\r' | '\n' => true,
+        '+' | '-' => !signed_decimal(value[i..value.len()]),
+        _ => false,
     }
-    value.clone()
+}
+
+pub fn csv_field(value: str) -> str {
+    let prefix = if formula_risk(value) { "'" } else { "" }
+    if value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r") {
+        return "\"$prefix${value.replace("\"", "\"\"")}\""
+    }
+    "$prefix$value"
 }
 
 priv fn csv_line(mut out: str, columns: Vec<str>) {

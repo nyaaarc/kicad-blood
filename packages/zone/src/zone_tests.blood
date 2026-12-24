@@ -296,3 +296,74 @@ test "one nm below the minimum is removed but exact width remains" {
     assert !copper.contains(pt(5000, 500))
     assert copper.contains(pt(5000, 2500))
 }
+
+priv fn grid_center(i: i64) -> ZPt {
+    pt(1000000 + (i % 20) * 2000000, 1000000 + (i / 20) * 2000000)
+}
+
+test "zone fill benchmark with 100, 200 and 400 vias and 50 tracks" {
+    provide { std.sys.Host } {
+        let z = Zone { outline: rect(0, 0, 40000000, 40000000), layer: 0, net: 1, clearance: 150000, min_thickness: 200000 }
+        for n in [100i64, 200i64, 400i64, 450i64] {
+            let vias = std.num.min(n, 400)
+            let tracks = n - vias
+            let obs: Vec<Obstacle> = []
+            for i in 0..vias {
+                obs.push(Obstacle { net: 2, feature: .Via { center: grid_center(i), diameter: 600000 } })
+            }
+            for i in 0..tracks {
+                obs.push(Obstacle { net: 2, feature: .Track { a: grid_center(2*i), b: grid_center(2*i+1), width: 250000 } })
+            }
+            let timer = std.time.Timer.start()
+            let m = fill(z, obs)
+            let us = timer.elapsed_ns() / 1000
+            std.sys.Stdio.eprintln("$vias vias, $tracks tracks in $us us")
+            assert m.polys.len() == 1
+            assert us < 500000
+            assert m.polys[0].holes.len() == (vias - tracks).to_u64()
+            for h in m.polys[0].holes { assert h.area2().sign() < 0 }
+            assert m.contains(pt(500000, 1000000))
+            assert !m.contains(pt(600000, 1000000))
+            assert !m.contains(grid_center(vias - 1))
+            assert m.contains(pt(2000000, 1000000)) == (tracks == 0)
+        }
+    }
+}
+
+test "isolated cuts follow their component and skip voids and distant copper" {
+    let outline = difference(rect(0, 0, 10000, 10000), rect(1000, 1000, 3000, 3000))
+    let z = Zone { outline: move outline, layer: 0, net: 1 }
+    let obs: Vec<Obstacle> = [
+        Obstacle { feature: .Keepout(rect(4900, -100, 5100, 10100)) },
+        Obstacle { feature: .Keepout(rect(1500, 1500, 2500, 2500)) },
+        Obstacle { feature: .Keepout(rect(2000, 6000, 3000, 7000)) },
+        Obstacle { feature: .Keepout(rect(6000, 6000, 7000, 7000)) },
+        Obstacle { feature: .Keepout(rect(9000, 4000, 11000, 5000)) },
+        Obstacle { feature: .Via { center: pt(std.i64.MAX, std.i64.MIN), diameter: 5000 } },
+    ]
+    let m = fill(z, obs)
+    assert m.polys.len() == 2
+    assert m.polys[0].holes.len() + m.polys[1].holes.len() == 3
+    assert m.area2().as_i64() == .Some(182000000)
+    assert !m.contains(pt(2000, 2000))
+    assert !m.contains(pt(2500, 6500))
+    assert !m.contains(pt(6500, 6500))
+    assert !m.contains(pt(9500, 4500))
+    assert m.contains(pt(4800, 4000))
+}
+
+test "cached opening matches full offsets for isolated and interacting holes" {
+    let board = rect(-20000000, -5000000, 20000000, 5000000)
+    let cuts = ZMultiPoly {}
+    for x in [-12000000i64, -9000000i64, 0i64, 3000000i64, 6000000i64, 9000000i64, 10000000i64] {
+        collect(mut cuts, via_clearance(pt(x, 1500000), 600000, 150000))
+    }
+    let copper = difference(board, cuts)
+    let expected = open_geometry(copper, 200000)
+    let actual = opening(copper, 200000)
+    assert actual.area2() == expected.area2()
+    assert actual.polys.len() == 1
+    assert actual.polys[0].holes.len() == expected.polys[0].holes.len()
+    assert !actual.contains(pt(9500000, 1500000))
+    assert boolean(expected, actual, .Xor).polys.is_empty()
+}

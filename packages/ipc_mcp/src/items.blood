@@ -91,6 +91,11 @@ priv fn unpack_item(data: [u8]) -> std.json.Value fails { std.Malformed } {
     } else if kind == "text" {
         o.push("layer", string(layer_name(number(body, 3)?)))
     } else if segment {
+        if kind == "arc" {
+            let mid = bytes_field(body, 3)?
+            o.push("mid_x", mm(number(mid, 1)?))
+            o.push("mid_y", mm(number(mid, 2)?))
+        }
         let end_tag = if kind == "track" { 3u64 } else { 4u64 }
         let p = bytes_field(body, end_tag)?
         o.push("end_x", mm(number(p, 1)?))

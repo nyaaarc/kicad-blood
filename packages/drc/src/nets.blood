@@ -59,7 +59,7 @@ fn nets(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules) {
     // Emit one missing connection per additional component on each net.
     for i in 0..b.items.len() {
         let item: view Item = b.items[i]
-        if !copper(item.kind) || item.net <= 0 { continue }
+        if !copper(item.kind) || item.layers == 0 || item.net <= 0 { continue }
         if measure {
             let current = totals.get(item.net) ?? 0
             totals.insert(item.net,current.checked_add(route_length(item)) ?? std.i64.MAX)
@@ -86,4 +86,36 @@ fn nets(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules) {
             out.add(b,r,i,.Some(j),"skew_out_of_range","Differential pair skew $skew nm exceeds ${pair.max_skew} nm")
         }
     }
+}
+
+fn join_touching(mut sets: Forest, board: DrcBoard, trees: Vec<EdgeTree>, rings: Vec<u64>, pair: Pair) {
+    let i = pair.a
+    let j = pair.b
+    let a: view Item = board.items[i]
+    let b: view Item = board.items[j]
+    let layers = a.layers & b.layers
+    let gap = separation(copper_width(a,rings[i],layers),copper_width(b,rings[j],layers),0)
+    if indexed_near(a.shape,a.holes,trees[i],b.shape,b.holes,trees[j],gap,true) { sets.join(i,j) }
+}
+
+/// One-based connected component IDs in board order. Non-copper and
+/// unassigned items have no electrical component.
+pub fn components(board: DrcBoard) -> Vec<u64> {
+    let pairs = candidates(board,DrcRules {})
+    let trees = edge_trees(board)
+    let rings = via_rings(board,pairs)
+    let sets = forest(board.items.len())
+    for p in pairs {
+        let a: view Item = board.items[p.a]
+        let b: view Item = board.items[p.b]
+        if a.net > 0 && a.net == b.net && copper(a.kind) && copper(b.kind) && (a.layers & b.layers) != 0 {
+            join_touching(mut sets,board,trees,rings,p)
+        }
+    }
+    let result: Vec<u64> = []
+    for i in 0..board.items.len() {
+        let item: view Item = board.items[i]
+        result.push(if item.net > 0 && copper(item.kind) && item.layers != 0 { sets.root(i)+1 } else { 0 })
+    }
+    move result
 }

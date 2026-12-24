@@ -1,0 +1,82 @@
+namespace zone
+
+// Preorder bounding volume hierarchy. A miss jumps past the entire subtree.
+// Leaves retain the original index so queries never reorder the geometry.
+@derive(Copy)
+priv struct BoxNode { box: ZBox, end: u64, id: u64 }
+
+priv struct BoxTree { nodes: Vec<BoxNode> = [] }
+
+priv struct BoxOrder {
+    x: Vec<u64>
+    y: Vec<u64>
+    scratch: Vec<u64>
+    left: Vec<bool>
+}
+
+// Both orders are sorted once. Split one at its median and stably partition
+// the other, alternating axes. O(n log n) build without coordinate arithmetic.
+priv fn build_tree(mut tree: BoxTree, boxes: Vec<ZBox>, mut order: BoxOrder, start: u64, end: u64, horizontal: bool) {
+    let root = tree.nodes.len()
+    let id = order.x[start]
+    tree.nodes.push(BoxNode { box: boxes[id], end: root + 1, id })
+    if end == start + 1 { return }
+    let mid = start + (end - start) / 2
+    for i in start..end {
+        let k = if horizontal { order.x[i] } else { order.y[i] }
+        order.left[k] = i < mid
+    }
+    let lo = start
+    let hi = mid
+    for i in start..end {
+        let k = if horizontal { order.y[i] } else { order.x[i] }
+        if order.left[k] {
+            order.scratch[lo] = k
+            lo += 1
+        } else {
+            order.scratch[hi] = k
+            hi += 1
+        }
+    }
+    for i in start..end {
+        if horizontal { order.y[i] = order.scratch[i] }
+        else { order.x[i] = order.scratch[i] }
+    }
+    build_tree(mut tree, boxes, mut order, start, mid, !horizontal)
+    let right = tree.nodes.len()
+    build_tree(mut tree, boxes, mut order, mid, end, !horizontal)
+    let box = tree.nodes[root + 1].box
+    extend(mut box, tree.nodes[right].box.lo)
+    extend(mut box, tree.nodes[right].box.hi)
+    tree.nodes[root] = BoxNode { box, end: tree.nodes.len(), id }
+}
+
+priv fn box_tree(boxes: Vec<ZBox>) -> BoxTree {
+    if boxes.is_empty() { return BoxTree {} }
+    let x = [i for i in 0..boxes.len()]
+    let y = x.clone()
+    x.sort_by { a, b => if boxes[a].lo.x == boxes[b].lo.x { boxes[a].lo.y.cmp(boxes[b].lo.y) } else { boxes[a].lo.x.cmp(boxes[b].lo.x) } }
+    y.sort_by { a, b => if boxes[a].lo.y == boxes[b].lo.y { boxes[a].lo.x.cmp(boxes[b].lo.x) } else { boxes[a].lo.y.cmp(boxes[b].lo.y) } }
+    let order = BoxOrder { x: move x, y: move y, scratch: [0u64 for _ in boxes], left: [false for _ in boxes] }
+    let tree = BoxTree { nodes: Vec.with_capacity<BoxNode>(boxes.len() * 2) }
+    build_tree(mut tree, boxes, mut order, 0, boxes.len(), true)
+    move tree
+}
+
+priv fn next_hit(tree: BoxTree, query: ZBox, mut cursor: u64) -> Option<u64> {
+    while cursor < tree.nodes.len() {
+        let node = tree.nodes[cursor]
+        if !node.box.intersects(query) { cursor = node.end; continue }
+        cursor += 1
+        if node.end == cursor { return .Some(node.id) }
+    }
+    .None
+}
+
+priv fn overlaps(tree: BoxTree, box: ZBox, except: u64) -> bool {
+    let cursor = 0u64
+    while next_hit(tree, box, mut cursor) is .Some(i) {
+        if i != except { return true }
+    }
+    false
+}

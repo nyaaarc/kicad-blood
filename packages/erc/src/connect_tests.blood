@@ -80,18 +80,25 @@ test "labels attach to wires and pins, loose labels remain dangling" {
     assert count(r, "wire_dangling") == 0
 }
 
-test "labels compare case and likely misspellings without shorting distinct names" {
+test "labels warn only on case and outer whitespace collisions without shorting names" {
     let s = sheet()
     s.labels = [label("SDA", .Local, 0, 0), label("sda", .Local, 1, 0),
-        label("CLOCK", .Local, 2, 0), label("CLOKC", .Local, 3, 0),
-        label("DATA0", .Local, 4, 0), label("DATA1", .Local, 5, 0),
         label("SDA", .Local, 6, 0)]
     s.pins = [pin("a", .Input, 0, 0), pin("b", .Output, 1, 0)]
     let r = run_sheet(move s)
-    assert count(r, "similar_labels") == 2
+    assert count(r, "similar_labels") == 1
     assert count(r, "pin_not_driven") == 1
-    assert typo("reset", "rest") && typo("reset", "reser")
-    assert !typo("scl", "sda") && !typo("usb+", "usb-")
+    let spaced = sheet()
+    spaced.labels = [label("CLK", .Local, 0, 0), label(" CLK ", .Local, 1, 0)]
+    assert count(run_sheet(move spaced), "similar_labels") == 1
+}
+
+test "similar labels ignores distinct signals and transpositions" {
+    let s = sheet()
+    s.labels = [label("UART_TX", .Local, 0, 0), label("UART_RX", .Local, 1, 0),
+        label("CLOCK", .Local, 2, 0), label("CLOKC", .Local, 3, 0),
+        label("DATA0", .Local, 4, 0), label("DATA1", .Local, 5, 0)]
+    assert count(run_sheet(move s), "similar_labels") == 0
 }
 
 test "labels on distinct sheet instances join globally but not locally" {

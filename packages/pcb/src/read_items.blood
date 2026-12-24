@@ -258,6 +258,9 @@ fn read_footprint(d: sexpr.Document, id: u64) -> Footprint fails { std.Malformed
             "descr" => f.descr = first(d, i)?,
             "tags" => f.tags = first(d, i)?,
             "attr" => f.attr = read_attr(d, i),
+            "pad_to_paste_clearance" | "solder_paste_margin" => f.solder_paste_margin = .Some(nm(d, i, 1)?),
+            "pad_to_paste_clearance_ratio" | "solder_paste_margin_ratio" | "solder_paste_ratio" =>
+                f.solder_paste_margin_ratio = .Some(real(d, i, 1)?),
             "property" => f.properties.push(read_property(d, i)?),
             "pad" => f.pads.push(read_pad(d, i, f.rotation)?),
             "model" => f.models.push(read_model(d, i)?),
@@ -279,4 +282,32 @@ pub fn footprint_from_sexpr(d: sexpr.Document) -> Footprint fails { std.Malforme
 
 pub fn parse_footprint(source: str) -> Footprint fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
     footprint_from_sexpr(sexpr.parse(source.clone())?)?
+}
+
+/// Decode extended pad geometry on demand, preserving all source records
+/// (including unrecognized primitives) for lossless board round trips.
+pub struct PadGeometry {
+    delta: geom.Pt = ORIGIN
+    rectangular_anchor: bool = false
+    primitives: Vec<Graphic> = []
+}
+
+pub fn pad_geometry(p: Pad) -> PadGeometry fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    let result = PadGeometry {}
+    for raw in p.extra {
+        if !raw.starts_with("(primitives") && !raw.starts_with("(options") && !raw.starts_with("(rect_delta") { continue }
+        let d = sexpr.parse(raw.clone())?
+        if d.has_head(0, "rect_delta") { result.delta = point(d, 0)? }
+        if d.has_head(0, "options") && d.find_child(0, "anchor") is .Some(id) {
+            let anchor = first(d, id)?
+            if anchor != "rect" && anchor != "circle" { fail std.Malformed { at: d.node(id).start } }
+            result.rectangular_anchor = anchor == "rect"
+        }
+        if !d.has_head(0, "primitives") { continue }
+        for i in fields(d, 0, 1) {
+            let .Some(kind) = graphic_kind(key(d, i)) else { fail std.Malformed { at: d.node(i).start } }
+            result.primitives.push(read_graphic(d, i, kind)?)
+        }
+    }
+    move result
 }

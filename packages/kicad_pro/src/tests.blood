@@ -1,33 +1,74 @@
 namespace kicad_pro
 
-test "real custom-kvm project and canonical round trip" {
+test "project settings, net classes and extensions survive a canonical round trip" {
     let empty = write(parse("{}")?)?
     assert write(parse(empty)?)? == empty
 
+    let p = parse(r#"{
+        "meta":{"filename":"example.kicad_pro"},
+        "board":{"design_settings":{
+            "rules":{"min_clearance":0.127,"min_via_annular_width":0.1},
+            "track_widths":[0,0.15,0.2]}},
+        "net_settings":{
+            "classes":[{"name":"Default","bus_width":12},{"name":"Signal"},{"name":"Power","track_width":0.5}],
+            "netclass_patterns":[{"pattern":"/DATA_*","netclass":"Signal"},{"pattern":"V*","netclass":"Power"}],
+            "netclass_assignments":null},
+        "schematic":{"connection_grid_size":50},
+        "sheets":[["a","Root"],["b","Child"]],
+        "text_variables":{"REVISION":"2.1"},
+        "libraries":{"pinned_footprint_libs":["example_parts"]}
+    }"#)?
+    assert (p.meta.filename ?? "") == "example.kicad_pro"
+    assert (p.board.design_settings.rules.min_clearance ?? 0) == 127000
+    assert (p.board.design_settings.rules.min_via_annular_width ?? 0) == 100000
+    assert p.board.design_settings.track_widths[2] == 200000
+    assert p.net_settings.classes.len() == 3
+    assert p.net_settings.netclass_patterns.len() == 2
+    assert (p.net_settings.classes[0].bus_width ?? 0) == 304800
+    assert (p.schematic.connection_grid_size ?? 0) == 1270000
+    assert p.sheets.len() == 2
+    assert p.resolve("/DATA_P").netclass.name == "Signal"
+    assert (p.resolve("VCC").netclass.track_width ?? 0) == 500000
+    assert p.resolve("GND").netclass.name == "Default"
+    assert p.text_variables.get("REVISION")? == "2.1"
+    let output = write(p)?
+    assert output.contains("pinned_footprint_libs")
+    assert output.contains("example_parts")
+    assert output.contains("\"netclass_assignments\": null")
+    assert write(parse(output)?)? == output
+}
+
+fn check_project_files(root: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(root)? { return 0 }
+    let count: i64 = 0
+    for entry in std.sys.Fs.list(root)? {
+        if entry.kind != std.sys.FileKind.File || !entry.name.ends_with(".kicad_pro") { continue }
+        let path = std.path.join(root, entry.name)
+        let p = parse(std.sys.Fs.read_text(path)?)?
+        let output = write(p)?
+        let q = parse(output)?
+        assert q.meta.filename == p.meta.filename
+        assert q.sheets.len() == p.sheets.len()
+        assert q.net_settings.classes.len() == p.net_settings.classes.len()
+        assert q.net_settings.netclass_patterns.len() == p.net_settings.netclass_patterns.len()
+        assert write(q)? == output
+        count += 1
+    }
+    count
+}
+
+test "round trip each project file in a fixture directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("fixtures/subdir.kicad_pro")?
+        std.sys.write_text("fixtures/first.kicad_pro", "{}")?
+        std.sys.write_text("fixtures/another project.kicad_pro", r#"{"meta":{"filename":"old.kicad_pro"}}"#)?
+        std.sys.write_text("fixtures/first.kicad_pro.bak", "ignored")?
+        assert check_project_files("fixtures")? == 2
+        assert check_project_files("missing")? == 0
+    }
     provide { std.sys.Host } {
         let .Some(root) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
-        let path = std.path.join(root, "custom-kvm.kicad_pro")
-        if std.sys.Fs.exists(path)? {
-            let p = parse(std.sys.Fs.read_text(path)?)?
-            assert (p.meta.filename ?? "") == "custom-kvm.kicad_pro"
-            assert (p.board.design_settings.rules.min_clearance ?? 0) == 127000
-            assert (p.board.design_settings.rules.min_via_annular_width ?? 0) == 100000
-            assert p.board.design_settings.track_widths[2] == 200000
-            assert p.net_settings.classes.len() == 6
-            assert p.net_settings.netclass_patterns.len() == 28
-            assert (p.net_settings.classes[0].bus_width ?? 0) == 304800
-            assert (p.schematic.connection_grid_size ?? 0) == 1270000
-            assert p.sheets.len() == 8
-            assert p.resolve("/USB_H1_TX_P").netclass.name == "USB_90OHM"
-            assert (p.resolve("+5V_SYS").netclass.track_width ?? 0) == 500000
-            assert p.resolve("GND").netclass.name == "Default"
-            assert p.text_variables.get("REVISION")? == "2.1"
-            let output = write(p)?
-            assert output.contains("pinned_footprint_libs")
-            assert output.contains("custom_kvm")
-            assert output.contains("\"netclass_assignments\": null")
-            assert write(parse(output)?)? == output
-        }
+        let _ = check_project_files(root)?
     }
 }
 

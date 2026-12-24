@@ -36,7 +36,10 @@ fn excluded(board: DrcBoard, r: DrcRules, key: str, code: str, i: u64, j: Option
 }
 
 fn Report.add(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u64>, code: str, description: str) {
-    let severity = level(r,code)
+    out_level(mut report,b,r,i,j,code,description,level(r,code))
+}
+
+fn out_level(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u64>, code: str, description: str, severity: Severity) {
     if severity is .Ignore { return }
     let key = exclusion_key(b,code,i,j)
     let skip = severity is .Exclusion || excluded(b,r,key,code,i,j)
@@ -51,13 +54,57 @@ fn Report.add(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u6
     } else { report.violations.push(move v) }
 }
 
+// The drill capsule must be contained by the eroded land. For roundrects
+// width is twice the fillet radius and the polygon is the inset core.
+fn ring_fits(item: Item, margin: i64) -> bool {
+    let slot = drill_path(item)
+    let needed = separation(item.drill,0,margin)
+    if item.shape is .Area(poly) {
+        if needed <= item.width {
+            for end in [slot.a,slot.b] {
+                if location(poly,end) < 0 && !ring_near(poly,.Point(end),item.width-needed,true) { return false }
+            }
+            return true
+        }
+        return location(poly,slot.a) >= 0 && location(poly,slot.b) >= 0 &&
+            !ring_near(poly,.Line(slot),needed-item.width,false)
+    }
+    if item.width < needed { return false }
+    let axis = simple_line(item.shape)
+    lines_near(axis,point_line(slot.a),item.width-needed,true) &&
+        lines_near(axis,point_line(slot.b),item.width-needed,true)
+}
+
 fn single(mut out: Report, b: DrcBoard, r: DrcRules, i: u64) {
     let item: view Item = b.items[i]
     if item.kind is .Footprint && !item.courtyard {
         out.add(b,r,i,.None,"missing_courtyard","Footprint has no courtyard")
     }
-    if item.kind is .Track && item.width < r.track_width {
-        out.add(b,r,i,.None,"track_width","Track width below minimum (${item.width} nm < ${r.track_width} nm)")
+    if item.invalid_pad { out.add(b,r,i,.None,"invalid_pad","Unsupported or invalid pad geometry") }
+    if item.disallowed is .Some(s) { out_level(mut out,b,r,i,.None,"disallow","Item prohibited by custom rule",s) }
+    let minimum = item.width_min ?? r.track_width
+    let maximum = item.width_max ?? std.i64.MAX
+    if item.kind is .Track && (item.width < minimum || item.width > maximum) {
+        out_level(mut out,b,r,i,.None,"track_width","Track width outside allowed range (${item.width} nm)",
+            item.width_level ?? level(r,"track_width"))
+    }
+    if item.kind == .Pad && (item.plated || item.drill > 0) {
+        if item.drill < (r.pad_drill ?? r.via_drill) || item.drill <= 0 {
+            out.add(b,r,i,.None,"drill_out_of_range","Plated pad drill below minimum")
+        }
+        if item.drill > 0 && (item.plated || r.annular_width > 0) && !ring_fits(item,r.annular_width) {
+            out.add(b,r,i,.None,"annular_width","Insufficient copper around plated pad drill")
+        }
+    }
+    if (copper(item.kind) || item.kind == .Npth) && item.layers != 0 && !b.outlines.is_empty() {
+        let p = if item.kind == .Npth { drill_path(item).a } else { item.shape.anchor() }
+        let inside = false
+        for contour in b.outlines {
+            let side = location(contour,p)
+            if side == 0 { inside = true; break }
+            if side > 0 { inside = !inside }
+        }
+        if !inside { out.add(b,r,i,.None,"outside_board","Feature outside board outline") }
     }
     if !(item.kind is .Via) { return }
     let diameter = if item.microvia { r.microvia_diameter } else { r.via_diameter }
@@ -118,20 +165,30 @@ fn via_rings(board: DrcBoard, pairs: Vec<Pair>) -> Vec<u64> {
         if mask != item.layers { partial = true }
         rings.push(mask)
     }
-    if !partial { return move rings }
+    if !partial || board.rings_resolved { return move rings }
+    let trees = edge_trees(board)
     for pair in pairs {
         let a: view Item = board.items[pair.a]
         let b: view Item = board.items[pair.b]
         let common = a.layers & b.layers
         if common == 0 || a.net <= 0 || a.net != b.net { continue }
         if (common & rings[pair.a] & rings[pair.b]) == common { continue }
-        if !(a.kind is .Track | .Via | .Pad) || !(b.kind is .Track | .Via | .Pad) { continue }
-        if too_close(a,b,0,true) {
+        if !copper(a.kind) || !copper(b.kind) { continue }
+        if indexed_near(a.shape,a.holes,trees[pair.a],b.shape,b.holes,trees[pair.b],separation(a.width,b.width,0),true) {
             rings[pair.a] |= common
             rings[pair.b] |= common
         }
     }
     move rings
+}
+
+/// Freeze optional rings so consumers can use exactly the checked layer set.
+pub fn resolve_rings(mut board: DrcBoard) {
+    let rings = via_rings(board,candidates(board,DrcRules {}))
+    for i in 0..rings.len() {
+        if board.items[i].kind == .Via { board.items[i].ring_layers = rings[i] }
+    }
+    board.rings_resolved = true
 }
 
 fn copper_width(item: Item, flashed: u64, layers: u64) -> i64 {
@@ -141,7 +198,7 @@ fn copper_width(item: Item, flashed: u64, layers: u64) -> i64 {
 fn drill_copper(a: Item, b: Item, tree: EdgeTree, width: i64, margin: i64) -> bool {
     if a.drill == 0 || !copper(b.kind) { return false }
     if !(a.kind is .Npth) && a.net > 0 && a.net == b.net { return false }
-    indexed_near(.Line(drill_path(a)),[],EdgeTree {},b.shape,b.holes,tree,a.drill+width+2*margin,false)
+    indexed_near(.Line(drill_path(a)),[],EdgeTree {},b.shape,b.holes,tree,separation(a.drill,width,margin),false)
 }
 
 fn prohibited(zone: Item, a: Item) -> bool {
@@ -160,7 +217,7 @@ fn surface(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, ring
     let a: view Item = b.items[i]
     let c: view Item = b.items[j]
     if a.kind is .Silk && (a.layers & c.mask_layers) != 0 && c.kind is .Pad &&
-        too_close(a,c,r.silk_clearance+c.mask_expansion,false) {
+        too_close(a,c,add_size(r.silk_clearance,c.mask_expansion),false) {
         out.add(b,r,i,.Some(j),"silk_over_copper","Silkscreen on exposed pad")
     }
     if a.kind is .Keepout && (a.layers & c.layers) != 0 && prohibited(a,c) {
@@ -168,9 +225,18 @@ fn surface(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, ring
     }
     // Board edges apply through the entire stack, even with no layer mask.
     let width = copper_width(c,rings[j],if a.kind == .Edge { c.layers } else { a.layers })
-    if a.kind is .Edge && copper(c.kind) && indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],
-       a.width+width+2*r.copper_edge_clearance,r.copper_edge_clearance == 0) {
-        out.add(b,r,i,.Some(j),"copper_edge_clearance","Copper too close to board edge")
+    if a.kind == .Edge {
+        let gap = c.edge_min ?? r.copper_edge_clearance
+        if gap >= 0 && copper(c.kind) && c.layers != 0 && indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],
+           separation(a.width,width,gap),gap == 0) {
+            out_level(mut out,b,r,i,.Some(j),"copper_edge_clearance","Copper too close to board edge",
+                c.edge_level ?? level(r,"copper_edge_clearance"))
+        }
+        if gap >= 0 && c.kind == .Npth && indexed_near(a.shape,a.holes,trees[i],.Line(drill_path(c)),[],EdgeTree {},
+           separation(a.width,c.drill,gap),gap == 0) {
+            out_level(mut out,b,r,i,.Some(j),"hole_edge_clearance","Non-plated hole too close to board edge",
+                c.edge_level ?? level(r,"hole_edge_clearance"))
+        }
     }
     if (a.layers & c.layers) != 0 && drill_copper(a,c,trees[j],width,r.hole_to_copper) {
         out.add(b,r,i,.Some(j),"hole_to_copper","Hole too close to copper")
@@ -187,16 +253,25 @@ fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: V
     if (a.mask_layers & c.mask_layers) != 0 && a.kind is .Pad && c.kind is .Pad &&
        !(a.net > 0 && a.net == c.net) &&
        !(a.owner != 0 && a.owner == c.owner && a.allow_mask_bridges && c.allow_mask_bridges) &&
-       too_close(a,c,r.solder_mask_bridge+a.mask_expansion+c.mask_expansion,false) {
+       too_close(a,c,add_size(add_size(r.solder_mask_bridge,a.mask_expansion),c.mask_expansion),false) {
         out.add(b,r,i,.Some(j),"solder_mask_bridge","Insufficient solder mask bridge")
     }
     if (a.layers & c.layers) == 0 { return }
+    for rule in a.physical {
+        if rule.other != j { continue }
+        let gap = separation(copper_width(a,rings[i],rule.layers),copper_width(c,rings[j],rule.layers),rule.clearance)
+        if indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],gap,false) {
+            out_level(mut out,b,r,i,.Some(j),"physical_clearance","Physical clearance violation",rule.severity)
+            break
+        }
+    }
     if a.drill > 0 && c.drill > 0 &&
-       lines_near(drill_path(a),drill_path(c),a.drill+c.drill+2*r.hole_clearance,false) {
+       lines_near(drill_path(a),drill_path(c),separation(a.drill,c.drill,r.hole_clearance),false) {
         out.add(b,r,i,.Some(j),"hole_clearance","Drilled holes too close")
     }
-    if copper(a.kind) && copper(c.kind) {
-        let same = a.net > 0 && a.net == c.net
+    if copper(a.kind) && copper(c.kind) && a.net > 0 && a.net == c.net {
+        join_touching(mut sets,b,trees,rings,pair)
+    } else if copper(a.kind) && copper(c.kind) {
         let remaining = a.layers & c.layers
         // Group shared layers by the two effective copper diameters. Apply
         // layer-specific clearance overrides only to the group they cover.
@@ -205,11 +280,10 @@ fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: V
             for flashed in [rings[i],rings[j]] {
                 if (group & flashed) != 0 { group &= flashed }
             }
-            let limit = if same { 0i64 } else { spacing(r,a,c,group) }
-            let gap = copper_width(a,rings[i],group)+copper_width(c,rings[j],group)+2*limit
+            let limit = spacing(r,a,c,group)
+            let gap = separation(copper_width(a,rings[i],group),copper_width(c,rings[j],group),limit)
             if indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],gap,limit == 0) {
-                if same { sets.join(i,j) }
-                else { out.add(b,r,i,.Some(j),"clearance","Copper clearance violation (minimum $limit nm)") }
+                out.add(b,r,i,.Some(j),"clearance","Copper clearance violation (minimum $limit nm)")
                 break
             }
             remaining ^= group
@@ -229,6 +303,14 @@ fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: V
 pub fn check(board: DrcBoard, rules: DrcRules) -> Report {
     let result = Report {}
     let sets = forest(board.items.len())
+    if board.open_outline {
+        for i in 0..board.items.len() {
+            if board.items[i].kind == .Edge {
+                result.add(board,rules,i,.None,"invalid_outline","Open Edge.Cuts contour")
+                break
+            }
+        }
+    }
     for i in 0..board.items.len() { single(mut result,board,rules,i) }
     let trees = edge_trees(board)
     let pairs = candidates(board,rules)

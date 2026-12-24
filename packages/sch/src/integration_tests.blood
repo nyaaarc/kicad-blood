@@ -1,13 +1,23 @@
 namespace sch
 
-test "custom-kvm library and all eight pages round trip" {
+test "fixture library and all eight pages round trip" {
     let empty = write(parse("(kicad_sch)")?)
     assert write(parse(empty.clone())?) == empty
 
     provide { std.sys.Host } {
         let .Some(root) = std.sys.Env.var_non_empty("KICAD_BLOOD_FIXTURE_DIR") else { return }
-        let file = std.path.join(root, "custom-kvm.kicad_sch")
-        let library = std.path.join(root, "libs/custom_kvm.kicad_sym")
+        if !std.sys.Fs.exists(root)? { return }
+        let suffix = ".kicad_pro"
+        let base = ""
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name.ends_with(suffix) {
+                base = entry.name[0..entry.name.len() - suffix.len()].clone()
+                break
+            }
+        }
+        if base.is_empty() { return }
+        let file = std.path.join(root, "$base.kicad_sch")
+        let library = std.path.join(root, "libs/${base.replace("-", "_")}.kicad_sym")
         if std.sys.Fs.exists(file)? && std.sys.Fs.exists(library)? {
             let lib = load_library(library)?
             assert lib.symbols.len() == 38
@@ -64,7 +74,7 @@ test "custom-kvm library and all eight pages round trip" {
             assert dig.nodes.len() == 102
             let .Some(clk) = flat.find_net("/H1_I2S_BCLK") else { assert false; return }
             assert clk.nodes.len() == 2 && clk.nodes[0].path != clk.nodes[1].path
-            let board = std.path.join(root, "custom-kvm.kicad_pcb")
+            let board = std.path.join(root, "$base.kicad_pcb")
             if std.sys.Fs.exists(board)? { compare_board(flat, std.sys.Fs.read_text(board)?)? }
         }
     }

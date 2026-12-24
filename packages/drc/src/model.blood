@@ -36,6 +36,16 @@ pub struct Item {
     drill: i64 = 0
     slot: Option<geom.Seg> = .None
     microvia: bool = false
+    plated: bool = false
+    center: Option<geom.Pt> = .None
+    invalid_pad: bool = false
+    width_min: Option<i64> = .None
+    width_max: Option<i64> = .None
+    width_level: Option<Severity> = .None
+    edge_min: Option<i64> = .None
+    edge_level: Option<Severity> = .None
+    disallowed: Option<Severity> = .None
+    physical: Vec<PhysicalRule> = []
     /// Via annuli forced by end-layer settings or saved zone connections.
     /// Other layers flash only where same-net routing connects. The plated
     /// drill still spans every layer in layers.
@@ -53,7 +63,15 @@ pub struct Item {
     length_nm: Option<i64> = .None
 }
 
-pub struct DrcBoard { items: Vec<Item> = [] }
+@derive(Copy)
+pub struct PhysicalRule { other: u64, layers: u64, clearance: i64, severity: Severity }
+
+pub struct DrcBoard {
+    items: Vec<Item> = []
+    outlines: Vec<geom.Poly> = []
+    open_outline: bool = false
+    rings_resolved: bool = false
+}
 
 pub struct NetClass { name: str, clearance: i64 }
 
@@ -90,6 +108,7 @@ pub struct DrcRules {
     track_width: i64 = 0
     via_diameter: i64 = 0
     via_drill: i64 = 0
+    pad_drill: Option<i64> = .None
     microvia_diameter: i64 = 0
     microvia_drill: i64 = 0
     annular_width: i64 = 0

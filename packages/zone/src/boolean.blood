@@ -31,6 +31,52 @@ priv fn push_polys(mut edges: Vec<Edge>, m: ZMultiPoly, second: bool) {
     }
 }
 
+// A closed contour contributes zero winding outside its box. Index whole
+// contours first, then only trace the ray through the relevant edge trees.
+// This also avoids scanning every via to the right in a row of vias.
+priv struct EdgeTree {
+    rings: BoxTree
+    local: Vec<BoxTree>
+    offsets: Vec<u64>
+}
+
+priv fn edge_tree(edges: Vec<Edge>) -> EdgeTree {
+    let rings: Vec<ZBox> = []
+    let local: Vec<BoxTree> = []
+    let offsets: Vec<u64> = []
+    let boxes: Vec<ZBox> = []
+    let start = 0u64
+    for i in 0..edges.len() {
+        let e = edges[i]
+        boxes.push(bounds(e.a, e.b))
+        if e.b == edges[start].a {
+            let tree = box_tree(boxes)
+            rings.push(tree.nodes[0].box)
+            local.push(move tree)
+            offsets.push(start)
+            boxes.clear()
+            start = i + 1
+        }
+    }
+    EdgeTree { rings: box_tree(rings), local: move local, offsets: move offsets }
+}
+
+@derive(Copy)
+priv struct EdgeCursor { outer: u64 = 0, inner: u64 = 0, ring: Option<u64> = .None }
+
+priv fn next_edge(index: EdgeTree, ring_query: ZBox, query: ZBox, mut cursor: EdgeCursor) -> Option<u64> {
+    loop {
+        if cursor.ring is .Some(k) {
+            if next_hit(index.local[k], query, mut cursor.inner) is .Some(i) {
+                return .Some(index.offsets[k] + i)
+            }
+        }
+        cursor.ring = next_hit(index.rings, ring_query, mut cursor.outer)
+        if cursor.ring.is_none() { return .None }
+        cursor.inner = 0
+    }
+}
+
 priv fn split_at(mut cuts: Vec<Fraction>, e: Edge, p: ZPt) {
     if p != e.a && p != e.b && bounds(e.a, e.b).contains(p) {
         if e.a.x != e.b.x { cuts.push(fraction(delta(p.x, e.a.x), delta(e.b.x, e.a.x))) }
@@ -39,11 +85,13 @@ priv fn split_at(mut cuts: Vec<Fraction>, e: Edge, p: ZPt) {
 }
 
 // Split at proper crossings, T-junctions and endpoints of collinear overlaps.
-priv fn split(e: Edge, all: Vec<Edge>) -> Vec<Fraction> {
+priv fn split(e: Edge, all: Vec<Edge>, index: EdgeTree) -> Vec<Fraction> {
     let cuts: Vec<Fraction> = [fraction(wide(0), wide(1)), fraction(wide(1), wide(1))]
     let box = bounds(e.a, e.b)
-    for f in all {
-        if !box.intersects(bounds(f.a, f.b)) { continue }
+    let cursor = EdgeCursor {}
+    while next_edge(index, box, box, mut cursor) is .Some(i) {
+        let f = all[i]
+        if f == e { continue }
         let u = orientation(e.a, e.b, f.a)
         let v = orientation(e.a, e.b, f.b)
         if u == 0 { split_at(mut cuts, e, f.a) }
@@ -90,20 +138,28 @@ priv fn crossing(ay: i64, by: i64, side: i64) -> i64 {
     0
 }
 
-priv fn sides(e: Edge, t: Fraction, edges: Vec<Edge>, op: Clip) -> i64 {
+priv fn sides(e: Edge, t: Fraction, box: ZBox, edges: Vec<Edge>, index: EdgeTree, op: Clip) -> i64 {
     let l = [0i64, 0i64]
     let r = [0i64, 0i64]
-    let box = bounds(e.a, e.b)
     let u = sub(t.d, t.n)
     let y = add(mul(wide(e.a.y), u), mul(wide(e.b.y), t.n))
     let dy = delta(e.a.x, e.b.x).sign()
-    for f in edges {
+    // Use the snapped subsegment only for pruning. Rounding is monotone
+    // and fixes integers, so any integer box containing the exact mediant
+    // must intersect these bounds. Keep all crossing predicates exact.
+    let ray = ZBox { lo: box.lo, hi: pt(std.i64.MAX, box.hi.y) }
+    let cursor = EdgeCursor {}
+    while next_edge(index, box, ray, mut cursor) is .Some(i) {
+        let f = edges[i]
         if f.a.y == f.b.y { continue }
-        if std.num.max(f.a.x, f.b.x) < box.lo.x || std.num.max(f.a.y, f.b.y) < box.lo.y || std.num.min(f.a.y, f.b.y) > box.hi.y { continue }
         let ay = mul(wide(f.a.y), t.d).compare(y)
         let by = mul(wide(f.b.y), t.d).compare(y)
         if ay * by > 0 { continue }
-        let s = add(mul(determinant(f.a, f.b, e.a), u), mul(determinant(f.a, f.b, e.b), t.n)).sign()
+        let s = if f.a.x > box.hi.x && f.b.x > box.hi.x {
+            if f.b.y > f.a.y { 1 } else { -1 }
+        } else {
+            add(mul(determinant(f.a, f.b, e.a), u), mul(determinant(f.a, f.b, e.b), t.n)).sign()
+        }
         let dot = if s == 0 {
             add(mul(delta(f.b.x, f.a.x), delta(e.b.x, e.a.x)), mul(delta(f.b.y, f.a.y), delta(e.b.y, e.a.y))).sign()
         } else { 0 }
@@ -119,8 +175,9 @@ priv fn sides(e: Edge, t: Fraction, edges: Vec<Edge>, op: Clip) -> i64 {
 priv fn boundary(edges: Vec<Edge>, op: Clip) -> Vec<Edge> {
     let out: Vec<Edge> = []
     let seen = Set.new<Edge>()
+    let index = edge_tree(edges)
     for e in edges {
-        let cuts = split(e, edges)
+        let cuts = split(e, edges, index)
         let a = e.a
         for i in 1..cuts.len() {
             let x = cuts[i - 1]
@@ -129,7 +186,7 @@ priv fn boundary(edges: Vec<Edge>, op: Clip) -> Vec<Edge> {
             let b = at(e, y)
             if a != b {
                 let mid = fraction(add(x.n, y.n), add(x.d, y.d))
-                let side = sides(e, mid, edges, op)
+                let side = sides(e, mid, bounds(a, b), edges, index, op)
                 if side != 0 {
                     let seg = if side > 0 { Edge { a, b } } else { Edge { a: b, b: a } }
                     if seen.insert(seg) { out.push(seg) }
@@ -183,17 +240,55 @@ priv fn stitch(edges: Vec<Edge>) -> ZMultiPoly {
             }
         }
     }
+    attach_holes(mut result, move holes, false)
+    result
+}
+
+// New isolated cuts may fall outside the pour or in an existing void.
+// Index only the original rings, since the incoming holes are disjoint.
+priv fn attach_holes(mut result: ZMultiPoly, move holes: Vec<ZRing>, check_voids: bool) {
+    if holes.is_empty() || result.polys.is_empty() { return }
+    let boxes: Vec<ZBox> = []
+    let owners: Vec<u64> = []
+    let voids: Vec<u64> = []
+    for i in 0..result.polys.len() {
+        let p: view ZPolyWithHoles = result.polys[i]
+        if p.outer.bbox() is .Some(box) {
+            boxes.push(box)
+            owners.push(i)
+            voids.push(0)
+        }
+        if check_voids {
+            for j in 0..p.holes.len() {
+                if p.holes[j].bbox() is .Some(box) {
+                    boxes.push(box)
+                    owners.push(i)
+                    voids.push(j + 1)
+                }
+            }
+        }
+    }
+    let tree = box_tree(boxes)
     for hole in move holes {
         let owner = result.polys.len()
-        for i in 0..result.polys.len() {
-            let outer = result.polys[i].outer
-            if outer.locate(hole.points[0]) != .Outside && (owner == result.polys.len() || outer.area2().compare(result.polys[owner].outer.area2()) < 0) {
+        let point = hole.points[0]
+        let depth = 0i64
+        let cursor = 0u64
+        while next_hit(tree, bounds(point, point), mut cursor) is .Some(k) {
+            let i = owners[k]
+            if voids[k] != 0 {
+                if result.polys[i].holes[voids[k] - 1].locate(point) != .Outside { depth -= 1 }
+                continue
+            }
+            let outer: view ZRing = result.polys[i].outer
+            if outer.locate(point) == .Outside { continue }
+            depth += 1
+            if owner == result.polys.len() || outer.area2().compare(result.polys[owner].outer.area2()) < 0 {
                 owner = i
             }
         }
-        if owner < result.polys.len() { result.polys[owner].holes.push(move hole) }
+        if depth > 0 && owner < result.polys.len() { result.polys[owner].holes.push(move hole) }
     }
-    result
 }
 
 pub fn boolean(a: ZMultiPoly, b: ZMultiPoly, op: Clip) -> ZMultiPoly {

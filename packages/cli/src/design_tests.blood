@@ -1,0 +1,87 @@
+namespace kicad
+
+const PROJECT: str = r#"{"board":{"design_settings":{"rules":{"min_clearance":0.2,"min_copper_edge_clearance":0.8,"min_track_width":0.16,
+    "min_via_annular_width":0.2,"min_via_diameter":0.7,"min_through_hole_diameter":0.4}}},
+    "net_settings":{"classes":[{"name":"Default","clearance":0.15,"track_width":0.12},
+    {"name":"Signal","track_width":0.18,"via_drill":0.35}],"netclass_assignments":{"DATA":"Signal"}}}"#
+
+// A straight route past this 0.5 mm land leaves only 0.16 mm of space.
+// The project minimum forces a detour even though a default route fits.
+fn obstacle_board() -> pcb.Board fails { sexpr.SyntaxError, std.Malformed, std.Overflow } {
+    let b = pcb.parse_pcb(BOARD)?
+    b.footprints.push(pcb.Footprint { library_link: "Demo", layer: "F.Cu", at: geom.Pt { x: 5000000, y: 4500000 },
+        properties: [pcb.Property { name: "Reference",value: "R3" }],
+        pads: [pcb.Pad { number: "1", kind: .Smd, shape: .Circle, at: pcb.ORIGIN,
+            size: geom.Pt { x: 500000, y: 500000 }, layers: ["F.Cu"], net: 17, net_name: "GND" }] })
+    move b
+}
+
+fn verify_route(b: pcb.Board) {
+    assert !b.segments.is_empty()
+    for t in b.segments {
+        assert t.width == 180000
+        let distance = geom.point_segment_distance2(geom.Pt { x: 5000000, y: 4500000 },geom.Seg { a: t.start, b: t.end })
+        assert distance.meets_clearance(250000+90000+200000)
+    }
+}
+
+test "CLI companion and explicit project and MCP route with at least 0.2 mm spacing" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let b = obstacle_board()?
+            let rules = routing_rules(b,.Some(kicad_pro.parse(PROJECT)?),.Null)?
+            assert rules.clearance == 200000 && rules.width == 180000
+            assert rules.drill == 400000 && rules.via_diameter == 800000
+            save_board(b,"demo.kicad_pcb")?
+            std.sys.write_text("other.kicad_pro",PROJECT)?
+            let _ = execute(parse_args(["pcb","route","demo.kicad_pcb","--project","other.kicad_pro"])?)?
+            verify_route(pcb.parse_pcb(std.sys.Fs.read_text("demo-routed.kicad_pcb")?)?)
+            std.sys.write_text("demo.kicad_pro",PROJECT)?
+            let _ = execute(parse_args(["pcb","route","demo.kicad_pcb"])?)?
+            verify_route(pcb.parse_pcb(std.sys.Fs.read_text("demo-routed.kicad_pcb")?)?)
+            let s = Live {}
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pcb"}"#)?
+            let invalid = request_tool(mut m,mut s,"autoroute",r#"{"clearance":0.15}"#)?
+            assert invalid.get("result")?.get("isError")? == .Bool(true)
+            let _ = tool(mut m,mut s,"autoroute","{}")?
+            let _ = tool(mut m,mut s,"save_project","{}")?
+            verify_route(pcb.parse_pcb(std.sys.Fs.read_text("demo.kicad_pcb")?)?)
+        }
+    }
+}
+
+fn verify_fill(b: pcb.Board) {
+    let z = b.zones[0]
+    assert z.clearance == .Some(50000) && z.filled_polygons.len() == 1
+    let points = z.filled_polygons[0].points.vertices
+    let ring = zone.ZRing { points: [zone.pt(p.x,p.y) for p in points] }
+    assert ring.locate(zone.pt(5460000,4000000)) == .Outside
+    assert ring.locate(zone.pt(5600000,4000000)) == .Inside
+    assert ring.locate(zone.pt(700000,4000000)) == .Outside
+}
+
+test "CLI and MCP inherit zone clearance without changing zone settings and reject excess work" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let b = pcb.parse_pcb(BOARD)?
+            b.vias.push(pcb.Via { at: geom.Pt { x: 5000000, y: 4000000 }, size: 600000, drill: 300000, net: 17 })
+            let corners: Vec<geom.Pt> = [geom.Pt { x: 500000, y: 500000 },geom.Pt { x: 9500000, y: 500000 },
+                geom.Pt { x: 9500000, y: 7500000 },geom.Pt { x: 500000, y: 7500000 }]
+            b.zones.push(pcb.Zone { layers: ["F.Cu"], net: 7, clearance: .Some(50000), connect_pads: "yes",
+                polygons: [pcb.Polygon { points: pcb.Points { vertices: corners } }] })
+            save_board(b,"demo.kicad_pcb")?
+            std.sys.write_text("demo.kicad_pro",PROJECT)?
+            let _ = execute(parse_args(["pcb","fill-zones","demo.kicad_pcb"])?)?
+            verify_fill(pcb.parse_pcb(std.sys.Fs.read_text("demo-filled.kicad_pcb")?)?)
+            let s = Live {}
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pcb"}"#)?
+            let _ = tool(mut m,mut s,"fill_zones","{}")?
+            let _ = tool(mut m,mut s,"save_project","{}")?
+            verify_fill(pcb.parse_pcb(std.sys.Fs.read_text("demo.kicad_pcb")?)?)
+            b.zones = [pcb.Zone { layers: ["*.Cu"] } for _ in 0..513]
+            assert (try check_fill_work(b)).is_err()
+        }
+    }
+}

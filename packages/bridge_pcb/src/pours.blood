@@ -21,7 +21,31 @@ fn keepouts(mut obstacles: Vec<zone.Obstacle>, zones: Vec<pcb.Zone>, t: pcb.Plac
         }
     }
 }
-fn obstacles_for(b: pcb.Board, names: Vec<str>) -> Vec<zone.Obstacle> fails { std.Overflow } {
+struct PourRules {
+    gaps: Map<i64,i64> = Map.new<i64,i64>()
+    minimum: i64 = 0
+    hole: i64 = 0
+    edge: Option<i64> = .None
+}
+
+fn pour_rules(b: pcb.Board, project: Option<kicad_pro.Project>) -> PourRules {
+    let .Some(p) = project else { return PourRules {} }
+    let r: view kicad_pro.DesignRules = p.board.design_settings.rules
+    let limits = PourRules { minimum: r.min_clearance ?? 0, hole: r.min_hole_clearance ?? 0,
+        edge: r.min_copper_edge_clearance }
+    for n in b.nets {
+        limits.gaps.insert(n.id,p.resolve(n.name).netclass.clearance ?? limits.minimum)
+    }
+    move limits
+}
+
+fn PourRules.gap(r: PourRules, net: i64) -> i64 { r.gaps.lookup(net) ?? r.minimum }
+
+fn world_ring(ring: zone.ZRing, t: pcb.Placement) -> zone.ZRing {
+    zone.ZRing { points: [zp(world(t,pt(q.x,q.y))) for q in ring.points] }
+}
+
+fn obstacles_for(b: pcb.Board, names: Vec<str>, rules: PourRules, rings: Vec<u64>) -> Vec<zone.Obstacle> fails { std.Overflow } {
     let out: Vec<zone.Obstacle> = []
     let loops = pcb.outline_loops(b)?
     if !loops.is_empty() {
@@ -34,33 +58,56 @@ fn obstacles_for(b: pcb.Board, names: Vec<str>) -> Vec<zone.Obstacle> fails { st
     for f in b.footprints {
         keepouts(mut out,f.zones,identity(),names)
         for p in f.pads {
-            let t = land(pcb.pad_world(f,p)?,p)
+            let origin = pcb.pad_world(f,p)?
+            let t = land(origin,p)
+            // An offset or slotted drill has its own centreline. NPTH
+            // holes obstruct all layers, even with no copper layer list.
+            if slot(origin,p) is .Some(h) && (rules.hole > 0 || p.kind == .NpThruHole) {
+                out.push(zone.Obstacle { net: if p.kind == .NpThruHole { 0 } else { p.net },
+                    clearance: rules.hole, feature: .Track { a: zp(h.a), b: zp(h.b), width: drill(p) } })
+            }
+            if p.kind == .NpThruHole { continue }
+            let clearance = std.num.max(p.clearance ?? 0,rules.gap(p.net))
             for i in 0..names.len() {
                 if !on(p.layers,names[i]) { continue }
                 let shape: zone.PadShape = match p.shape {
-                    .Circle => .Circle, .Oval => .Oval, .RoundRect => .RoundRect { radius: radius(p) }, _ => .Rect,
+                    .Circle => .Circle, .Oval => .Oval, .RoundRect => .RoundRect { radius: radius(p) }, .Rect => .Rect,
+                    .Custom | .Trapezoid => {
+                        let .Some(poly) = pad_polygon(p) else { fail std.Overflow {} }
+                        let land = zone.ZPolyWithHoles { outer: world_ring(poly.outer,t),
+                            holes: [world_ring(h,t) for h in poly.holes] }
+                        // Fixed polygonal copper has priority over pours.
+                        out.push(zone.Obstacle { layer: i.to_i64(), net: p.net, clearance,
+                            feature: .Pour { copper: zone.ZMultiPoly { polys: [move land] }, priority: std.i64.MAX } })
+                        continue
+                    },
                 }
-                out.push(zone.Obstacle { layer: i.to_i64(), net: p.net, clearance: p.clearance ?? 0,
+                out.push(zone.Obstacle { layer: i.to_i64(), net: p.net, clearance,
                     feature: .Land(zone.Pad { center: zp(t.at), width: p.size.x, height: p.size.y, shape, degrees: -t.rotation }) })
             }
         }
     }
     for s in b.segments {
-        out.push(zone.Obstacle { layer: index(names,s.layer).to_i64(), net: s.net,
+        out.push(zone.Obstacle { layer: index(names,s.layer).to_i64(), net: s.net, clearance: rules.gap(s.net),
             feature: .Track { a: zp(s.start), b: zp(s.end), width: s.width } })
     }
     for a in b.arcs {
         let v = arc_path(a)
         for i in 1..v.len() {
-            out.push(zone.Obstacle { layer: index(names,a.layer).to_i64(), net: a.net,
+            out.push(zone.Obstacle { layer: index(names,a.layer).to_i64(), net: a.net, clearance: rules.gap(a.net).checked_add(2001)?,
                 feature: .Track { a: zp(v[i-1]), b: zp(v[i]), width: a.width } })
         }
     }
-    for v in b.vias {
+    for id in 0..b.vias.len() {
+        let v: view pcb.Via = b.vias[id]
         for i in 0..names.len() {
-            if spans(v,names,i) {
-                out.push(zone.Obstacle { layer: i.to_i64(), net: v.net, feature: .Via { center: zp(v.at), diameter: v.size } })
-            }
+            if !spans(v,names,i) { continue }
+            let diameter = if (rings[id] & bit(i)) != 0 { v.size } else { v.drill }
+            // Convert the hole gap to an equivalent gap at the land rim.
+            let hole_gap = rules.hole-(diameter-v.drill)/2
+            out.push(zone.Obstacle { layer: i.to_i64(), net: v.net,
+                clearance: std.num.max(rules.gap(v.net),hole_gap),
+                feature: .Via { center: zp(v.at), diameter } })
         }
     }
     move out
@@ -110,8 +157,14 @@ fn fracture(p: zone.ZPolyWithHoles) -> Vec<geom.Pt> {
 }
 
 pub fn refill_zones(mut b: pcb.Board) -> u64 fails { std.Overflow } {
+    refill_zones_with_project(mut b,.None)?
+}
+
+/// Resolve project limits without writing inherited values into zone settings.
+pub fn refill_zones_with_project(mut b: pcb.Board, project: Option<kicad_pro.Project>) -> u64 fails { std.Overflow } {
     let names = stack(b)
-    let obstacles = obstacles_for(b,names)?
+    let rules = pour_rules(b,project)
+    let rings = active_via_layers(b)?
     let zones: Vec<zone.Zone> = []
     let owners: Vec<u64> = []
     for id in 0..b.zones.len() {
@@ -120,7 +173,8 @@ pub fn refill_zones(mut b: pcb.Board) -> u64 fails { std.Overflow } {
         for i in 0..names.len() {
             if !on(z.layers,names[i]) { continue }
             let item = zone.Zone { outline: outline(z,identity()), net: z.net, layer: i.to_i64(),
-                priority: z.priority ?? 0, clearance: z.clearance ?? 0, min_thickness: z.min_thickness ?? 0,
+                priority: z.priority ?? 0, clearance: std.num.max(z.clearance ?? 0,rules.gap(z.net)),
+                edge_clearance: rules.edge, min_thickness: z.min_thickness ?? 0,
                 connection: if z.connect_pads == "no" { .None } else { .Solid } }
             if z.fill is .Some(fill) {
                 item.thermal_gap = fill.thermal_gap ?? 0
@@ -128,13 +182,36 @@ pub fn refill_zones(mut b: pcb.Board) -> u64 fails { std.Overflow } {
                 if z.connect_pads != "yes" && z.connect_pads != "no" && item.spoke_width > 0 {
                     item.connection = .Thermal
                 }
-                if fill.island_removal_mode == .Some(0) { item.islands = .Always }
             }
+            // Tangent vertices and boolean intersections round to whole
+            // nanometres. Leave one nm for each rounding step.
+            item.clearance = item.clearance.checked_add(2)?
+            if item.edge_clearance is .Some(gap) { item.edge_clearance = .Some(gap.checked_add(2)?) }
             owners.push(id)
             zones.push(move item)
         }
     }
-    let results = zone.fill_zones(zones,obstacles)
+    // Newly connected same-net islands can enable additional annuli.
+    // Retain each required obstacle until the fill reaches a fixed point.
+    loop {
+        let obstacles = obstacles_for(b,names,rules,rings)?
+        for feature in mut obstacles {
+            if feature.clearance > 0 { feature.clearance = feature.clearance.checked_add(2)? }
+        }
+        let count = save_fills(mut b,names,zones,owners,zone.fill_zones(zones,obstacles))
+        let current = active_via_layers(b)?
+        let changed = false
+        for i in 0..rings.len() {
+            if (current[i] & rings[i]) != current[i] { rings[i] |= current[i]; changed = true }
+        }
+        if !changed {
+            let removed = remove_floating_islands(mut b)?
+            break count-removed
+        }
+    }
+}
+
+fn save_fills(mut b: pcb.Board, names: Vec<str>, zones: Vec<zone.Zone>, owners: Vec<u64>, results: Vec<zone.ZMultiPoly>) -> u64 {
     for id in owners { b.zones[id].filled_polygons.clear() }
     let count = 0u64
     for i in 0..results.len() {
@@ -148,3 +225,43 @@ pub fn refill_zones(mut b: pcb.Board) -> u64 fails { std.Overflow } {
     count
 }
 
+
+// KiCad's default island removal acts on the entire connected copper
+// component. Tracks and adjoining pours can anchor islands across zones.
+fn remove_floating_islands(mut b: pcb.Board) -> u64 fails { std.Overflow } {
+    let enabled = for z in b.zones {
+        if z.keepout.is_none() && z.net > 0 && z.fill is .Some(fill) && (fill.island_removal_mode ?? 0) == 0 { break true }
+    } else { false }
+    if !enabled { return 0 }
+    let board = copper_board(b)?
+    let roots = drc.components(board)
+    let anchored = Set.new<u64>()
+    let ids: Vec<u64> = []
+    for i in 0..board.items.len() {
+        let item: view drc.Item = board.items[i]
+        if item.kind == .Zone { ids.push(roots[i]) }
+        else if roots[i] != 0 { let _ = anchored.insert(roots[i]) }
+    }
+    // Board-level polygons follow embedded footprint zones in copper_board.
+    let cursor = ids.len()
+    let removed = 0u64
+    let i = b.zones.len()
+    while i > 0 {
+        i -= 1
+        let z: view pcb.Zone = b.zones[i]
+        if z.keepout.is_some() { continue }
+        cursor -= z.filled_polygons.len()
+        if z.net <= 0 { continue }
+        let .Some(fill) = z.fill else { continue }
+        if (fill.island_removal_mode ?? 0) != 0 { continue }
+        let j = z.filled_polygons.len()
+        while j > 0 {
+            j -= 1
+            if !anchored.contains(ids[cursor+j]) {
+                let _ = b.zones[i].filled_polygons.remove(j) ?? continue
+                removed += 1
+            }
+        }
+    }
+    removed
+}

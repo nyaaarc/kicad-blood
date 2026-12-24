@@ -122,3 +122,12 @@ test "footprint reference and via dimensions survive native item adapter" {
     assert nm(result, "drill") == 300000 && nm(result, "diameter") == 600000
     assert field(result, "net") == "PWR" && field(result, "end_layer") == "B.Cu"
 }
+
+test "oversize native track coordinates are rejected before mutation" {
+    let s = Session.new()
+    let track = std.json.Value.parse(r#"{"type":"track","id":"a","x":10000.000001,"y":0,"end_x":3,"end_y":4,"width":0.25}"#)?
+    let input = std.bytes.Bytes.new()
+    block(mut input,2,pack_item(track)?)
+    assert binary(mut s,"CreateItems",std.bytes.Bytes.into_vec(move input))?.status == 3
+    assert binary(mut s,"Ping",[])?.status == 1
+}

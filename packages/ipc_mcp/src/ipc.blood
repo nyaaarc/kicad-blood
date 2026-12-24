@@ -191,6 +191,7 @@ priv fn route_binary(data: [u8], token: str, dispatch: Command -> Response) -> E
     let name = command_name(e.type_url)
     if name.is_empty() { return Envelope { status: 5, error: "Unknown command type" } }
     let args = unpack_args(name, e.payload)?
+    if !valid_inputs(args) { return Envelope { status: 3, error: "Invalid coordinate or dimension" } }
     let cmd = Command { name, client: e.client, args, protobuf: .Some(e.payload) }
     let r = dispatch(cmd)
     if r.status != 1 { return Envelope { status: r.status, error: r.message } }

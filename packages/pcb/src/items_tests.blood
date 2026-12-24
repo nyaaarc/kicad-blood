@@ -117,3 +117,13 @@ test "malformed coordinates overflow missing fields and wrong roots fail" {
     assert rejects_footprint("(footprint x (pad 1 smd rect (size 1)))")
     assert rejects_board("(kicad_pcb")
 }
+
+test "zone layer sets always use the plural field" {
+    let b = parse_pcb(r#"(kicad_pcb (zone (layers "F&B.Cu")) (zone (layers "*.Cu"))
+        (zone (layers "F.Cu" "In1.Cu")) (zone (layer "B.Cu")))"#)?
+    let text = write_pcb(b)?
+    assert text.contains(r#"(layers "F&B.Cu")"#) && text.contains(r#"(layers "*.Cu")"#)
+    assert text.contains(r#"(layers "F.Cu" "In1.Cu")"#) && text.contains(r#"(layer "B.Cu")"#)
+    let again = parse_pcb(text)?
+    for i in 0..4u64 { assert again.zones[i].layers == b.zones[i].layers }
+}

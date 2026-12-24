@@ -1,0 +1,82 @@
+namespace sch
+
+priv fn placement_text(id: str, file: str) -> str {
+    "(sheet (uuid $id) (at 0 0) (size 1 1) (property \"Sheetfile\" \"${file.replace("\\", "\\\\")}\"))"
+}
+
+priv fn rejection(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, sexpr.SyntaxError, std.Malformed } {
+    try {
+        let _ = load_project(file)?
+        ""
+    } catch {
+        ResolveError { message, .. } => message
+        _ => ?
+    }
+}
+
+test "24-level diamond DAG exceeds the expanded instance budget in under 10 ms" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemStdio } {
+        for i in 0..23 {
+            let child = "${i + 1}.kicad_sch"
+            let a = placement_text("A", child)
+            let b = placement_text("B", child)
+            std.sys.write_text("$i.kicad_sch", "(kicad_sch (uuid s$i) $a $b)")?
+        }
+        std.sys.write_text("23.kicad_sch", "(kicad_sch (uuid s23))")?
+        let timer = std.time.Timer.start()
+        let message = rejection("0.kicad_sch")?
+        let elapsed = timer.elapsed_ns()
+        assert message == "sheet instance limit exceeded (512)"
+        std.sys.Stdio.eprintln("Diamond DAG rejected in $elapsed ns")
+        assert elapsed < 10000000
+    }
+}
+
+test "depth is counted from the root and rejects an excess child before opening it" {
+    provide { std.sys.MemFs } {
+        for i in 0..MAX_SHEET_DEPTH {
+            let sheet = placement_text("A", "${i + 1}")
+            std.sys.write_text("$i", "(kicad_sch (uuid s$i) $sheet)")?
+        }
+        std.sys.write_text("$MAX_SHEET_DEPTH", "(kicad_sch (uuid leaf))")?
+        assert load_project("0")?.pages.len() == MAX_SHEET_DEPTH + 1
+        let child = placement_text("A", "missing")
+        std.sys.write_text("$MAX_SHEET_DEPTH", "(kicad_sch (uuid leaf) $child)")?
+        assert rejection("0")? == "sheet depth limit exceeded (32)"
+    }
+}
+
+test "sheet resolution permits normalized subfolders and rejects escaping or rooted paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("top/sub")?
+        let a = placement_text("A", "sub/power.kicad_sch")
+        let b = placement_text("B", "sub/../other.kicad_sch")
+        std.sys.write_text("top/root", "(kicad_sch (uuid root) $a $b)")?
+        std.sys.write_text("top/sub/power.kicad_sch", "(kicad_sch (uuid power))")?
+        std.sys.write_text("top/other.kicad_sch", "(kicad_sch (uuid other))")?
+        let project = load_project("top/root")?
+        assert project.pages[1].file == "top/sub/power.kicad_sch"
+        assert project.pages[2].file == "top/other.kicad_sch"
+        std.sys.write_text("escape.kicad_sch", "(kicad_sch (uuid outside))")?
+        let paths: Vec<str> = ["../escape.kicad_sch", "sub/../../escape.kicad_sch", "..\\escape.kicad_sch",
+            ".. /escape", "/escape", "D:\\escape", "D:escape", "\\\\server\\share\\escape", "../top/other.kicad_sch"]
+        for path in paths {
+            let sheet = placement_text("A", path)
+            std.sys.write_text("top/root", "(kicad_sch (uuid root) $sheet)")?
+            assert rejection("top/root")?.starts_with("unsafe Sheetfile:")
+        }
+    }
+}
+
+test "sheet resolution blocks symlinked directories and files under the root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("top")?
+        std.sys.Fs.symlink("..", "top/link")?
+        let sheet = placement_text("A", "link/escape")
+        std.sys.write_text("top/root", "(kicad_sch (uuid root) $sheet)")?
+        assert rejection("top/root")?.contains("symbolic link")
+        let leaf = placement_text("A", "link")
+        std.sys.write_text("top/root", "(kicad_sch (uuid root) $leaf)")?
+        assert rejection("top/root")?.contains("symbolic link")
+    }
+}

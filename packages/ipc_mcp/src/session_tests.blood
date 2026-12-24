@@ -93,3 +93,19 @@ test "save revert and moving a segment without changing its length" {
     let original = member(run_command(mut s, "GetItems", "{}").body, "items").at(0) ?? .Null
     assert nm(original, "end_x") == 3000000 && nm(original, "end_y") == 0
 }
+
+test "IPC enforces coordinate and dimension limits on whole batches and translated endpoints" {
+    let s = Session.new()
+    for args in [r#"{"items":[{"type":"track","x":0},{"type":"track","end_y":9.18e12}]}"#,
+        r#"{"items":[{"type":"via","drill":0}]}"#, r#"{"items":[{"type":"track","width":1001}]}"#] {
+        assert run_command(mut s,"CreateItems",args).status == 3
+    }
+    assert count_items(run_command(mut s,"GetItems","{}")) == 0
+    assert run_command(mut s,"GetItems",r#"{"bbox":[-10001,0,0,1]}"#).status == 3
+    assert run_command(mut s,"CreateItems",r#"{"items":[{"type":"track","id":"a","x":-10000,"end_x":10000,"width":1000}]}"#).status == 1
+    assert run_command(mut s,"UpdateItems",r#"{"items":[{"id":"a","x":1}]}"#).status == 3
+    let bad = r#"{"command":"CreateItems","args":{"items":[{"type":"via","diameter":1001}]}}"#
+    let called = false
+    let reply = handle_json(bad,"") { cmd => called = true; invalid(cmd.name) }
+    assert !called && member(std.json.Value.parse(reply)?,"status") == uint(3)
+}

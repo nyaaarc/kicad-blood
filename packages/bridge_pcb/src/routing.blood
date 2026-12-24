@@ -82,8 +82,35 @@ fn nets(b: pcb.Board, names: Vec<str>, rules: router.Rules) -> Vec<router.Net> f
 }
 pub fn compute_ratsnest(b: pcb.Board) -> router.Ratsnest fails { std.Overflow } {
     let out = router.Ratsnest {}
-    for n in nets(b,stack(b),router.Rules {})? {
-        let tree = router.net_ratsnest(n,.Euclidean)
+    let board = copper_board(b)?
+    let roots = drc.components(board)
+    let ids = Map.new<i64,u64>()
+    let groups: Vec<router.Net> = []
+    let names = stack(b)
+    for i in 0..board.items.len() {
+        let island = roots[i]
+        if island == 0 { continue }
+        let item: view drc.Item = board.items[i]
+        if !ids.contains(item.net) {
+            ids.insert(item.net,groups.len())
+            groups.push(router.Net { id: item.net.to_u64(), rules: router.Rules {}, pads: [] })
+        }
+        let .Some(id) = ids.lookup(item.net) else { continue }
+        let start = item.center ?? item.shape.anchor()
+        for layer in 0..names.len() {
+            if (item.layers & bit(layer)) == 0 { continue }
+            groups[id].pads.push(router.Terminal { at: rp(start,layer), island })
+            if item.shape is .Line(s) && item.kind == .Track {
+                groups[id].pads.push(router.Terminal { at: rp(s.b,layer), island })
+            }
+            if item.shape is .Bend(a) { groups[id].pads.push(router.Terminal { at: rp(a.end,layer), island }) }
+        }
+    }
+    for n in groups {
+        if n.pads.is_empty() { continue }
+        let split = for p in n.pads { if p.island != n.pads[0].island { break true } } else { false }
+        if !split { continue }
+        let tree = router.ratsnest(n.id,n.pads,.Euclidean)
         out.manhattan_nm += tree.manhattan_nm
         out.euclidean_nm += tree.euclidean_nm
         for wire in tree.wires { out.wires.push(wire) }

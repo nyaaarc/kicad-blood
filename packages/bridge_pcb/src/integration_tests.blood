@@ -37,6 +37,11 @@ test "custom-kvm fabrication and assembly" {
         let .Some(base) = fixture_base()? else { return }
         let b = pcb.parse_pcb(std.sys.Fs.read_text("$base.kicad_pcb")?)?
         let timer = std.time.Timer.start()
+        let fab = to_fab(b)?
+        let wires = compute_ratsnest(b)?.wires.len()
+        std.sys.Stdio.eprintln("Inner via flashes ${fab.layers[1].vias.len()} ${fab.layers[2].vias.len()}, airwires $wires")
+        assert fab.layers[1].vias.len() == 211 && fab.layers[2].vias.len() == 255
+        assert wires == 0
         let files = export_gerbers(b,[])?
         assert files.len() == 11
         let regions = 0u64
@@ -130,4 +135,20 @@ test "bridge preserves a concave courtyard assembled from unordered strokes" {
     b.footprints[1].at = pt(4000000,4800000)
     let report = run_drc(b,.None,.None)?
     assert report.violations.len() == 1 && report.violations[0].code == "courtyards_overlap"
+}
+
+test "project-aware refill leaves the routed fixture connected and DRC clean" {
+    provide { std.sys.Host } {
+        let .Some(base) = fixture_base()? else { return }
+        if !std.sys.Fs.exists("$base.kicad_pro")? { return }
+        let b = pcb.parse_pcb(std.sys.Fs.read_text("$base.kicad_pcb")?)?
+        let p = kicad_pro.parse(std.sys.Fs.read_text("$base.kicad_pro")?)?
+        let timer = std.time.Timer.start()
+        let islands = refill_zones_with_project(mut b,.Some(p.clone()))?
+        std.sys.Stdio.eprintln("Refill ${timer.elapsed_ns()} ns, $islands islands")
+        let report = run_drc(b,.Some(move p),.None)?
+        std.sys.Stdio.eprintln("After refill ${report.summary.errors} errors, ${report.summary.unconnected} unconnected")
+        assert islands > 0 && report.summary.errors == 0
+        assert report.summary.unconnected == 0 && compute_ratsnest(b)?.wires.is_empty()
+    }
 }

@@ -1,5 +1,15 @@
 namespace drc
 
+// Saturate distances beyond the representable nm range. Never wrap a
+// positive clearance into a negative gap and silently skip a collision.
+fn add_size(a: i64, b: i64) -> i64 {
+    a.checked_add(b) ?? (if b < 0 { std.i64.MIN } else { std.i64.MAX })
+}
+
+fn separation(a: i64, b: i64, clearance: i64) -> i64 {
+    add_size(add_size(a,b),add_size(clearance,clearance))
+}
+
 fn point_line(p: geom.Pt) -> geom.Seg { geom.Seg { a: p, b: p } }
 
 fn double_point(p: geom.Pt) -> geom.Pt { geom.Pt { x: p.x*2, y: p.y*2 } }
@@ -151,7 +161,7 @@ fn indexed_near(a: Shape, ah: Vec<geom.Poly>, ta: EdgeTree,
 }
 
 fn too_close(a: Item, b: Item, clearance: i64, inclusive: bool) -> bool {
-    let gap = a.width+b.width+2*clearance
+    let gap = separation(a.width,b.width,clearance)
     if !inclusive && gap == 0 && a.shape is .Area(x) && b.shape is .Area(y) {
         return overlap(x,y)
     }

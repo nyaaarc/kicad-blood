@@ -62,27 +62,81 @@ fn fab_art(mut out: gerber.FabBoard, names: Vec<str>, graphics: Vec<pcb.Graphic>
         }
     }
 }
-fn flash(mut layer: gerber.FabLayer, b: pcb.Board, name: str, p: pcb.Pad, t: pcb.Placement) {
+fn has_copper(p: pcb.Pad) -> bool {
+    for name in p.layers { if name.ends_with(".Cu") { return true } }
+    false
+}
+
+fn flash(mut layer: gerber.FabLayer, b: pcb.Board, f: pcb.Footprint, name: str, p: pcb.Pad, t: pcb.Placement) fails { gerber.Invalid } {
     let margin = 0i64
     let ratio = 0.0
     if name.ends_with(".Mask") { margin = p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0 }
-    if name.ends_with(".Paste") {
-        margin = p.solder_paste_margin ?? 0
-        ratio = p.solder_paste_margin_ratio ?? 0.0
+    // Standalone stencil apertures already specify the finished opening.
+    if name.ends_with(".Paste") && has_copper(p) {
+        margin = p.solder_paste_margin ?? f.solder_paste_margin ?? b.setup.solder_paste_margin ?? 0
+        ratio = p.solder_paste_margin_ratio ?? f.solder_paste_margin_ratio ?? b.setup.solder_paste_margin_ratio ?? 0.0
     }
     let width = p.size.x+2*(margin+(ratio*p.size.x.to_f64()).round().to_i64())
     let height = p.size.y+2*(margin+(ratio*p.size.y.to_f64()).round().to_i64())
-    if width <= 0 || height <= 0 { return }
+    if (width <= 0 || height <= 0) && !(p.shape is .Custom | .Trapezoid) { return }
     let r = std.num.min(std.num.min(width,height)/2,radius(p)+margin)
     let shape: gerber.PadShape = match p.shape {
         .Circle => .Circle, .Oval => .Obround,
-        .RoundRect => if r > 0 { .RoundRect(r) } else { .Rectangle }, _ => .Rectangle,
+        .Rect => .Rectangle,
+        .RoundRect => if r > 0 { .RoundRect(r) } else { .Rectangle },
+        .Custom | .Trapezoid => {
+            let .Some(poly) = pad_polygon(p) else {
+                fail gerber.Invalid { reason: "Unsupported or invalid geometry for pad ${p.number}" }
+            }
+            let area = zone.ZMultiPoly { polys: [move poly] }
+            if ratio != 0.0 {
+                let scale = 1.0+2.0*ratio
+                if scale <= 0.0 { return }
+                for q in mut area.polys[0].outer.points { q = scaled(q,scale) }
+                for h in mut area.polys[0].holes { for q in mut h.points { q = scaled(q,scale) } }
+            }
+            if margin != 0 { area = zone.offset(area,margin,.Round) }
+            if area.polys.is_empty() { return }
+            if area.polys.len() != 1 || !area.polys[0].holes.is_empty() {
+                fail gerber.Invalid { reason: "Pad aperture requires a single simple contour" }
+            }
+            gerber.PadShape.Custom([gerber.Point { x: q.x, y: q.y } for q in area.polys[0].outer.points])
+        },
     }
     layer.pads.push(gerber.FabPad { at: gp(t.at), shape: move shape, width, height,
         rotation_mdeg: (t.rotation*1000.0).round().to_i64(), through: p.kind == .ThruHole,
         mask_defined: (p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0) < 0 })
 }
-fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { std.Overflow } {
+fn scaled(q: zone.ZPt, factor: f64) -> zone.ZPt {
+    zone.pt((q.x.to_f64()*factor).round().to_i64(),(q.y.to_f64()*factor).round().to_i64())
+}
+
+// Legacy (tenting front back), per-side overrides and explicit yes/no.
+fn tented(extra: Vec<str>, side: str, inherited: bool) -> bool {
+    for raw in extra {
+        if !raw.starts_with("(tenting") { continue }
+        let doc: Option<sexpr.Document> = try sexpr.parse(raw.clone())
+        let .Some(d) = doc else { continue }
+        if !d.has_head(0,"tenting") { continue }
+        if d.find_child(0,side) is .Some(id) {
+            if d.child(id,1) is .Some(value) {
+                if d.raw(value) == "default" { return inherited }
+                return d.raw(value) == "yes"
+            }
+            return true
+        }
+        let i = 1u64
+        while d.child(0,i) is .Some(id) {
+            if d.node(id).kind == .List || d.raw(id) == "default" { return inherited }
+            if d.raw(id) == side || d.raw(id) == "yes" { return true }
+            i += 1
+        }
+        return false
+    }
+    inherited
+}
+
+fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { std.Overflow, gerber.Invalid } {
     let count = names.len()-7
     for f in b.footprints {
         for p in f.pads {
@@ -93,7 +147,7 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { st
                 out.drills.push(gerber.FabDrillHole { start: gp(s.a), diameter: drill(p), plated,
                     slot_end: if s.a == s.b { .None } else { .Some(gp(s.b)) } })
             }
-            if plated {
+            if plated && has_copper(p) {
                 let mask_bits = if on(p.layers,"F.Mask") { 0u64 } else { 1u64 }
                 if !on(p.layers,"B.Mask") { mask_bits += 2 }
                 out.tests.push(gerber.FabTestPoint { net: net_name(b,p.net), reference: field(f,"Reference"),
@@ -103,7 +157,7 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { st
                     rotation_deg: t.rotation.round().to_i64()%360, mask: mask_bits })
             }
             for i in 0..names.len() {
-                if on(p.layers,names[i]) && (plated || i >= count) { flash(mut out.layers[i],b,names[i],p,t) }
+                if on(p.layers,names[i]) && (plated || i >= count) { flash(mut out.layers[i],b,f,names[i],p,t)? }
             }
         }
         for prop in f.properties {
@@ -114,15 +168,27 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { st
         }
         fab_art(mut out,names,f.graphics,pose(f))
     }
-    for v in b.vias {
+    let rings = active_via_layers(b)?
+    let front = tented(b.setup.extra,"front",true)
+    let back = tented(b.setup.extra,"back",true)
+    for id in 0..b.vias.len() {
+        let v: view pcb.Via = b.vias[id]
         out.drills.push(gerber.FabDrillHole { start: gp(v.at), diameter: v.drill, plated: true })
-        out.tests.push(gerber.FabTestPoint { net: net_name(b,v.net), kind: .Via, at: gp(v.at), width: v.size, drill: v.drill, mask: 3 })
+        let covered = 0u64
+        for side in 0..2u64 {
+            let i = side*(count-1)
+            let closed = if side == 0 { tented(v.extra,"front",front) } else { tented(v.extra,"back",back) }
+            if closed || !spans(v,names,i) { covered |= bit(side); continue }
+            let diameter = v.size+2*(b.setup.pad_to_mask_clearance ?? 0)
+            if diameter > 0 { out.layers[count+side].vias.push(gerber.FabVia { at: gp(v.at), diameter }) }
+        }
+        out.tests.push(gerber.FabTestPoint { net: net_name(b,v.net), kind: .Via, at: gp(v.at), width: v.size, drill: v.drill, mask: covered })
         for i in 0..count {
-            if spans(v,names,i) { out.layers[i].vias.push(gerber.FabVia { at: gp(v.at), diameter: v.size }) }
+            if (rings[id] & bit(i)) != 0 { out.layers[i].vias.push(gerber.FabVia { at: gp(v.at), diameter: v.size }) }
         }
     }
 }
-pub fn to_fab(b: pcb.Board) -> gerber.FabBoard fails { std.Overflow } {
+pub fn to_fab(b: pcb.Board) -> gerber.FabBoard fails { std.Overflow, gerber.Invalid } {
     let names = layer_names(b)
     let out = gerber.FabBoard { name: title(b) }
     for i in 0..names.len() { out.layers.push(gerber.FabLayer { function: function(names[i],i) }) }
@@ -207,8 +273,9 @@ pub fn fab_files(b: pcb.Board, items: Vec<bom.BomItem>) -> Vec<bom.FabFile> fail
     for file in plots(b,fab,[])? { files.push(bom.FabFile.from_text(file.name,file.text)) }
     for file in gerber.generate_excellon(fab,.Mm,.Separate)? { files.push(bom.FabFile.from_text(file.name,file.text)) }
     files.push(bom.FabFile.from_text("netlist.d356",ipc_text(fab)?))
-    let origin = b.setup.aux_axis_origin ?? pcb.ORIGIN
-    files.push(bom.FabFile.from_text("CPL.csv",export_jlcpcb_cpl(b,bom.PlacementOptions { origin_x_nm: origin.x, origin_y_nm: origin.y })))
+    // All ZIP members use the board origin. Only standalone placement
+    // exports accept an explicit auxiliary origin via PlacementOptions.
+    files.push(bom.FabFile.from_text("CPL.csv",export_jlcpcb_cpl(b,bom.PlacementOptions {})))
     files.push(bom.FabFile.from_text("BOM.csv",bom.jlcpcb_bom(bom.group(items,bom.BomOptions {}))))
     move files
 }
