@@ -38,7 +38,7 @@ fn pin_part(name: str) -> str {
     if name.is_empty() { return quote(name) }
     for i in 0..name.len() {
         let c = name.byte(i)
-        if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+        if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '@') {
             return quote(name)
         }
     }
@@ -93,13 +93,28 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
     out.push("\n  (placement")
     let library = "\n  (library"
     let pads = ""
+    let pin_ids = Vec.new<str>()
     for i in 0..b.components.len() {
         let c = b.components[i]
+        let reserved = Set.new<str>()
+        for p in c.pads { let _ = reserved.insert(p.number.clone()) }
+        let next_suffix = Map.new<str, u64>()
         let side = if c.back { "back" } else { "front" }
         out.push("\n    (component img$i (place ${quote(c.reference)} ${router_xy(c.at)?} $side 0))")
         library.push("\n    (image img$i")
         for j in 0..c.pads.len() {
             let p = c.pads[j]
+            let suffix = next_suffix.get(p.number) ?? 0
+            let number = p.number.clone()
+            if suffix > 0 || number.is_empty() {
+                if suffix == 0 { suffix = 1 }
+                number = "${p.number}@${suffix}"
+                while reserved.contains(number) {
+                    suffix += 1
+                    number = "${p.number}@${suffix}"
+                }
+            }
+            next_suffix.insert(p.number.clone(), suffix + 1)
             let r = relative(p.at, c.at)?
             // A router mirrors the image and its layer stack on back placement.
             let angle = if c.back { flip(p.angle)? } else { p.angle }
@@ -107,7 +122,8 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
             let id = "pad${i}_$j"
             library.push(" (pin $id")
             if angle != 0 { library.push(" (rotate $angle)") }
-            library.push(" ${quote(p.number)} ${router_xy(r)?})")
+            library.push(" ${quote(number)} ${router_xy(r)?})")
+            pin_ids.push(move number)
             pads.push("\n    (padstack $id")
             for k in 0..layers.len() {
                 let target = if c.back { last - k } else { k }
@@ -129,11 +145,13 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
     out.push(")\n  (network")
     for net in b.nets {
         out.push("\n    (net ${quote(net)} (pins")
+        let index = 0u64
         for c in b.components {
             for p in c.pads {
                 if p.net == net {
-                    out.push(" ${pin_part(c.reference)}-${pin_part(p.number)}")
+                    out.push(" ${pin_part(c.reference)}-${pin_part(pin_ids[index])}")
                 }
+                index += 1
             }
         }
         out.push("))")
