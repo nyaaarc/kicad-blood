@@ -17,25 +17,31 @@ fn render_options(a: Args) -> bridge_pcb.RenderOptions fails { Problem } {
         _ => .DefaultDark,
     }
     if !a.layers.is_empty() {
+        let only: Vec<svg.Layer> = []
         for layer in a.layers {
             match layer {
-                "F.Cu" | "B.Cu" | "F.SilkS" | "B.SilkS" | "F.CrtYd" | "B.CrtYd" | "Edge.Cuts" => (),
+                "F.Cu" => { only.push(.FCu); only.push(.FZone); only.push(.FPad); only.push(.Through); only.push(.Drill) },
+                "B.Cu" => { only.push(.BCu); only.push(.BZone); only.push(.BPad); only.push(.Through); only.push(.Drill) },
+                "F.Mask" => only.push(.FMask),
+                "B.Mask" => only.push(.BMask),
+                "F.Paste" => only.push(.FPaste),
+                "B.Paste" => only.push(.BPaste),
+                "F.SilkS" => only.push(.FSilk),
+                "B.SilkS" => only.push(.BSilk),
+                "F.Fab" => only.push(.FFab),
+                "B.Fab" => only.push(.BFab),
+                "F.CrtYd" => only.push(.FCourtyard),
+                "B.CrtYd" => only.push(.BCourtyard),
+                "Edge.Cuts" => only.push(.EdgeCuts),
                 _ => {
                     if !layer.starts_with("In") || !layer.ends_with(".Cu") { fail Problem { message: "Cannot render $layer" } }
                     if opts.front != "F.Cu" || a.layers.contains("F.Cu") { fail Problem { message: "Choose one front or inner copper layer" } }
                     opts.front = layer.clone()
+                    only.push(.FCu); only.push(.FZone); only.push(.FPad); only.push(.Through); only.push(.Drill)
                 },
             }
         }
-        let hide: Vec<svg.Layer> = []
-        if !a.layers.contains(opts.front) { hide.push(.FCu); hide.push(.FZone); hide.push(.FPad) }
-        if !a.layers.contains("B.Cu") { hide.push(.BCu); hide.push(.BZone); hide.push(.BPad) }
-        if !a.layers.contains("F.SilkS") { hide.push(.FSilk) }
-        if !a.layers.contains("B.SilkS") { hide.push(.BSilk) }
-        if !a.layers.contains("F.CrtYd") { hide.push(.FCourtyard) }
-        if !a.layers.contains("B.CrtYd") { hide.push(.BCourtyard) }
-        if !a.layers.contains("Edge.Cuts") { hide.push(.EdgeCuts) }
-        opts.style.hidden = move hide
+        opts.style.only = move only
     }
     move opts
 }

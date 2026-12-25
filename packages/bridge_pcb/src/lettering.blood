@@ -1,9 +1,22 @@
 namespace bridge_pcb
 
 @derive(Copy)
-struct Label { t: pcb.Placement, height: i64, width: i64, mirror: bool, columns: u64 }
+struct Label {
+    t: pcb.Placement,
+    height: i64,
+    char_width: i64,
+    width: i64,
+    thickness: i64,
+    bold: bool,
+    mirror: bool,
+    columns: u64
+}
+
 fn label(at: geom.Pt, degrees: f64, value: str, extra: Vec<str>) -> Label {
     let height = 1000000i64
+    let char_width = 0i64
+    let thickness = 0i64
+    let bold = false
     let mirror = false
     let left = false
     let right = false
@@ -13,9 +26,25 @@ fn label(at: geom.Pt, degrees: f64, value: str, extra: Vec<str>) -> Label {
         if !raw.starts_with("(effects") { continue }
         let doc: Option<sexpr.Document> = try sexpr.parse(raw.clone())
         if doc is .Some(d) {
-            if d.find_child(0,"font") is .Some(font) && d.find_child(font,"size") is .Some(size) && d.child(size,1) is .Some(h) {
-                let nm: Option<i64> = try d.nm(h)
-                height = std.num.max(nm ?? height,7)
+            if d.find_child(0,"font") is .Some(font) {
+                if d.find_child(font,"size") is .Some(size) {
+                    if d.child(size,1) is .Some(h) {
+                        let nm: Option<i64> = try d.nm(h)
+                        height = std.num.max(nm ?? height,7)
+                    }
+                    if d.child(size,2) is .Some(w) {
+                        let nm: Option<i64> = try d.nm(w)
+                        if nm is .Some(v) && v > 0 { char_width = v }
+                    }
+                }
+                if d.find_child(font,"thickness") is .Some(th) && d.child(th,1) is .Some(v) {
+                    let nm: Option<i64> = try d.nm(v)
+                    if nm is .Some(t) && t > 0 { thickness = t }
+                }
+                let fraw = d.raw(font).to_owned()
+                if fraw.contains("(bold yes)") || fraw.contains(" bold)") || fraw.contains(" bold ") {
+                    bold = true
+                }
             }
             if d.find_child(0,"justify") is .Some(j) {
                 let flags = d.raw(j).to_owned()
@@ -27,47 +56,51 @@ fn label(at: geom.Pt, degrees: f64, value: str, extra: Vec<str>) -> Label {
             }
         }
     }
+    if char_width <= 0 { char_width = height }
+    if thickness <= 0 {
+        thickness = if bold { std.num.max(height * 3 / 16, 10000) } else { std.num.max(height / 8, 10000) }
+    } else if bold {
+        thickness = std.num.max(thickness, height * 3 / 16)
+    }
     let columns = 0u64
     for _ in value.chars() { columns += 6 }
-    let width = columns.to_i64()*height/7
+    let width = columns.to_i64() * char_width / 7
     let x = if left { 0i64 } else if right { -width } else { -width/2 }
     let y = if top { 0i64 } else if bottom { -height } else { -height/2 }
     let start = world(pcb.Placement { at, rotation: degrees },pt(x,y))
-    Label { t: pcb.Placement { at: start, rotation: degrees }, height, width, mirror, columns }
+    Label { t: pcb.Placement { at: start, rotation: degrees }, height, char_width, width, thickness, bold, mirror, columns }
 }
-// The SVG renderer supplies the built-in 5 by 7 glyphs. Coalesce runs of
-// adjacent pixels into vector strokes, sharing the same art with the GUI.
+
+// Convert text directly into vector stroke segments from the shared CAD stroke font.
 fn lettering(l: Label, value: str) -> Vec<geom.Seg> {
     if l.columns == 0 { return [] }
-    let scene = svg.Scene {}
-    scene.text(.FSilk,svg.point(0,0),value,7,0.0)
-    let bitmap: Option<svg.Frame> = try svg.rasterize(scene,svg.Options { margin: 0, theme: .Print },l.columns,7)
-    let .Some(frame) = bitmap else { return [] }
     let out: Vec<geom.Seg> = []
-    for row in 0u64..7 {
-        let col = 0u64
-        let y = (row.to_i64()*2+1)*l.height/14
-        while col < l.columns {
-            if frame.pixel(col,row) == 0xffffffff { col += 1; continue }
-            let start = col
-            while col < l.columns && frame.pixel(col,row) != 0xffffffff { col += 1 }
-            let a = (start.to_i64()*2+1)*l.height/14
-            let b = (col.to_i64()*2-1)*l.height/14
-            if l.mirror { a = l.width-a; b = l.width-b }
-            out.push(geom.Seg { a: world(l.t,pt(a,y)), b: world(l.t,pt(b,y)) })
+    let ux = l.char_width.to_f64() / 7.0
+    let uy = l.height.to_f64() / 7.0
+    let advance = 0.0f64
+    for code in value.chars() {
+        for s in svg.glyph_strokes(code) {
+            let ax = ((advance + s.ax) * ux).round().to_i64()
+            let ay = (s.ay * uy).round().to_i64()
+            let bx = ((advance + s.bx) * ux).round().to_i64()
+            let by = (s.by * uy).round().to_i64()
+            if l.mirror { ax = l.width - ax; bx = l.width - bx }
+            out.push(geom.Seg { a: world(l.t, pt(ax, ay)), b: world(l.t, pt(bx, by)) })
         }
+        advance += 6.0
     }
     move out
 }
+
 fn fab_label(mut layer: gerber.FabLayer, l: Label, value: str) {
     for line in lettering(l,value) {
         layer.graphics.push(gerber.FabGraphic { shape: .Line(gerber.FabTrack {
-            start: gp(line.a), end: gp(line.b), width: l.height/7 }) })
+            start: gp(line.a), end: gp(line.b), width: l.thickness }) })
     }
 }
 fn gui_label(mut scene: gui.Scene, l: Label, value: str, layer: u64, group: u64) {
     for line in lettering(l,value) {
-        scene.items.push(gui.Item { kind: .Silk, layer, group, a: line.a, b: line.b, width: l.height/7 })
+        scene.items.push(gui.Item { kind: .Silk, layer, group, a: line.a, b: line.b, width: l.thickness })
     }
 }
 fn silk_label(mut out: drc.DrcBoard, l: Label, uuid: str, layers: u64) {

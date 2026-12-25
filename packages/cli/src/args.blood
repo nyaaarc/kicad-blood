@@ -12,7 +12,7 @@ Usage: kicad-blood <command> [options]
   pcb export ipc356|dsn BOARD [-o FILE]
   pcb export step BOARD [--board-only] [-o FILE]
   pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
-  pcb export svg|png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [-o FILE]
+  pcb export svg|png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
   pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
   pcb import ses BOARD SESSION [-o BOARD]
   pcb fill-zones|route BOARD [--project PRO] [-o BOARD]
@@ -114,8 +114,8 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         "pcb export gerbers" => "-o --layers",
         "pcb export step" => "-o --board-only",
         "pcb export pos" | "sch export bom" | "sch export netlist" => "-o --format",
-        "pcb export svg" => "-o --theme",
-        "pcb export png" => "-o --theme --width --height",
+        "pcb export svg" => "-o --theme --layers",
+        "pcb export png" => "-o --theme --layers --width --height",
         "sch export png" => "-o --width --height",
         "pcb export fab-zip" => "-o --sch",
         "pcb export drill" | "pcb export ipc356" | "pcb export dsn" |

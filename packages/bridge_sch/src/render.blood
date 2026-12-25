@@ -9,10 +9,65 @@ pub struct RenderOptions {
     path: str = ""
 }
 
+fn paper_size(paper: str, extra: str) -> Option<(i64, i64)> {
+    let portrait = extra.contains("portrait")
+    let dims: Option<(i64, i64)> = match paper {
+        "A4" => .Some((297000000, 210000000)),
+        "A3" => .Some((420000000, 297000000)),
+        "A2" => .Some((594000000, 420000000)),
+        "A1" => .Some((841000000, 594000000)),
+        "A5" => .Some((210000000, 148000000)),
+        "A" | "USLetter" => .Some((279400000, 215900000)),
+        "B" | "USLedger" => .Some((431800000, 279400000)),
+        "USLegal" => .Some((355600000, 215900000)),
+        _ => .None,
+    }
+    if dims is .Some((w, h)) {
+        if portrait { .Some((h, w)) } else { .Some((w, h)) }
+    } else { .None }
+}
+
+fn draw_frame(mut scene: svg.Scene, sheet: sch.Schematic) {
+    let .Some((w, h)) = paper_size(sheet.paper, sheet.paper_extra) else { return }
+    let margin = 10000000i64
+    let inner_w = w - 2 * margin
+    let inner_h = h - 2 * margin
+    if inner_w <= 0 || inner_h <= 0 { return }
+    let pen = 150000i64
+    scene.rect(.Border, svg.BoxShape { center: svg.point(w / 2, h / 2), width: w, height: h, stroke: pen })
+    scene.rect(.Border, svg.BoxShape { center: svg.point(w / 2, h / 2), width: inner_w, height: inner_h, stroke: pen })
+    let right = w - margin
+    let bottom = h - margin
+    let box_w = std.num.min(110000000, inner_w / 2)
+    let box_h = 26000000i64
+    let left = right - box_w
+    let top = bottom - box_h
+    scene.polyline(.Border, [svg.point(left, bottom), svg.point(left, top), svg.point(right, top)], pen, false)
+    scene.line(.Border, svg.point(left, top + 10000000), svg.point(right, top + 10000000), pen)
+    scene.line(.Border, svg.point(left, top + 18000000), svg.point(right, top + 18000000), pen)
+    if sheet.title_block is .Some(tb) {
+        if !tb.title.is_empty() {
+            scene.text_styled(.Border, svg.point(left + 2500000, top + 3000000), tb.title, 3200000, 0.0, true)
+        }
+        let meta = ""
+        if !tb.rev.is_empty() { meta.push("Rev ${tb.rev}") }
+        if !tb.date.is_empty() {
+            if !meta.is_empty() { meta.push("   ") }
+            meta.push(tb.date)
+        }
+        if !meta.is_empty() {
+            scene.text(.Border, svg.point(left + 2500000, top + 12200000), meta, 2000000, 0.0)
+        }
+        if !tb.company.is_empty() {
+            scene.text(.Border, svg.point(left + 2500000, top + 20200000), tb.company, 2000000, 0.0)
+        }
+    }
+}
+
 fn draw_label(mut scene: svg.Scene, label: sch.Label) {
     let p = label.at.point
     let angle = (label.at.angle % 360 + 360) % 360
-    let h = 1270000i64
+    let (h, bold) = font_style(label.extra, 1270000)
     let w = text_width(label.name, h)
     let vertical = angle == 90 || angle == 270
     let rotation = if vertical { -90.0f64 } else { 0.0f64 }
@@ -26,7 +81,7 @@ fn draw_label(mut scene: svg.Scene, label: sch.Label) {
             270 => svg.point(p.x - h - 150000, p.y + w),
             _ => svg.point(p.x, p.y - h - 150000),
         }
-        scene.text(layer, pos, label.name, h, rotation)
+        scene.text_styled(layer, pos, label.name, h, rotation, bold)
         return
     }
     let sign = if angle == 180 || angle == 270 { -1i64 } else { 1i64 }
@@ -43,7 +98,7 @@ fn draw_label(mut scene: svg.Scene, label: sch.Label) {
     let offset = if sign > 0 { h } else { -h - w }
     let pos = if vertical { svg.point(p.x - h / 2, p.y - offset) }
         else { svg.point(p.x + offset, p.y - h / 2) }
-    scene.text(layer, pos, label.name, h, rotation)
+    scene.text_styled(layer, pos, label.name, h, rotation, bold)
 }
 
 fn draw_block(mut scene: svg.Scene, block: sch.Sheet) {
@@ -84,6 +139,7 @@ fn draw_connections(mut scene: svg.Scene, sheet: sch.Schematic) fails { std.Over
 pub fn to_svg_scene(sheet: sch.Schematic, opts: RenderOptions) -> svg.Scene
     fails { sch.ResolveError, std.Overflow } {
     let scene = svg.Scene {}
+    draw_frame(mut scene, sheet)
     draw_connections(mut scene, sheet)?
     for block in sheet.sheets { draw_block(mut scene, block) }
     for sym in sheet.symbols { draw_symbol(mut scene, sym, definition(sheet, sym)?, opts.path)? }

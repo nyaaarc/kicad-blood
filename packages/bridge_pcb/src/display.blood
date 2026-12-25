@@ -11,6 +11,9 @@ fn vp(p: geom.Pt) -> svg.Point { svg.point(p.x,p.y) }
 fn art_layer(name: str) -> Option<svg.Layer> {
     match name {
         "F.SilkS" => .Some(.FSilk), "B.SilkS" => .Some(.BSilk),
+        "F.Mask" => .Some(.FMask), "B.Mask" => .Some(.BMask),
+        "F.Paste" => .Some(.FPaste), "B.Paste" => .Some(.BPaste),
+        "F.Fab" => .Some(.FFab), "B.Fab" => .Some(.BFab),
         "F.CrtYd" => .Some(.FCourtyard), "B.CrtYd" => .Some(.BCourtyard),
         "F.Cu" => .Some(.FCu), "B.Cu" => .Some(.BCu), _ => .None,
     }
@@ -20,7 +23,7 @@ fn svg_art(mut s: svg.Scene, graphics: Vec<pcb.Graphic>, t: pcb.Placement) {
         let .Some(layer) = art_layer(g.layer) else { continue }
         if g.kind == .Text {
             let l = label(world(t,g.at),g.rotation,g.text,g.extra)
-            s.text(layer,vp(l.t.at),g.text,l.height,-g.rotation)
+            s.text_styled(layer,vp(l.t.at),g.text,l.height,-g.rotation,l.bold)
             continue
         }
         let points = [vp(v) for v in path(g,t)]
@@ -53,13 +56,28 @@ pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.
                 sweep: c.sweep*180.0/std.f64.PI, width: a.width })
         }
     }
-    for v in b.vias { s.via(vp(v.at),v.size,v.drill) }
+    let front_tent = tented(b.setup.extra,"front",true)
+    let back_tent = tented(b.setup.extra,"back",true)
+    for v in b.vias {
+        let f_closed = tented(v.extra,"front",front_tent)
+        let b_closed = tented(v.extra,"back",back_tent)
+        let show_metal = match opts.style.theme {
+            .Fab { side: .Top, .. } => !f_closed,
+            .Fab { side: .Bottom, .. } => !b_closed,
+            _ => true,
+        }
+        if show_metal { s.via(vp(v.at),v.size,v.drill) }
+        else { s.circle(if opts.style.theme is .Fab { side: .Bottom, .. } { .BCu } else { .FCu },vp(v.at),v.size/2,0) }
+        let m_margin = b.setup.pad_to_mask_clearance ?? 0
+        if !f_closed && v.size+2*m_margin > 0 { s.circle(.FMask,vp(v.at),(v.size+2*m_margin)/2,0) }
+        if !b_closed && v.size+2*m_margin > 0 { s.circle(.BMask,vp(v.at),(v.size+2*m_margin)/2,0) }
+    }
     for f in b.footprints {
         svg_art(mut s,f.graphics,pose(f))
         for prop in f.properties {
             if !prop.hide && art_layer(prop.layer) is .Some(layer) {
                 let l = label(world(pose(f),prop.at),prop.rotation,prop.value,prop.extra)
-                s.text(layer,vp(l.t.at),prop.value,l.height,-prop.rotation)
+                s.text_styled(layer,vp(l.t.at),prop.value,l.height,-prop.rotation,l.bold)
             }
         }
         for p in f.pads {
@@ -68,6 +86,19 @@ pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.
             if p.kind != .NpThruHole && (on(p.layers,opts.front) || on(p.layers,"B.Cu")) {
                 let layer = if drill(p) > 0 { svg.Layer.Through } else if on(p.layers,opts.front) { svg.Layer.FPad } else { svg.Layer.BPad }
                 s.rect(layer,svg.BoxShape { center: vp(t.at), width: p.size.x, height: p.size.y, radius: radius(p), rotation: -t.rotation })
+            }
+            let mask_m = p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0
+            if on(p.layers,"F.Mask") && p.size.x+2*mask_m > 0 && p.size.y+2*mask_m > 0 {
+                s.rect(.FMask,svg.BoxShape { center: vp(t.at), width: p.size.x+2*mask_m, height: p.size.y+2*mask_m, radius: std.num.max(0,radius(p)+mask_m), rotation: -t.rotation })
+            }
+            if on(p.layers,"B.Mask") && p.size.x+2*mask_m > 0 && p.size.y+2*mask_m > 0 {
+                s.rect(.BMask,svg.BoxShape { center: vp(t.at), width: p.size.x+2*mask_m, height: p.size.y+2*mask_m, radius: std.num.max(0,radius(p)+mask_m), rotation: -t.rotation })
+            }
+            if on(p.layers,"F.Paste") {
+                s.rect(.FPaste,svg.BoxShape { center: vp(t.at), width: p.size.x, height: p.size.y, radius: radius(p), rotation: -t.rotation })
+            }
+            if on(p.layers,"B.Paste") {
+                s.rect(.BPaste,svg.BoxShape { center: vp(t.at), width: p.size.x, height: p.size.y, radius: radius(p), rotation: -t.rotation })
             }
             if slot(origin,p) is .Some(h) {
                 if h.a == h.b { s.circle(.Drill,vp(h.a),drill(p)/2,0) }

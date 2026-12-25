@@ -64,9 +64,10 @@ priv fn emit_shape(mut out: str, shape: Shape) {
             }
             out.push("\"/>\n")
         },
-        .Text { at, value, height, rotation } => {
+        .Text { at, value, height, rotation, bold } => {
+            let weight = if bold { " font-weight=\"bold\"" } else { "" }
             out.push("<text transform=\"translate(${at.x} ${at.y}) rotate($rotation)\" fill=\"currentColor\" ")
-            out.push("font-family=\"monospace\" font-size=\"$height\" dominant-baseline=\"text-before-edge\" textLength=\"${text_width(value, height)}\" lengthAdjust=\"spacingAndGlyphs\" xml:space=\"preserve\">${escape(value)}</text>\n")
+            out.push("font-family=\"monospace\" font-size=\"$height\"$weight dominant-baseline=\"text-before-edge\" textLength=\"${text_width(value, height)}\" lengthAdjust=\"spacingAndGlyphs\" xml:space=\"preserve\">${escape(value)}</text>\n")
         }
     }
 }

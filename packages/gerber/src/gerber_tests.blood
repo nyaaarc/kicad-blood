@@ -9,7 +9,7 @@ test "macro flashes and X2 deduplication" {
                        width: 1400000, height: 800000, rotation_mdeg: 22500 }
     let layer = FabLayer { function: top(), pads: [pad.clone(), pad] }
     let file = generate_gerber(layer, options())?
-    assert file.text.starts_with("%TF.GenerationSoftware,Blood,KiCad-Blood,0.0.22*%")
+    assert file.text.starts_with("%TF.GenerationSoftware,Blood,KiCad-Blood,0.1.0*%")
     assert file.text.contains("%FSLAX46Y46*%\n%MOMM*%")
     assert file.text.contains("%AMPad10*21,1,1.200,0.800,0,0,22.5*")
     assert file.text.contains("1,1,0.200,-0.600,-0.300,22.5*")

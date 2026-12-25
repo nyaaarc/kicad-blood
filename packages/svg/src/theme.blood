@@ -3,7 +3,8 @@ namespace svg
 /// Painter's order is independent of the file order. Preserve order inside each layer.
 priv fn layers() -> Vec<Layer> {
     [.Substrate, .BZone, .BCu, .FZone, .FCu, .BPad, .FPad, .Through, .Drill,
-     .BSilk, .FSilk, .EdgeCuts, .BCourtyard, .FCourtyard, .Ratsnest, .Drc,
+     .BMask, .FMask, .BPaste, .FPaste, .BSilk, .FSilk, .BFab, .FFab,
+     .EdgeCuts, .BCourtyard, .FCourtyard, .Ratsnest, .Drc,
      .Border, .Body, .Symbol, .Wire, .Bus, .Junction, .Pin, .PinText, .NoConnect,
      .Local, .Hierarchical, .Global, .Power, .Erc]
 }
@@ -12,8 +13,10 @@ pub fn Layer.name(l: Layer) -> str {
     match l {
         .Substrate => "Substrate", .BZone => "B.Zone", .BCu => "B.Cu",
         .FZone => "F.Zone", .FCu => "F.Cu", .BPad => "B.Pad", .FPad => "F.Pad",
-        .Through => "Through", .Drill => "Drill", .BSilk => "B.SilkS",
-        .FSilk => "F.SilkS", .EdgeCuts => "Edge.Cuts", .BCourtyard => "B.CrtYd",
+        .Through => "Through", .Drill => "Drill",
+        .BMask => "B.Mask", .FMask => "F.Mask", .BPaste => "B.Paste", .FPaste => "F.Paste",
+        .BSilk => "B.SilkS", .FSilk => "F.SilkS", .BFab => "B.Fab", .FFab => "F.Fab",
+        .EdgeCuts => "Edge.Cuts", .BCourtyard => "B.CrtYd",
         .FCourtyard => "F.CrtYd", .Ratsnest => "Ratsnest", .Drc => "DRC",
         .Border => "Border", .Body => "Body", .Symbol => "Symbol", .Wire => "Wire",
         .Bus => "Bus", .Junction => "Junction", .Pin => "Pin", .PinText => "PinText",
@@ -23,7 +26,9 @@ pub fn Layer.name(l: Layer) -> str {
 }
 
 pub fn Options.visible(o: Options, l: Layer) -> bool {
+    if !o.only.is_empty() { return o.only.contains(l) }
     if o.hidden.contains(l) { return false }
+    if l is .BMask | .FMask | .BPaste | .FPaste | .BFab | .FFab { return false }
     if o.theme is .Fab { side, .. } {
         return match l {
             .BZone | .BCu | .BPad | .BSilk => side == .Bottom,
@@ -77,6 +82,9 @@ pub fn Theme.color(t: Theme, l: Layer) -> u32 {
         .BZone => if classic { 0x0000a0 } else { 0x375378 },
         .Through => if classic { 0xffff00 } else { 0xc3b581 },
         .Drill => t.background(),
+        .BMask => 0x6f42c1, .FMask => 0x8a5cf5,
+        .BPaste => 0x5c9ead, .FPaste => 0xb4a09a,
+        .BFab => 0x7a8899, .FFab => 0xafbac8,
         .BSilk => 0xe276df, .FSilk => 0xf2f2f2, .EdgeCuts => 0xd0d200,
         .BCourtyard => 0x369494, .FCourtyard => 0xc2368b, .Ratsnest => 0x94d0eb,
         .Drc | .Erc => 0xff633f,

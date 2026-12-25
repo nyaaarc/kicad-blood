@@ -34,30 +34,48 @@ priv fn put(mut f: Frame, x: u64, y: u64, color: u32, mirror: bool) {
     f.pixels[y * f.width + column] = color
 }
 
+priv fn blend(mut f: Frame, x: u64, y: u64, color: u32, cov: f64, mirror: bool) {
+    if cov <= 0.0 { return }
+    if cov >= 1.0 { put(mut f, x, y, color, mirror); return }
+    let column = if mirror { f.width - 1 - x } else { x }
+    let idx = y * f.width + column
+    let dst = f.pixels[idx]
+    let inv = 1.0 - cov
+    let r = (((color >> 24) & 255).to_f64() * cov + ((dst >> 24) & 255).to_f64() * inv).round().to_u32()
+    let g = (((color >> 16) & 255).to_f64() * cov + ((dst >> 16) & 255).to_f64() * inv).round().to_u32()
+    let b = (((color >> 8) & 255).to_f64() * cov + ((dst >> 8) & 255).to_f64() * inv).round().to_u32()
+    f.pixels[idx] = (std.num.min(r, 255) << 24) | (std.num.min(g, 255) << 16) | (std.num.min(b, 255) << 8) | 255
+}
+
 /// Restrict each row to the segment within one stroke radius, even for long diagonals.
 priv fn capsule(mut f: Frame, a: XY, b: XY, radius: f64, color: u32, mirror: bool) {
     let dx = b.x - a.x
     let dy = b.y - a.y
     let len2 = dx * dx + dy * dy
     let inv = if len2 > 0.0 { 1.0 / len2 } else { 0.0 }
-    let y0 = limit(std.f64.min(a.y, b.y) - radius, f.height)
-    let y1 = limit((std.f64.max(a.y, b.y) + radius).ceil(), f.height)
+    let pad = radius + 0.2
+    let y0 = limit(std.f64.min(a.y, b.y) - pad, f.height)
+    let y1 = limit((std.f64.max(a.y, b.y) + pad).ceil(), f.height)
     for y in y0..y1 {
         let py = y.to_f64() + 0.5 - a.y
         let left = a.x
         let right = b.x
         if dy != 0.0 {
-            left = a.x + dx * std.f64.clamp((py - radius) / dy, 0.0, 1.0)
-            right = a.x + dx * std.f64.clamp((py + radius) / dy, 0.0, 1.0)
+            left = a.x + dx * std.f64.clamp((py - pad) / dy, 0.0, 1.0)
+            right = a.x + dx * std.f64.clamp((py + pad) / dy, 0.0, 1.0)
         }
-        let x0 = limit(std.f64.min(left, right) - radius, f.width)
-        let x1 = limit((std.f64.max(left, right) + radius).ceil(), f.width)
+        let x0 = limit(std.f64.min(left, right) - pad, f.width)
+        let x1 = limit((std.f64.max(left, right) + pad).ceil(), f.width)
         for x in x0..x1 {
             let px = x.to_f64() + 0.5 - a.x
             let t = std.f64.clamp((px * dx + py * dy) * inv, 0.0, 1.0)
             let rx = px - t * dx
             let ry = py - t * dy
-            if rx * rx + ry * ry <= radius * radius { put(mut f, x, y, color, mirror) }
+            let d2 = rx * rx + ry * ry
+            if d2 <= pad * pad {
+                let cov = std.f64.clamp((pad - d2.sqrt()) * 2.0, 0.0, 1.0)
+                blend(mut f, x, y, color, cov, mirror)
+            }
         }
     }
 }
@@ -65,14 +83,20 @@ priv fn capsule(mut f: Frame, a: XY, b: XY, radius: f64, color: u32, mirror: boo
 priv fn disk(mut f: Frame, center: XY, radius: f64, stroke: f64, color: u32, mirror: bool) {
     let outer = radius + stroke / 2.0
     let inner = if stroke > 0.0 { std.f64.max(0.0, radius - stroke / 2.0) } else { 0.0 }
-    let x0 = limit(center.x - outer, f.width)
-    let x1 = limit((center.x + outer).ceil(), f.width)
-    for y in limit(center.y - outer, f.height)..limit((center.y + outer).ceil(), f.height) {
+    let pad = outer + 0.5
+    let x0 = limit(center.x - pad, f.width)
+    let x1 = limit((center.x + pad).ceil(), f.width)
+    for y in limit(center.y - pad, f.height)..limit((center.y + pad).ceil(), f.height) {
         let dy = y.to_f64() + 0.5 - center.y
         for x in x0..x1 {
             let dx = x.to_f64() + 0.5 - center.x
             let d2 = dx * dx + dy * dy
-            if d2 <= outer * outer && d2 >= inner * inner { put(mut f, x, y, color, mirror) }
+            if d2 <= pad * pad {
+                let d = d2.sqrt()
+                let cov_out = std.f64.clamp(outer + 0.5 - d, 0.0, 1.0)
+                let cov = if inner > 0.0 { std.f64.min(cov_out, std.f64.clamp(d - inner + 0.5, 0.0, 1.0)) } else { cov_out }
+                blend(mut f, x, y, color, cov, mirror)
+            }
         }
     }
 }
@@ -85,8 +109,8 @@ priv fn rounded(mut f: Frame, c: Camera, b: BoxShape, color: u32) {
     let w = b.width.to_f64() * c.scale / 2.0
     let h = b.height.to_f64() * c.scale / 2.0
     let r = b.radius.to_f64() * c.scale
-    let dx = w * cs.abs() + h * sn.abs() + half
-    let dy = w * sn.abs() + h * cs.abs() + half
+    let dx = w * cs.abs() + h * sn.abs() + half + 0.5
+    let dy = w * sn.abs() + h * cs.abs() + half + 0.5
     let x0 = limit(center.x - dx, f.width)
     let x1 = limit((center.x + dx).ceil(), f.width)
     for y in limit(center.y - dy, f.height)..limit((center.y + dy).ceil(), f.height) {
@@ -98,7 +122,9 @@ priv fn rounded(mut f: Frame, c: Camera, b: BoxShape, color: u32) {
             let ux = std.f64.max(0.0, qx)
             let uy = std.f64.max(0.0, qy)
             let d = (ux * ux + uy * uy).sqrt() + std.f64.min(0.0, std.f64.max(qx, qy)) - r
-            if d <= half && (half == 0.0 || d >= -half) { put(mut f, x, y, color, c.mirror) }
+            let sd = if half > 0.0 { d.abs() - half } else { d }
+            let cov = std.f64.clamp(0.5 - sd, 0.0, 1.0)
+            blend(mut f, x, y, color, cov, c.mirror)
         }
     }
 }
@@ -168,7 +194,7 @@ priv fn draw(mut f: Frame, c: Camera, shape: Shape, color: u32) {
         },
         .Box(b) => rounded(mut f, c, b, color),
         .Polygon { rings } => polygon(mut f, c, rings, color),
-        .Text { at, value, height, rotation } => bitmap(mut f, c.project(at), value, height.to_f64() * c.scale, rotation, color, c.mirror)
+        .Text { at, value, height, rotation, bold } => stroke_text(mut f, c.project(at), value, height.to_f64() * c.scale, rotation, bold, color, c.mirror)
     }
 }
 

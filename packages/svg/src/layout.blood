@@ -99,7 +99,7 @@ priv fn Bounds.add(mut b: Bounds, shape: Shape) fails { InvalidSize } {
                 }
             }
         },
-        .Text { at, value, height, rotation } => {
+        .Text { at, value, height, rotation, .. } => {
             let width = text_width(value, height)
             if !valid_point(at) || !valid_nm(height) || !valid_nm(width) || !rotation.is_finite() { fail InvalidSize {} }
             let (sn, cs) = trig(rotation)

@@ -16,6 +16,34 @@ fn transform(sym: sch.Symbol) -> geom.Transform fails { sch.ResolveError } {
     }
 }
 
+fn find_substr(hay: str, needle: str) -> Option<u64> {
+    if needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len()
+    for i in 0u64..=limit {
+        if hay[i..i + needle.len()] == needle { return .Some(i) }
+    }
+    .None
+}
+
+fn font_style(extra: str, fallback: i64) -> (i64, bool) {
+    let h = fallback
+    let bold = extra.contains("(bold yes)") || extra.contains(" bold)") || extra.contains(" bold ")
+    if find_substr(extra, "(size ") is .Some(pos) {
+        let rest = extra[pos + 6..extra.len()].trim_start()
+        let end = 0u64
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if b == ' ' || b == ')' || b == '\n' || b == '\r' || b == '\t' { break }
+            end += 1
+        }
+        if end > 0 {
+            let nm: Option<i64> = try geom.parse_mm(rest[0..end])
+            if nm is .Some(v) && v > 0 { h = v }
+        }
+    }
+    (h, bold)
+}
+
 fn text_width(value: str, h: i64) -> i64 { (std.text.char_count(value).to_i64() * 6 * h + 6) / 7 }
 
 fn rectangle(mut scene: svg.Scene, layer: svg.Layer, a: geom.Pt, b: geom.Pt, fill: bool) {
@@ -63,14 +91,16 @@ fn graphic(mut scene: svg.Scene, g: sch.Graphic, t: geom.Transform, layer: svg.L
         "text" | "text_box" => {
             if g.at is .Some(at) {
                 let p = t.apply(at.point)?
+                let (fh, bold) = font_style(g.extra, 1270000)
                 if g.size is .Some(size) {
                     let other = geom.Pt { x: at.point.x + size.x, y: at.point.y + size.y }
                     rectangle(mut scene, layer, p, t.apply(other)?, false)
                 }
                 let y = p.y
+                let step = fh * 3 / 2
                 for line in std.text.split(g.text, "\n") {
-                    scene.text(layer, svg.point(p.x, y), line, 1270000, -at.angle.to_f64())
-                    y += 1905000
+                    scene.text_styled(layer, svg.point(p.x, y), line, fh, -at.angle.to_f64(), bold)
+                    y += step
                 }
             }
         },
@@ -123,11 +153,12 @@ fn draw_symbol(mut scene: svg.Scene, sym: sch.Symbol, def: sch.SymbolDef, path: 
         if f.extra.contains("(hide yes)") || f.extra.contains(" hide)") { continue }
         let .Some(at) = f.at else { continue }
         let value = if f.name == "Reference" { sym.reference(path) } else { f.value.clone() }
-        let w = text_width(value, 1270000)
+        let (fh, bold) = font_style(f.extra, 1270000)
+        let w = text_width(value, fh)
         let offset = if f.extra.contains("justify left") { 0i64 }
             else if f.extra.contains("justify right") { w } else { w / 2 }
-        let pos = if at.angle % 180 == 0 { svg.point(at.point.x - offset, at.point.y - 635000) }
-            else { svg.point(at.point.x - 635000, at.point.y + offset) }
-        scene.text(layer, pos, value, 1270000, -at.angle.to_f64())
+        let pos = if at.angle % 180 == 0 { svg.point(at.point.x - offset, at.point.y - fh / 2) }
+            else { svg.point(at.point.x - fh / 2, at.point.y + offset) }
+        scene.text_styled(layer, pos, value, fh, -at.angle.to_f64(), bold)
     }
 }

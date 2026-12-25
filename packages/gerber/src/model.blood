@@ -22,7 +22,7 @@ pub struct GerberOptions {
     pub unit: Unit = .Mm,
     pub precision: Precision = .Six,
     pub same_coordinates: str = "Original",
-    pub software: str = "Blood,KiCad-Blood,0.0.22"
+    pub software: str = "Blood,KiCad-Blood,0.1.0"
 }
 
 pub struct FabBoard {

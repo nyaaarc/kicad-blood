@@ -9,7 +9,8 @@ pub fn point(x: i64, y: i64) -> Point { Point { x, y } }
 @derive(Copy, Eq)
 pub enum Layer {
     Substrate, BZone, BCu, FZone, FCu, BPad, FPad, Through, Drill,
-    BSilk, FSilk, EdgeCuts, BCourtyard, FCourtyard, Ratsnest, Drc,
+    BMask, FMask, BPaste, FPaste, BSilk, FSilk, BFab, FFab,
+    EdgeCuts, BCourtyard, FCourtyard, Ratsnest, Drc,
     Border, Body, Symbol, Wire, Bus, Junction, Pin, PinText, NoConnect,
     Local, Hierarchical, Global, Power, Erc
 }
@@ -32,7 +33,8 @@ pub enum Theme {
 pub struct Options {
     pub theme: Theme = .DefaultDark,
     pub margin: i64 = 1000000,
-    pub hidden: Vec<Layer> = []
+    pub hidden: Vec<Layer> = [],
+    pub only: Vec<Layer> = []
 }
 
 @derive(Copy)
@@ -70,7 +72,7 @@ pub enum Shape {
     Circle { center: Point, radius: i64, stroke: i64 },
     Box(BoxShape), Arc(Arc),
     Polygon { rings: Vec<Vec<Point>> },
-    Text { at: Point, value: str, height: i64, rotation: f64 }
+    Text { at: Point, value: str, height: i64, rotation: f64, bold: bool = false }
 }
 
 pub struct Item { pub layer: Layer, pub shape: Shape }
@@ -146,7 +148,13 @@ pub fn Scene.pad(mut s: Scene, p: Pad) {
 /// Text starts at its upper left corner, including when rotated.
 pub fn Scene.text(mut s: Scene, layer: Layer, at: Point, value: str, height: i64, rotation: f64) {
     if height > 0 && !value.is_empty() {
-        s.add(layer, .Text { at, value: value.clone(), height, rotation })
+        s.add(layer, .Text { at, value: value.clone(), height, rotation, bold: false })
+    }
+}
+
+pub fn Scene.text_styled(mut s: Scene, layer: Layer, at: Point, value: str, height: i64, rotation: f64, bold: bool) {
+    if height > 0 && !value.is_empty() {
+        s.add(layer, .Text { at, value: value.clone(), height, rotation, bold })
     }
 }
 
