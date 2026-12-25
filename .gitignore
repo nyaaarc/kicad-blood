@@ -1,5 +1,6 @@
 # Blood caches and output directories at any package depth
 .blood/
+__pycache__/
 target/
 *.exe
 *.dll

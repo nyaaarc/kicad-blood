@@ -61,4 +61,12 @@ jobs:
       # Leave optional external fixture tests disabled on hosted runners.
       - run: blood test
       - run: blood lint
-      - run: blood build --release
+      - name: Test differential controls
+        run: python -B -m unittest discover -s scripts -p test_differential.py
+      - name: Build and compare with recorded KiCad 9.0.7 reports
+        shell: bash
+        run: |
+          binary=kicad-blood
+          if [ "$RUNNER_OS" = Windows ]; then binary=kicad-blood.exe; fi
+          blood build --release -o "$binary"
+          python -B scripts/differential.py --blood "./$binary"
