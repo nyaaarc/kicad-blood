@@ -18,19 +18,52 @@ fn via_id(diameter: i64, drill: i64, last: u64) -> str fails { std.Overflow } {
     "Via[0-${last}]_${um(diameter)?}:${um(drill)?}_um"
 }
 
-fn pad_shape(p: Pad, layer: str) -> str fails { std.Overflow } {
+pub struct DsnLand {
+    layers: Vec<str>
+    rotation: f64
+    offset: geom.Pt = geom.Pt { x: 0, y: 0 }
+    polygon: Vec<geom.Pt> = []
+}
+
+pub struct DsnOutline {
+    points: Vec<geom.Pt>
+    width: i64
+    polygon: bool = false
+}
+
+fn pad_shape(p: Pad, land: DsnLand, layer: str, back: bool) -> str fails { std.Overflow, std.Malformed } {
+    if p.size.x <= 0 || p.size.y <= 0 { fail std.Malformed { at: 0 } }
+    let offset = land.offset
+    if back { offset.x = flip(offset.x)? }
+    if !land.polygon.is_empty() {
+        if land.polygon.len() < 3 { fail std.Malformed { at: 0 } }
+        let shape = "(shape (polygon ${quote(layer)} 0"
+        for i in 0..=land.polygon.len() {
+            let q = land.polygon[i % land.polygon.len()]
+            let x = if back { flip(q.x)? } else { q.x }
+            let v = geom.Pt { x: offset.x.checked_add(x)?, y: offset.y.checked_add(q.y)? }
+            shape.push(" ${router_xy(v)?}")
+        }
+        shape.push("))")
+        return move shape
+    }
     if p.shape == "circle" {
-        return "(shape (circle ${quote(layer)} ${um(p.size.x)?}))"
+        let center = if offset.x == 0 && offset.y == 0 { "" } else { " ${router_xy(offset)?}" }
+        return "(shape (circle ${quote(layer)} ${um(p.size.x)?}$center))"
     }
-    let x = mm(p.size.x.checked_mul(500)?)
-    let y = mm(p.size.y.checked_mul(500)?)
-    if p.shape == "oval" {
-        let w = std.num.min(p.size.x, p.size.y)
-        let dx = mm(p.size.x.checked_sub(w)?.checked_mul(500)?)
-        let dy = mm(p.size.y.checked_sub(w)?.checked_mul(500)?)
-        return "(shape (path ${quote(layer)} ${um(w)?} -$dx -$dy $dx $dy))"
-    }
-    "(shape (rect ${quote(layer)} -$x -$y $x $y))"
+    let w = if p.shape == "oval" { std.num.min(p.size.x,p.size.y) } else { 0i64 }
+    let x = offset.x.checked_mul(2)?
+    let y = flip(offset.y)?.checked_mul(2)?
+    let dx = p.size.x - w
+    let dy = p.size.y - w
+    let start = "${mm(x.checked_sub(dx)?.checked_mul(500)?)} ${mm(y.checked_sub(dy)?.checked_mul(500)?)}"
+    let end = "${mm(x.checked_add(dx)?.checked_mul(500)?)} ${mm(y.checked_add(dy)?.checked_mul(500)?)}"
+    if w > 0 { return "(shape (path ${quote(layer)} ${um(w)?} $start $end))" }
+    "(shape (rect ${quote(layer)} $start $end))"
+}
+
+fn route_type(locked: bool) -> str {
+    if locked { "fix" } else { "route" }
 }
 
 // Specctra treats the hyphen as syntax. Quote each half independently.
@@ -95,7 +128,7 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
         if v.drill <= 0 || v.diameter <= v.drill || v.from_layer != "F.Cu" || v.to_layer != "B.Cu" { fail std.Malformed { at: 0 } }
         stacks.insert(via_id(v.diameter, v.drill, last)?, v.diameter)
     }
-    let out = "(pcb ${quote(name)}\n  (parser (space_in_quoted_tokens on))\n  (resolution um 1000) (unit um)\n  (structure"
+    let out = "(pcb ${quote(name)}\n  (parser (space_in_quoted_tokens on))\n  (resolution um 10) (unit um)\n  (structure"
     for layer in layers {
         let kind = for l in b.layers { if l.copper == layer && l.power { break "power" } } else { "signal" }
         out.push("\n    (layer ${quote(layer)} (type $kind))")
@@ -121,6 +154,12 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
         let side = if c.back { "back" } else { "front" }
         let image = ""
         dsn_regions(mut image,c.keepouts,layers,c.at,c.back)?
+        for outline in c.outlines {
+            let kind = if outline.polygon { "polygon" } else { "path" }
+            image.push(" (outline ($kind signal ${um(outline.width)?}")
+            for v in outline.points { image.push(" ${image_point(v,c.at,c.back)?}") }
+            image.push("))")
+        }
         for j in 0..c.pads.len() {
             let p = c.pads[j]
             let suffix = next_suffix.get(p.number) ?? 0
@@ -135,19 +174,27 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
             }
             next_suffix.insert(p.number.clone(), suffix + 1)
             // A router mirrors the image and its layer stack on back placement.
-            let angle = if c.back { flip(p.angle)? } else { p.angle }
+            let land = p.dsn ?? DsnLand { rotation: p.angle.to_f64(),
+                layers: if p.drill > 0 { layers.clone() } else { [p.layer.clone()] } }
+            let angle = if c.back { -land.rotation } else { land.rotation }
             let shape = ""
             for k in 0..layers.len() {
                 let target = if c.back { last - k } else { k }
-                if p.drill > 0 || layers[target] == p.layer { shape.push(" ${pad_shape(p, layers[k])?}") }
+                if land.layers.contains(layers[target]) { shape.push(" ${pad_shape(p,land,layers[k],c.back)?}") }
             }
+            if shape.is_empty() { fail std.Malformed { at: 0 } }
             let id = pad_ids.lookup(shape) ?? "pad${i}_$j"
             if !pad_ids.contains(shape) {
                 pads.push("\n    (padstack $id$shape (attach off))")
                 pad_ids.insert(move shape,id.clone())
             }
             image.push(" (pin $id")
-            if angle != 0 { image.push(" (rotate $angle)") }
+            if angle != 0.0 {
+                image.push(" (rotate ")
+                if angle == angle.round() { image.push("${angle.to_i64()}") }
+                else { std.text.push_f64_shortest(mut image,angle) }
+                image.push(")")
+            }
             image.push(" ${quote(number)} ${image_point(p.at,c.at,c.back)?})")
             pin_ids.push(move number)
         }
@@ -191,11 +238,11 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
     }
     out.push(")\n  (wiring")
     for t in b.tracks {
-        out.push("\n    (wire (path ${quote(t.layer)} ${um(t.width)?} ${router_xy(t.segment.a)?} ${router_xy(t.segment.b)?}) (net ${quote(t.net)}) (type protect))")
+        out.push("\n    (wire (path ${quote(t.layer)} ${um(t.width)?} ${router_xy(t.segment.a)?} ${router_xy(t.segment.b)?}) (net ${quote(t.net)}) (type ${route_type(t.locked)}))")
     }
     for v in b.vias {
         let key = via_id(v.diameter, v.drill, last)?
-        out.push("\n    (via ${quote(key)} ${router_xy(v.at)?} (net ${quote(v.net)}) (type protect))")
+        out.push("\n    (via ${quote(key)} ${router_xy(v.at)?} (net ${quote(v.net)}) (type ${route_type(v.locked)}))")
     }
     out.push("))\n")
     out

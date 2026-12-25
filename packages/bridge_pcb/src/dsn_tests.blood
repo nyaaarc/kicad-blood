@@ -46,3 +46,111 @@ test "DSN keeps a sub-micrometre endpoint even at six significant digits" {
         layer: "F.Cu", net: 17, width: 200000 })
     assert export_dsn(b)?.contains("(path \"F.Cu\" 200 115562.5 -66250 116425 -66250)")
 }
+
+test "DSN roundrect uses compensated corners and project chord tolerance" {
+    let b = fixture()?
+    b.footprints[0].pads[0].shape = .RoundRect
+    b.footprints[0].pads[0].size = pt(200000,875000)
+    let design = sexpr.parse(export_dsn(b)?)?
+    let polygon = design.find_all(0,"polygon")[0]
+    assert design.raw(polygon).starts_with("(polygon \"F.Cu\" 0 -100.19 387.5 -96.37 406.707 -85.49 422.99 -69.207 433.87 -50 437.69")
+    assert design.raw(polygon).ends_with("-100.19 -387.5 -100.19 387.5)")
+    assert design.child(polygon,44).is_some() && design.child(polygon,45).is_none()
+    let pro = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"max_error":0.0001}}}}"#)?
+    let fine = sexpr.parse(export_dsn_with_project(b,.Some(move pro))?)?
+    assert fine.child(fine.find_all(0,"polygon")[0],45).is_some()
+}
+
+test "DSN custom pad hull joins primitives and mirrors local copper on back placement" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (version 20241229)
+      (footprint "Test" (layer "F.Cu") (at 10 20 90) (property "Reference" "J1")
+        (pad "1" smd custom (at -0.9 -0.7 270) (size 0.25 0.25) (layers "F.Cu" "F.Paste")
+          (options (clearance outline) (anchor rect))
+          (primitives
+            (gr_poly (pts (xy -0.3 -0.15) (xy 0.3 -0.15) (xy 0.3 0.15) (xy -0.3 0.15)) (width 0) (fill yes))
+            (gr_poly (pts (xy 0.3 -0.15) (xy 0.05 -0.15) (xy 0.05 -0.5) (xy 0.3 -0.5)) (width 0) (fill yes))))))"#)?
+    let front = export_dsn(b)?
+    assert front.contains("(pin pad0_0 (rotate 270) \"1\" -700 -900)")
+    assert front.contains("(polygon \"F.Cu\" 0 -300 150 50 500 300 500 300 -150 -300 -150 -300 150)")
+    b.footprints[0].layer = "B.Cu"
+    b.footprints[0].pads[0].layers = ["B.Cu"]
+    let back = export_dsn(b)?
+    assert back.contains("(pin pad0_0 (rotate -270) \"1\" 700 -900)")
+    assert back.contains("(polygon \"F.Cu\" 0 300 150 -50 500 -300 500 -300 -150 300 -150 300 150)")
+    b.footprints[0].pads[0].extra = []
+    let invalid: Option<str> = try export_dsn(b)
+    assert invalid.is_none()
+}
+
+test "DSN pad layers are independent of drill and mask layers" {
+    let b = fixture()?
+    b.layers.push(pcb.Layer { id: 4, name: "In1.Cu", kind: .Signal })
+    b.footprints[0].pads[0].layers = ["F.Paste"]
+    b.footprints[1].pads[0].layers = ["In1.Cu"]
+    b.footprints[1].pads[0].rotation = 22.5
+    b.footprints[1].pads.push(pcb.Pad { number: "2", at: pt(1234567,0), size: pt(650000,650000),
+        kind: .ThruHole, shape: .Circle, layers: ["F&B.Cu","*.Mask"],
+        drill: .Some(pcb.Drill { size: pt(300000,300000), offset: pt(100001,10000) }) })
+    let design = export_dsn(b)?
+    assert design.contains("(padstack pad1_0 (shape (rect \"In1.Cu\" -300 -300 300 300)) (attach off))")
+    assert design.contains("(pin pad1_0 (rotate 22.5) \"1\" 0 0)")
+    assert design.contains("(pin pad1_1 \"2\" 1234.567 0)")
+    assert design.contains("(shape (circle \"F.Cu\" 650 100.001 -10)) (shape (circle \"B.Cu\" 650 100.001 -10))")
+    assert !design.contains("U2000000-1") && sexpr.parse(design)?.find_all(0,"pin").len() == 2
+}
+
+test "DSN board arcs preserve endpoints and split the chord error on both sides" {
+    let b = fixture()?
+    b.graphics = [pcb.Graphic { kind: .Arc, layer: "Edge.Cuts", start: pt(138000000,0),
+        mid: pt(139414200,585800), end: pt(140000000,2000000) },
+        pcb.Graphic { kind: .Line, layer: "Edge.Cuts", start: pt(138000000,0), end: pt(140000000,2000000) }]
+    let dsn = export_dsn(b)?
+    assert dsn.contains("(boundary (path pcb 0 138000 0 138142.861 -2.548 138425.674 -43.21")
+    assert dsn.contains("139997.452 -1857.139 140000 -2000 138000 0))")
+    let pro = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"max_error":0.002}}}}"#)?
+    let fine = export_dsn_with_project(b,.Some(move pro))?
+    assert fine.len() > dsn.len()
+}
+
+test "DSN footprint outlines carry width and arc stroke polygons" {
+    let b = fixture()?
+    b.footprints[0].rotation = 90.0
+    b.footprints[0].graphics = [
+        pcb.Graphic { kind: .Line, start: pt(1000001,0), end: pt(2000000,0), width: .Some(120000) },
+        pcb.Graphic { kind: .Rect, start: pcb.ORIGIN, end: pt(1000000,2000000), width: .Some(50000) },
+        pcb.Graphic { kind: .Circle, center: pcb.ORIGIN, end: pt(700000,0), width: .Some(120000) },
+        pcb.Graphic { kind: .Arc, start: pt(10550000,760000), mid: pt(12078208,2710000),
+            end: pt(10550000,4660000), width: .Some(50000) }]
+    let dsn = export_dsn(b)?
+    assert dsn.contains("(outline (path signal 120 0 1000.001 0 2000))")
+    assert dsn.contains("(outline (path signal 50 0 0 0 1000 2000 1000 2000 0 0 0))")
+    assert dsn.contains("(outline (path signal 120 700 0 681.131 -161.431")
+    assert dsn.contains("(outline (polygon signal 0 784.275 10544.025")
+}
+
+test "DSN circle rounding ties are resolved in board coordinates before image placement" {
+    let b = fixture()?
+    b.footprints[0].at = pt(80000000,71500000)
+    b.footprints[0].graphics.push(pcb.Graphic { kind: .Circle, center: pcb.ORIGIN,
+        end: pt(133333,0), width: .Some(83333) })
+    let dsn = export_dsn(b)?
+    assert dsn.contains("(outline (path signal 83.333 133.333 0 115.47 -66.667 66.667 -115.47 0 -133.333 -66.666 -115.47")
+    assert dsn.contains("-133.333 0 -115.47 66.666 -66.666 115.47 0 133.333 66.667 115.47 115.47 66.666 133.333 0))")
+}
+
+test "DSN route and fix follow segment arc and via locks" {
+    let b = fixture()?
+    b.segments.push(pcb.Segment { start: pcb.ORIGIN, end: pt(1000,0), layer: "F.Cu", net: 17, width: 200000 })
+    b.arcs.push(pcb.Arc { start: pt(1000,0), mid: pt(2000,1000), end: pt(3000,0),
+        layer: "F.Cu", net: 7, width: 200000, locked: true })
+    for fixed in [false,true] {
+        b.vias.push(pcb.Via { at: pt(3000,0), size: 600000, drill: 300000, net: 17, locked: fixed })
+    }
+    let dsn = sexpr.parse(export_dsn(b)?)?
+    assert dsn.lossless().contains("(resolution um 10)")
+    let wires = dsn.find_all(0,"wire")
+    assert wires.len() > 2 && dsn.raw(wires[0]).ends_with("(type route))")
+    for i in 1..wires.len() { assert dsn.raw(wires[i]).ends_with("(type fix))") }
+    let vias = dsn.find_all(dsn.find_child(0,"wiring") ?? 0,"via")
+    assert dsn.raw(vias[0]).ends_with("(type route))") && dsn.raw(vias[1]).ends_with("(type fix))")
+}

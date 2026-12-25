@@ -58,6 +58,181 @@ fn dsn_classes(mut out: importers.ImportedBoard, project: kicad_pro.Project) fai
     }
 }
 
+fn dsn_count(r: f64, sweep: f64, error: i64) -> u64 {
+    let e = error.to_f64().max(1.0).min(r)
+    let half = (e*(2.0*r-e)).sqrt().atan2(r-e).min(std.f64.PI/8.0)
+    (sweep.abs()/(2.0*half)).round().clamp(2.0,4096.0).to_u64()
+}
+
+fn dsn_delta(r: f64, segments: f64) -> f64 {
+    (r*(1.0/(std.f64.PI/segments.max(3.0)).cos()-1.0)).round()
+}
+
+fn dsn_vertex(mut points: Vec<geom.Pt>, center: geom.Pt, r: f64, angle: f64) fails { std.Overflow } {
+    let x = center.x.to_f64()+r*angle.cos()
+    let y = center.y.to_f64()+r*angle.sin()
+    if !(x.abs() < 9223372036854775808.0 && y.abs() < 9223372036854775808.0) { fail std.Overflow {} }
+    let p = pt(x.round().to_i64(),y.round().to_i64())
+    if points.is_empty() || points[points.len()-1] != p { points.push(p) }
+}
+
+fn dsn_roundrect(p: pcb.Pad, error: i64) -> Vec<geom.Pt> fails { std.Overflow } {
+    let radius_nm = radius(p)
+    if radius_nm == 0 { return [] }
+    let x = p.size.x/2-radius_nm
+    let y = p.size.y/2-radius_nm
+    let r = radius_nm.checked_add((radius_nm.to_f64()*(1.0-(std.f64.PI/36.0).cos())).round().to_i64())?
+    let count = std.num.max(16u64,dsn_count(r.to_f64(),std.f64.TAU,error))
+    let step = std.f64.TAU/count.to_f64()
+    let segments = (count+3)/4
+    let first = (std.f64.PI/2.0-(segments-2).to_f64()*step)/2.0
+    let points: Vec<geom.Pt> = []
+    let centers = [pt(-x,-y),pt(x,-y),pt(x,y),pt(-x,y)]
+    for i in 0..centers.len() {
+        let start = std.f64.PI+i.to_f64()*std.f64.PI/2.0
+        dsn_vertex(mut points,centers[i],r.to_f64(),start)?
+        for j in 0..segments-1 {
+            dsn_vertex(mut points,centers[i],r.to_f64(),start+first+j.to_f64()*step)?
+        }
+        let odd = r%2
+        let end = match i {
+            0 => pt(-x+odd,-y-r+odd),
+            1 => pt(x+r-odd,-y+odd),
+            2 => pt(x-odd,y+r-odd),
+            _ => pt(-x-r+odd,y-odd),
+        }
+        points.push(end)
+    }
+    if points[0] == points[points.len()-1] { let _ = points.pop() ?? pcb.ORIGIN }
+    move points
+}
+
+fn dsn_pad_polygon(p: pcb.Pad, error: i64) -> Vec<geom.Pt> fails { std.Malformed, std.Overflow } {
+    if p.shape == .RoundRect { return dsn_roundrect(p,error)? }
+    if !(p.shape is .Trapezoid | .Custom) { return [] }
+    let .Some(poly) = pad_polygon(p) else { fail std.Malformed { at: 0 } }
+    let hull = zone.convex_hull(poly.outer.points)
+    if hull.points.len() < 3 { fail std.Malformed { at: 0 } }
+    [pt(v.x,v.y) for v in hull.points]
+}
+
+fn dsn_arc_center(a: geom.Pt, m: geom.Pt, b: geom.Pt, center: geom.Pt) -> geom.Pt {
+    let dx = m.x.to_f64()-a.x.to_f64()
+    let dy = m.y.to_f64()-a.y.to_f64()
+    let ex = b.x.to_f64()-m.x.to_f64()
+    let ey = b.y.to_f64()-m.y.to_f64()
+    if dx == 0.0 || dy == 0.0 || ex == 0.0 || ey == 0.0 { return center }
+    let u = dy/dx
+    let v = ey/ex
+    let du = (1.0+u*u)/(4.0*dx*dx)
+    let dv = (1.0+v*v)/(4.0*ex*ex)
+    let left = a.x.to_f64()+m.x.to_f64()
+    let right = m.x.to_f64()+b.x.to_f64()
+    let span = dy+ey
+    let x = (v*left-u*right-u*v*span)/(2.0*(v-u))
+    let h = (left/2.0-x)/u
+    let y = h+(a.y.to_f64()+m.y.to_f64())/2.0
+    let variance = (du*(right*right+v*v*span*span+4.0*x*x)+dv*(left*left+u*u*span*span+4.0*x*x)
+        +0.5*(u*u*v*v+u*u+v*v))/(4.0*(v-u)*(v-u))
+    let tolerance_y = (0.125+(0.125+variance+h*h*du)/(u*u)).sqrt()
+    for grid in [100.0f64,10.0] {
+        let sx = (x/grid).round()*grid
+        let sy = (y/grid).round()*grid
+        if (sx-x).abs() < variance.sqrt() && (sy-y).abs() < tolerance_y {
+            return pt(sx.to_i64(),sy.to_i64())
+        }
+    }
+    center
+}
+
+fn dsn_curve(a: geom.Pt, m: geom.Pt, b: geom.Pt) -> Option<Curve> {
+    let .Some(raw) = curve(a,m,b) else { return .None }
+    let center = dsn_arc_center(a,m,b,raw.center)
+    let dx = a.x.to_f64()-center.x.to_f64()
+    let dy = a.y.to_f64()-center.y.to_f64()
+    let start = dy.atan2(dx)
+    let end = (b.y.to_f64()-center.y.to_f64()).atan2(b.x.to_f64()-center.x.to_f64())
+    let sweep = (end-start).rem_euclid(std.f64.TAU)
+    .Some(Curve { center, radius: (dx*dx+dy*dy).sqrt(), start,
+        sweep: if raw.sweep < 0.0 { sweep-std.f64.TAU } else { sweep } })
+}
+
+fn dsn_edge(mut dst: Vec<geom.Seg>, e: pcb.Edge, error: i64) fails { std.Overflow } {
+    let points: Vec<geom.Pt> = [e.start]
+    if e.kind == .Arc && dsn_curve(e.start,e.mid,e.end) is .Some(c) {
+        let sagitta = c.radius*(1.0-(c.sweep/2.0).cos())
+        if sagitta >= error.to_f64()/2.0 {
+            let n = dsn_count(c.radius,c.sweep,error)
+            let full = (n.to_f64()/(c.sweep.abs()/std.f64.TAU)).floor()
+            let r = c.radius+dsn_delta(c.radius,full)/2.0
+            for i in 0..n {
+                dsn_vertex(mut points,c.center,r,c.start+c.sweep*(i.to_f64()+0.5)/n.to_f64())?
+            }
+        }
+    } else if e.kind == .Circle {
+        let dx = e.start.x.to_f64()-e.center.x.to_f64()
+        let dy = e.start.y.to_f64()-e.center.y.to_f64()
+        let r = (dx*dx+dy*dy).sqrt()
+        let n = dsn_count(r,std.f64.TAU,error)
+        for i in 1..n {
+            dsn_vertex(mut points,e.center,r,dy.atan2(dx)+std.f64.TAU*i.to_f64()/n.to_f64())?
+        }
+    }
+    points.push(e.end)
+    for i in 1..points.len() {
+        if points[i-1] != points[i] { dst.push(geom.Seg { a: points[i-1], b: points[i] }) }
+    }
+}
+
+fn outline_arc(mut points: Vec<geom.Pt>, center: geom.Pt, radius: i64, start: f64, sweep: f64, outside: bool)
+    fails { std.Overflow } {
+    let r = radius.to_f64()
+    let n = if radius < 5000 { 2u64 } else { dsn_count(r,sweep,5000)+1 }
+    let step = sweep/n.to_f64()
+    dsn_vertex(mut points,center,r,start)?
+    if outside {
+        let extended = r+dsn_delta(r,(std.f64.TAU/step.abs()).round())
+        for i in 0..n { dsn_vertex(mut points,center,extended,start+(i.to_f64()+0.5)*step)? }
+    } else {
+        for i in 1..n { dsn_vertex(mut points,center,r,start+i.to_f64()*step)? }
+    }
+    dsn_vertex(mut points,center,r,start+sweep)?
+}
+
+fn dsn_outlines(mut dst: Vec<importers.DsnOutline>, f: pcb.Footprint) fails { std.Overflow } {
+    let t = pose(f)
+    for g in f.graphics {
+        if !(g.kind is .Line | .Rect | .Circle | .Arc) { continue }
+        let width = g.width ?? 0
+        let polygon = false
+        let points: Vec<geom.Pt> = []
+        if g.kind == .Circle {
+            let dx = g.end.x.to_f64()-g.center.x.to_f64()
+            let dy = g.end.y.to_f64()-g.center.y.to_f64()
+            outline_arc(mut points,pcb.world(g.center,t)?,(dx*dx+dy*dy).sqrt().round().to_i64(),0.0,std.f64.TAU,false)?
+        } else if g.kind == .Arc && width > 0 && dsn_curve(g.start,g.mid,g.end) is .Some(c) {
+            let start = c.start+c.sweep.min(0.0)
+            let sweep = c.sweep.abs()
+            let a = if c.sweep < 0.0 { g.end } else { g.start }
+            let b = if c.sweep < 0.0 { g.start } else { g.end }
+            let half = width/2
+            let r = c.radius.to_i64()
+            let local: Vec<geom.Pt> = []
+            outline_arc(mut local,a,half,start-std.f64.PI,std.f64.PI,false)?
+            outline_arc(mut local,c.center,r.checked_add(half)?,start,sweep,false)?
+            outline_arc(mut local,b,half,start+sweep,std.f64.PI,false)?
+            if r > half { outline_arc(mut local,c.center,r-half,start+sweep,-sweep,true)? }
+            if local.len() > 1 && local[0] == local[local.len()-1] { let _ = local.pop() ?? pcb.ORIGIN }
+            for v in local { points.push(pcb.world(v,t)?) }
+            polygon = true
+            width = 0
+        } else {
+            for v in path(g,identity()) { points.push(pcb.world(v,t)?) }
+        }
+        if points.len() >= 2 { dst.push(importers.DsnOutline { points: move points, width, polygon }) }
+    }
+}
+
 pub fn export_dsn_with_project(b: pcb.Board, project: Option<kicad_pro.Project>) -> str fails { std.Overflow, std.Malformed } {
     let out = importers.ImportedBoard {}
     let names = stack(b)
@@ -70,23 +245,21 @@ pub fn export_dsn_with_project(b: pcb.Board, project: Option<kicad_pro.Project>)
     for n in b.nets { if n.id > 0 && !n.name.is_empty() { out.nets.push(n.name.clone()) } }
     let rules = importers.RoutingRules {}
     let hole_clearance = 0i64
+    let error = 5000i64
     if project is .Some(p) {
         let default_class = p.resolve("")
         rules = dsn_rules(default_class.netclass)
         hole_clearance = default_class.rules.min_hole_clearance ?? 0
+        error = std.num.max(1i64,default_class.rules.max_error ?? error)
         dsn_classes(mut out,p)?
     }
     dsn_zones(mut out.regions,b,b.zones,names)
-    for edge in pcb.outline_edges(b)? {
-        let v: Vec<geom.Pt> = []
-        edge_points(mut v,edge)
-        v.push(edge.end)
-        for i in 1..v.len() { out.outline.push(geom.Seg { a: v[i-1], b: v[i] }) }
-    }
+    for edge in pcb.outline_edges(b)? { dsn_edge(mut out.outline,edge,error)? }
     for f in b.footprints {
         let c = importers.Component { reference: field(f,"Reference"), package_name: f.library_link.clone(),
             at: f.at, value: field(f,"Value"), back: f.layer == "B.Cu" }
         dsn_zones(mut c.keepouts,b,f.zones,names)
+        dsn_outlines(mut c.outlines,f)?
         for p in f.pads {
             let center = pcb.pad_world(f,p)?
             if p.kind == .NpThruHole {
@@ -98,34 +271,36 @@ pub fn export_dsn_with_project(b: pcb.Board, project: Option<kicad_pro.Project>)
                 }
                 if p.drill is .Some(d) && d.size == p.size && d.offset == pcb.ORIGIN { continue }
             }
-            let t = land(center,p)
-            c.pads.push(importers.Pad { number: p.number.clone(), at: t.at, size: p.size,
-                layer: if on(p.layers,"F.Cu") { "F.Cu" } else { "B.Cu" },
+            let layers = Vec.new<str>()
+            for layer in names { if on(p.layers,layer) { layers.push(layer.clone()) } }
+            if layers.is_empty() { continue }
+            let land = importers.DsnLand { layers: move layers, rotation: center.rotation,
+                polygon: dsn_pad_polygon(p,error)? }
+            if p.drill is .Some(d) { land.offset = d.offset }
+            c.pads.push(importers.Pad { number: p.number.clone(), at: center.at, size: p.size,
                 shape: match p.shape { .Circle => "circle", .Oval => "oval", _ => "rect" },
-                drill: drill(p), angle: t.rotation.round().to_i64(), net: net_name(b,p.net) })
+                drill: drill(p), net: net_name(b,p.net), dsn: .Some(move land) })
         }
         out.components.push(move c)
     }
     for t in b.segments {
         out.tracks.push(importers.Track { segment: geom.Seg { a: t.start,b: t.end },
-            width: t.width, layer: t.layer.clone(), net: net_name(b,t.net) })
+            width: t.width, layer: t.layer.clone(), net: net_name(b,t.net), locked: t.locked })
     }
     for a in b.arcs {
         let v = arc_path(a)
         for i in 1..v.len() {
             out.tracks.push(importers.Track { segment: geom.Seg { a: v[i-1],b: v[i] },
-                width: a.width, layer: a.layer.clone(), net: net_name(b,a.net) })
+                width: a.width, layer: a.layer.clone(), net: net_name(b,a.net), locked: a.locked })
         }
     }
     for v in b.vias {
         if v.kind != .Through { fail std.Malformed { at: 0 } }
-        out.vias.push(importers.Via { at: v.at, diameter: v.size, drill: v.drill, net: net_name(b,v.net) })
+        out.vias.push(importers.Via { at: v.at, diameter: v.size, drill: v.drill, net: net_name(b,v.net), locked: v.locked })
     }
     importers.export_dsn(out,title(b),rules)?
 }
 
-// The DSN writer protects existing routes. Validate the entire response
-// before appending new copper, preserving locked items and board metadata.
 pub fn apply_ses(mut b: pcb.Board, ses_text: str) -> u64 fails { std.Overflow, std.Malformed, sexpr.SyntaxError } {
     let session = importers.import_ses(ses_text)?
     let ids = Map.new<str,i64>()

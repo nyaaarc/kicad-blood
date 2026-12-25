@@ -12,6 +12,7 @@ pub struct Pad {
     drill: i64 = 0
     angle: i64 = 0
     net: str = ""
+    dsn: Option<DsnLand> = .None
 }
 
 pub struct Component {
@@ -22,6 +23,7 @@ pub struct Component {
     back: bool = false
     pads: Vec<Pad> = []
     keepouts: Vec<DsnRegion> = []
+    outlines: Vec<DsnOutline> = []
 }
 
 pub struct Layer {
@@ -32,6 +34,7 @@ pub struct Layer {
 }
 
 pub struct Track {
+    locked: bool = false
     segment: geom.Seg
     width: i64
     layer: str
@@ -39,6 +42,7 @@ pub struct Track {
 }
 
 pub struct Via {
+    locked: bool = false
     at: geom.Pt
     diameter: i64
     drill: i64
