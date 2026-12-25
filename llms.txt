@@ -88,9 +88,9 @@ sexpr stats FILE
 bench BOARD
 
 pcb info BOARD
-pcb drc BOARD [--project PRO] [--dru DRU] [--format report|json] [-o FILE]
+pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schematic-parity] [--format report|json] [-o FILE]
 pcb fill-zones BOARD [--project PRO] [-o BOARD]
-pcb route BOARD [--project PRO] [-o BOARD]
+pcb route BOARD [--project PRO] [--net NAME] [--allow-partial] [-o BOARD]
 pcb import ses BOARD SESSION [-o BOARD]
 pcb export gerbers BOARD [--layers F.Cu,B.Cu,...] [-o DIR]
 pcb export drill BOARD [-o DIR]
@@ -98,12 +98,12 @@ pcb export ipc356 BOARD [-o FILE]
 pcb export dsn BOARD [-o FILE]
 pcb export step BOARD [--board-only] [-o FILE]
 pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
-pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [-o FILE]
-pcb export png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--width PX] [--height PX] [-o FILE]
+pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
+pcb export png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [--width PX] [--height PX] [-o FILE]
 pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
 
 sch info ROOT
-sch erc ROOT [--project PRO] [--format report|json] [-o FILE]
+sch erc ROOT [--project PRO] [--severity-all] [--format report|json] [-o FILE]
 sch annotate ROOT [-o ROOT]
 sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
 sch export netlist ROOT [--format kicad|xml] [-o FILE]
@@ -131,10 +131,10 @@ Use `tools/list` for live schemas. Send JSON objects, using `{}` for no argument
 | Tool | Purpose | Arguments |
 | --- | --- | --- |
 | `kicad_open_project` | Open a design and its same-stem companions. | `path` |
-| `kicad_save_project` | Atomically write the active board or standalone schematic to its open path. | — |
+| `kicad_save_project` | Atomically write the active board or standalone schematic to its open path. Refuses if changed on disk unless `force: true`. | `force?` |
 | `kicad_board_summary` | Count board layers, nets, footprints and other items. | — |
 | `kicad_schematic_summary` | Summarize the sheet hierarchy, symbols, wires and nets. | — |
-| `kicad_query_items` | Match all filters and return item IDs. Request type `pad` explicitly for pads. | `type?`, `net?`, `ref?`, `layer?`, `bbox?` |
+| `kicad_query_items` | Match all filters and return item IDs. Request type `pad` explicitly for pads. | `type?`, `net?`, `ref?`, `layer?`, `bbox?`, `limit?`, `offset?` |
 | `kicad_list_nets` | List named board nets. | — |
 | `kicad_ratsnest` | Find unrouted connections for one net or the board. | `net?` |
 | `kicad_place_footprint` | Place a library footprint with a unique reference. New pads start unconnected. | `footprint`, `ref`, `x`, `y`, `layer?`, `rotation?` |
@@ -143,10 +143,10 @@ Use `tools/list` for live schemas. Send JSON objects, using `{}` for no argument
 | `kicad_add_via` | Place a plated via. Require `drill < diameter`. | `net`, `x`, `y`, `diameter`, `drill`, `start_layer?`, `end_layer?` |
 | `kicad_delete_items` | Delete a batch of item UUIDs atomically. | `ids` |
 | `kicad_commit_transaction` | Begin, commit or roll back a board transaction. | `action`, `id?`, `message?` |
-| `kicad_run_drc` | Check board rules and connectivity. | `severity?` |
+| `kicad_run_drc` | Check board rules, connectivity and schematic parity. | `severity?` |
 | `kicad_run_erc` | Check schematic electrical rules. | `severity?` |
 | `kicad_fill_zones` | Refill all copper zones or selected zone UUIDs. | `ids?` |
-| `kicad_autoroute` | Route pending connections with optional net and layer restrictions. | `net?`, `layers?`, `width?`, `clearance?` |
+| `kicad_autoroute` | Route pending connections with optional net and layer restrictions. | `net?`, `layers?`, `width?`, `clearance?`, `allow_partial?` |
 | `kicad_export_gerbers` | Plot all or selected Gerber layers to a directory. | `output`, `layers?` |
 | `kicad_export_drill` | Write Excellon drill files to a directory. | `output` |
 | `kicad_export_ipc356` | Write an IPC-D-356 test netlist. | `output` |

@@ -140,7 +140,61 @@ fn move_item(mut b: pcb.Board, v: std.json.Value, id: str, at: geom.Pt) fails { 
     fail Problem { message: "Unknown or immovable item $id" }
 }
 
-fn edit_items(mut b: pcb.Board, path: str, cmd: ipc_mcp.Command) -> std.json.Value
+fn check_created_warnings(b: pcb.Board, v: std.json.Value, at: geom.Pt, project: Option<kicad_pro.Project>) -> Vec<str> {
+    let out: Vec<str> = []
+    let kind = field(v,"type")
+    if project is .Some(pro) {
+        let r = pro.resolve(field(v,"net")).rules
+        if kind == "track" {
+            let w: Option<i64> = try dimension(v,"width")
+            if w is .Some(width) && r.min_track_width is .Some(min_w) && width < min_w {
+                out.push("Track width ${geom.format_mm(width)} mm is below project minimum ${geom.format_mm(min_w)} mm")
+            }
+        } else if kind == "via" {
+            let d: Option<i64> = try dimension(v,"diameter")
+            let h: Option<i64> = try dimension(v,"drill")
+            if d is .Some(size) && r.min_via_diameter is .Some(min_d) && size < min_d {
+                out.push("Via diameter ${geom.format_mm(size)} mm is below project minimum ${geom.format_mm(min_d)} mm")
+            }
+            if h is .Some(drill) && r.min_via_drill is .Some(min_h) && drill < min_h {
+                out.push("Via drill ${geom.format_mm(drill)} mm is below project minimum ${geom.format_mm(min_h)} mm")
+            }
+            if d is .Some(size) && h is .Some(drill) && r.min_annular_width is .Some(min_a) && (size - drill) / 2 < min_a {
+                out.push("Via annular width ${geom.format_mm((size - drill) / 2)} mm is below project minimum ${geom.format_mm(min_a)} mm")
+            }
+        }
+    }
+    if kind == "track" || kind == "via" {
+        let layer = field(v,"layer")
+        for z in b.zones {
+            let .Some(k) = z.keepout else { continue }
+            let banned = if kind == "track" { k.tracks == "not_allowed" } else { k.vias == "not_allowed" }
+            if !banned { continue }
+            if kind == "track" && !z.layers.contains(layer) && !z.layers.contains("*.Cu") && !(z.layers.contains("F&B.Cu") && (layer == "F.Cu" || layer == "B.Cu")) {
+                continue
+            }
+            for poly in z.polygons {
+                let ring = zone.ZRing { points: [zone.pt(p.x, p.y) for p in poly.points.vertices] }
+                let hit = ring.locate(zone.pt(at.x, at.y)) != .Outside
+                if !hit && kind == "track" {
+                    let ex: Option<i64> = try nm(v,"end_x")
+                    let ey: Option<i64> = try nm(v,"end_y")
+                    if ex is .Some(x2) && ey is .Some(y2) {
+                        hit = ring.locate(zone.pt(x2, y2)) != .Outside || ring.locate(zone.pt((at.x + x2) / 2, (at.y + y2) / 2)) != .Outside
+                    }
+                }
+                if hit {
+                    let msg = if z.name.is_empty() { "Item enters keepout zone" } else { "Item enters keepout zone '${z.name}'" }
+                    out.push(move msg)
+                    break
+                }
+            }
+        }
+    }
+    move out
+}
+
+fn edit_items(mut b: pcb.Board, path: str, cmd: ipc_mcp.Command, project: Option<kicad_pro.Project>) -> std.json.Value
     needs { std.sys.Fs, std.sys.Random, std.sys.Env }
     fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
     if cmd.name == "DeleteItems" {
@@ -152,6 +206,7 @@ fn edit_items(mut b: pcb.Board, path: str, cmd: ipc_mcp.Command) -> std.json.Val
     let items = cmd.args.get("items") ?? .Null
     if !items.is_array() || items.len() == 0 { fail Problem { message: "Expected items" } }
     let ids: Vec<str> = []
+    let warnings: Vec<str> = []
     for i in 0..items.len() {
         let v = items.at(i) ?? .Null
         let id = field(v,"id")
@@ -160,11 +215,20 @@ fn edit_items(mut b: pcb.Board, path: str, cmd: ipc_mcp.Command) -> std.json.Val
             if id.is_empty() { id = uid()? }
             else if has_id(b,id) { fail Problem { message: "Duplicate id $id" } }
             create_item(mut b,path,v,id,at)?
+            let item_warnings = check_created_warnings(b,v,at,project)
+            for w in item_warnings { warnings.push(w.clone()) }
         } else {
             if id.is_empty() || ids.contains(id) { fail Problem { message: "Missing or repeated id" } }
             move_item(mut b,v,id,at)?
         }
         ids.push(move id)
     }
-    query(b,.Null,ids,true)?
+    let result = query(b,.Null,ids,true)?
+    if !warnings.is_empty() {
+        let o = std.json.object()
+        o.push("items",result.get("items") ?? .Null)
+        o.push("warnings",names(warnings))
+        return o.finish()
+    }
+    move result
 }

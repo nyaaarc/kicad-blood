@@ -45,8 +45,13 @@ pub struct PlacementOptions {
     pub corrections: Vec<RotationRule> = [],
 }
 
-priv fn selected(p: Placement, options: PlacementOptions) -> bool {
+priv fn is_fiducial(p: Placement) -> bool {
+    p.footprint.contains("Fiducial") || p.footprint.contains("fiducial")
+}
+
+priv fn selected(p: Placement, options: PlacementOptions, cpl: bool) -> bool {
     if p.exclude_from_pos || (p.dnp && !options.include_dnp) { return false }
+    if cpl && is_fiducial(p) { return false }
     if options.layers == .Top && p.side != .Top { return false }
     if options.layers == .Bottom && p.side != .Bottom { return false }
     match options.mount {
@@ -113,7 +118,7 @@ priv fn positions(parts: Vec<Placement>, options: PlacementOptions, format: Posi
     }
     let order = Vec.new<u64>()
     for i in 0..parts.len() {
-        if selected(parts[i], options) { order.push(i) }
+        if selected(parts[i], options, cpl) { order.push(i) }
     }
     order.sort_by { a, b => compare_refs(parts[a].reference, parts[b].reference) }
     for i in order {

@@ -211,3 +211,82 @@ test "extreme file geometry fails before DRC and export and MCP remains usable" 
         }
     }
 }
+
+test "MCP save_project refuses to overwrite externally modified disk file unless forced" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            files()?
+            let s = Live {}
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pcb"}"#)?
+            let tx = tool(mut m,mut s,"commit_transaction",r#"{"action":"begin"}"#)?
+            let _ = tool(mut m,mut s,"add_track",r#"{"net":"DATA","layer":"F.Cu","x":2,"y":4,"end_x":8,"end_y":4,"width":0.2}"#)?
+            let id = tx.get("id")?
+            let _ = tool(mut m,mut s,"commit_transaction","{\"action\":\"commit\",\"id\":$id}")?
+            // Simulate another process editing demo.kicad_pcb on disk.
+            let external = BOARD.replace("(thickness 1.6)","(thickness 1.8)")
+            std.sys.write_text("demo.kicad_pcb",external)?
+            let blocked = request_tool(mut m,mut s,"save_project","{}")?
+            assert blocked.get("result")?.get("isError")? == .Bool(true)
+            assert blocked.encode().contains("changed on disk")
+            assert std.sys.Fs.read_text("demo.kicad_pcb")?.contains("(thickness 1.8)")
+            // Explicit force overrides the guard and updates the fingerprint for future saves.
+            let forced = tool(mut m,mut s,"save_project",r#"{"force":true}"#)?
+            assert field(forced,"path") == "demo.kicad_pcb"
+            assert pcb.parse_pcb(std.sys.Fs.read_text("demo.kicad_pcb")?)?.segments.len() == 1
+            let again = tool(mut m,mut s,"save_project","{}")?
+            assert field(again,"path") == "demo.kicad_pcb"
+        }
+    }
+}
+
+test "MCP add_track/add_via warnings, query paging, net suffix matching, and fiducial CPL exclusion" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            files()?
+            let rich = BOARD.replace(
+                "(net 7 \"DATA\")",
+                "(net 7 \"/Main/DATA\")"
+            ).replace(
+                "(gr_rect (start 0 0) (end 10 8) (layer \"Edge.Cuts\") (uuid outline))",
+                "(gr_rect (start 0 0) (end 10 8) (layer \"Edge.Cuts\") (uuid outline)) (zone (net 0) (net_name \"\") (layers \"F.Cu\" \"B.Cu\") (name \"NO_VIA\") (keepout (tracks allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed)) (polygon (pts (xy 4 3) (xy 6 3) (xy 6 5) (xy 4 5)))) (footprint \"Fiducial:Fiducial_1mm_Mask2mm\" (layer \"F.Cu\") (at 9 9) (property \"Reference\" \"FID1\") (property \"Value\" \"Fiducial\"))"
+            )
+            std.sys.write_text("demo.kicad_pcb",rich)?
+            std.sys.write_text("demo.kicad_pro",r#"{"board":{"design_settings":{"rules":{"min_track_width":0.15}}}}"#)?
+            let s = Live {}
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pro"}"#)?
+            let tx = tool(mut m,mut s,"commit_transaction",r#"{"action":"begin"}"#)?
+            // Narrow track triggers project min_track_width warning.
+            let narrow = tool(mut m,mut s,"add_track",r#"{"net":"/Main/DATA","layer":"F.Cu","x":1,"y":1,"end_x":2,"end_y":1,"width":0.05}"#)?
+            assert narrow.get("warnings")?.len() == 1
+            assert narrow.encode().contains("below project minimum")
+            // Via inside keepout zone triggers keepout warning.
+            let bad_via = tool(mut m,mut s,"add_via",r#"{"net":"/Main/DATA","x":5,"y":4,"diameter":0.6,"drill":0.3}"#)?
+            assert bad_via.get("warnings")?.len() == 1
+            assert bad_via.encode().contains("NO_VIA")
+            // Add extra tracks to exercise pagination.
+            let _ = tool(mut m,mut s,"add_track",r#"{"net":"/Main/DATA","layer":"F.Cu","x":1,"y":2,"end_x":2,"end_y":2,"width":0.2}"#)?
+            let _ = tool(mut m,mut s,"add_track",r#"{"net":"/Main/DATA","layer":"F.Cu","x":1,"y":3,"end_x":2,"end_y":3,"width":0.2}"#)?
+            // Query with net suffix "DATA" matches "/Main/DATA" and paginates properly.
+            let page1 = tool(mut m,mut s,"query_items",r#"{"type":"track","net":"DATA","limit":2,"offset":0}"#)?
+            assert page1.get("items")?.len() == 2
+            assert page1.get("total")?.as_u64() == .Some(3)
+            assert page1.get("truncated")? == .Bool(true)
+            let page2 = tool(mut m,mut s,"query_items",r#"{"type":"track","net":"DATA","limit":2,"offset":2}"#)?
+            assert page2.get("items")?.len() == 1
+            assert page2.get("truncated")? == .Bool(false)
+            // Pad query includes copper boolean.
+            let pads = tool(mut m,mut s,"query_items",r#"{"type":"pad","net":"DATA"}"#)?
+            assert pads.get("items")?.len() > 0
+            assert pads.get("items")?.at(0)?.get("copper")? == .Bool(true)
+            let id = tx.get("id")?
+            let _ = tool(mut m,mut s,"commit_transaction","{\"action\":\"commit\",\"id\":$id}")?
+            let _ = tool(mut m,mut s,"save_project","{}")?
+            // JLCPCB CPL excludes Fiducial footprints.
+            let _ = execute(parse_args(["pcb","export","pos","demo.kicad_pcb","--format","jlcpcb","-o","cpl.csv"])?)?
+            let cpl = std.sys.Fs.read_text("cpl.csv")?
+            assert !cpl.contains("FID1")
+        }
+    }
+}

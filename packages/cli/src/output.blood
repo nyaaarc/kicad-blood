@@ -2,7 +2,7 @@ namespace kicad
 
 // SaveDocument is shared with IPC. MCP has no save-as argument. Only the board
 // is editable in mixed projects, so leave companion sheets untouched.
-fn save_document(s: Live, args: std.json.Value) -> std.json.Value needs { std.sys.Fs }
+fn save_document(mut s: Live, args: std.json.Value) -> std.json.Value needs { std.sys.Fs }
     fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError } {
     let path = s.board_path.clone()
     let text = if s.current is .Some(doc) {
@@ -12,7 +12,15 @@ fn save_document(s: Live, args: std.json.Value) -> std.json.Value needs { std.sy
         path = s.sheet_path.clone()
         sch.write(p.pages[0].schematic)
     } else { fail Problem { message: "No active document" } }
+    let force = (args.get("force") ?? .Null).as_bool() ?? false
+    if !force && !s.disk_fingerprint.is_empty() && (path == s.board_path || path == s.sheet_path) {
+        let on_disk: Option<str> = try std.sys.Fs.read_text(path)
+        if on_disk is .Some(existing) && fingerprint(existing) != s.disk_fingerprint {
+            fail Problem { message: "File changed on disk since opened; reopen or pass force:true to overwrite" }
+        }
+    }
     std.sys.Fs.write_atomic(path,text)?
+    if path == s.board_path || path == s.sheet_path { s.disk_fingerprint = fingerprint(text) }
     let result = std.json.object()
     result.push("saved",.Str(path.clone()))
     result.push("path",.Str(path))

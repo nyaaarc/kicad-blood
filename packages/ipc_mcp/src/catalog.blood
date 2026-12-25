@@ -13,11 +13,11 @@ priv fn tool(name: str, command: str, help: str, fields: Vec<str>) -> Tool {
 priv fn catalog() -> Vec<Tool> {
     [
         tool("open_project", "OpenProject", "Open a KiCad project or board by path.", ["path"]),
-        tool("save_project", "SaveDocument", "Atomically save the committed board or standalone schematic to its open path.", []),
+        tool("save_project", "SaveDocument", "Atomically save the committed board or standalone schematic to its open path.", ["force?"]),
         tool("board_summary", "BoardSummary", "Inspect the active board, net and item counts.", []),
         tool("schematic_summary", "SchematicSummary", "Inspect sheets, symbols and connections.", []),
         tool("query_items", "GetItems", "Find items matching all supplied filters. Coordinates are in mm.",
-            ["type?", "net?", "ref?", "layer?", "bbox?"]),
+            ["type?", "net?", "ref?", "layer?", "bbox?", "limit?", "offset?"]),
         tool("list_nets", "GetNets", "List nets in the active board.", []),
         tool("ratsnest", "Ratsnest", "Show unrouted connections for a net or the whole board.", ["net?"]),
         tool("place_footprint", "CreateItems", "Place a library footprint at an absolute position.",
@@ -35,7 +35,7 @@ priv fn catalog() -> Vec<Tool> {
         tool("run_erc", "RunErc", "Check schematic electrical rules.", ["severity?"]),
         tool("fill_zones", "RefillZones", "Refill all copper zones or the given UUIDs.", ["ids?"]),
         tool("autoroute", "Autoroute", "Route pending connections on specified copper layers.",
-            ["net?", "layers?", "width?", "clearance?"]),
+            ["net?", "layers?", "width?", "clearance?", "allow_partial?"]),
         tool("export_gerbers", "ExportGerbers", "Plot fabrication Gerber files to a directory.", ["output", "layers?"]),
         tool("export_drill", "ExportDrill", "Write Excellon drill files.", ["output"]),
         tool("export_ipc356", "ExportIpc356", "Write the IPC-D-356 electrical test netlist.", ["output"]),
@@ -74,6 +74,10 @@ priv fn property(k: str) -> std.json.Value {
             r#"{"type":"number","exclusiveMinimum":0,"maximum":1000,"description":"Distance in mm"}"#,
         "rotation" => r#"{"type":"number","description":"Rotation in degrees"}"#,
         "dpi" => r#"{"type":"integer","minimum":1,"description":"Dots per inch"}"#,
+        "limit" => r#"{"type":"integer","minimum":1,"description":"Maximum number of items to return"}"#,
+        "offset" => r#"{"type":"integer","minimum":0,"description":"Number of matching items to skip"}"#,
+        "force" => r#"{"type":"boolean","description":"Overwrite even if the file changed on disk since it was opened"}"#,
+        "allow_partial" => r#"{"type":"boolean","description":"Keep clean routed branches even if some nets remain unrouted"}"#,
         "bbox" => r#"{"type":"array","items":{"type":"number","minimum":-10000,"maximum":10000},"minItems":4,"maxItems":4,"description":"[minX,minY,maxX,maxY] in mm"}"#,
         "ids" | "layers" => r#"{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"uniqueItems":true}"#,
         "action" => r#"{"type":"string","enum":["begin","commit","rollback"]}"#,
@@ -132,7 +136,9 @@ priv fn valid_arg(k: str, v: std.json.Value) -> bool {
             let n = v.as_f64() ?? 0.0
             n > 0.0 && n <= 1000.0
         },
-        "dpi" => (v.as_u64() ?? 0) > 0,
+        "dpi" | "limit" => (v.as_u64() ?? 0) > 0,
+        "offset" => v.as_u64().is_some(),
+        "force" | "allow_partial" => v.as_bool().is_some(),
         "action" => {
             let a = v.as_str() ?? ""
             a == "begin" || a == "commit" || a == "rollback"

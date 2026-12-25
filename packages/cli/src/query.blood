@@ -50,8 +50,13 @@ fn copper_layers(b: pcb.Board) -> Vec<str> {
 
 fn matches(v: std.json.Value, args: std.json.Value, ids: Vec<str>, selected: bool) -> bool {
     if selected && !ids.contains(field(v,"id")) { return false }
-    for k in ["type","net","ref"] {
+    for k in ["type","ref"] {
         if args.get_view(k).is_some() && field(v,k) != field(args,k) { return false }
+    }
+    if args.get_view("net").is_some() {
+        let want = field(args,"net")
+        let got = field(v,"net")
+        if got != want && (want.contains("/") || !got.ends_with("/$want")) { return false }
     }
     let layer = field(args,"layer")
     if !layer.is_empty() && field(v,"layer") != layer {
@@ -91,6 +96,8 @@ fn query(b: pcb.Board, args: std.json.Value, ids: Vec<str>, selected: bool) -> s
                 let pad = item("pad",p.uuid,pcb.pad_world(f,p)?.at,"",net_name(b,p.net))
                 pad.push("ref",.Str(reference.clone()))
                 pad.push("number",.Str(p.number.clone()))
+                let has_cu = for l in p.layers { if l.ends_with(".Cu") { break true } } else { false }
+                pad.push("copper",.Bool(has_cu))
                 pad.push("layers",names(p.layers))
                 let val = pad.finish()
                 if matches(val,args,ids,selected) { items.push(move val) }
@@ -145,7 +152,27 @@ fn query(b: pcb.Board, args: std.json.Value, ids: Vec<str>, selected: bool) -> s
         let v = o.finish()
         if matches(v,args,ids,selected) { items.push(move v) }
     }
-    pair("items",.List { items })
+    let total = items.len()
+    let has_paging = args.get_view("limit").is_some() || args.get_view("offset").is_some()
+    let offset = (args.get("offset") ?? .Null).as_u64() ?? 0u64
+    let default_cap = if selected { total } else { 250u64 }
+    let cap = (args.get("limit") ?? .Null).as_u64() ?? default_cap
+    if !has_paging && total <= cap {
+        return pair("items",.List { items })
+    }
+    let page = std.buf.new<std.json.Value>()
+    let start = std.num.min(total, offset)
+    let rem = total - start
+    let take = std.num.min(rem, cap)
+    for idx in start..(start + take) {
+        page.push(items[idx].clone())
+    }
+    let o = std.json.object()
+    o.push("items",.List { items: page })
+    o.push("total",std.json.Value.from_u64(total))
+    o.push("offset",std.json.Value.from_u64(start))
+    o.push("truncated",.Bool(start + take < total))
+    o.finish()
 }
 
 fn ratsnest(b: pcb.Board, filter: str) -> std.json.Value fails { std.Overflow } {

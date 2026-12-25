@@ -164,7 +164,8 @@ fn board_report(b: pcb.Board, a: Args, severity: str) -> str needs { std.sys.Fs,
     if !sch_path.is_empty() {
         let loaded: Option<sch.Project> = try sch.load_project(sch_path)
         if loaded is .Some(project) {
-            let _: Option<()> = try check_schematic_parity(b, project, mut r)
+            let checked: Option<()> = try check_schematic_parity(b, project, mut r)
+            if checked.is_none() { r.parity_checked = false }
         }
     }
     if severity == "error" || severity == "warning" {

@@ -497,7 +497,6 @@ fn check_zone_necks(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTr
     let limit = r.min_connection - 5000
     let limit_f = limit.to_f64()
     let w_f = r.min_connection.to_f64()
-    let reach = r.min_connection * 4
     for i in 0..b.items.len() {
         let item: view Item = b.items[i]
         if item.kind != .Zone { continue }

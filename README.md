@@ -97,9 +97,9 @@ sexpr stats FILE
 bench BOARD
 
 pcb info BOARD
-pcb drc BOARD [--project PRO] [--dru DRU] [--format report|json] [-o FILE]
+pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schematic-parity] [--format report|json] [-o FILE]
 pcb fill-zones BOARD [--project PRO] [-o BOARD]
-pcb route BOARD [--project PRO] [-o BOARD]
+pcb route BOARD [--project PRO] [--net NAME] [--allow-partial] [-o BOARD]
 pcb import ses BOARD SESSION [-o BOARD]
 pcb export gerbers BOARD [--layers F.Cu,B.Cu,...] [-o DIR]
 pcb export drill BOARD [-o DIR]
@@ -107,12 +107,12 @@ pcb export ipc356 BOARD [-o FILE]
 pcb export dsn BOARD [-o FILE]
 pcb export step BOARD [--board-only] [-o FILE]
 pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
-pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [-o FILE]
-pcb export png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--width PX] [--height PX] [-o FILE]
+pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
+pcb export png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [--width PX] [--height PX] [-o FILE]
 pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
 
 sch info ROOT
-sch erc ROOT [--project PRO] [--format report|json] [-o FILE]
+sch erc ROOT [--project PRO] [--severity-all] [--format report|json] [-o FILE]
 sch annotate ROOT [-o ROOT]
 sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
 sch export netlist ROOT [--format kicad|xml] [-o FILE]

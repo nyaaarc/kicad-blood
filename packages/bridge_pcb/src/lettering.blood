@@ -1,6 +1,5 @@
 namespace bridge_pcb
 
-@derive(Copy)
 struct Label {
     t: pcb.Placement,
     height: i64,
