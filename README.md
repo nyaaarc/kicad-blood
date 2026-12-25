@@ -166,6 +166,14 @@ How much time went into repeated checks while building one board? The original G
 
 Other differences included [extra zone findings](https://github.com/nyaaarc/kicad-blood/issues/4), [missing footprint warnings](https://github.com/nyaaarc/kicad-blood/issues/7) and [lower severity for dangling labels](https://github.com/nyaaarc/kicad-blood/issues/8). [Export contents can differ](https://github.com/nyaaarc/kicad-blood/issues/10). The ratio measures runtime for those versions and inputs.
 
+#### Follow-up checks
+
+After [the connectivity fix](https://github.com/nyaaarc/kicad-blood/commit/eb708ba), both tools found **23 opens** on the altered board, including the same four item pairs. All 11 gap, tangency, overlap and saved-board controls agreed. All eight board fixtures agreed on open counts per net. Different tools can choose different endpoints to represent a break between disconnected groups.
+
+Of the seven extra Blood findings on saved boards, **five were false positives**. Four internal seams used to encode holes in filled polygons had been mistaken for narrow copper. One via touched a keepout boundary without crossing it. Both checks were corrected.
+
+The two remaining [clearance findings](https://github.com/nyaaarc/kicad-blood/issues/5) are measurable. The pad and trace edges are 0.149802 mm apart against a 0.150 mm rule. KiCad 9.0.7 accepts both. Blood still reports them. [Project-local footprint checks](https://github.com/nyaaarc/kicad-blood/commit/b357b82) also restored the four missing ERC warnings. Global libraries remain unverified. The table above retains the original timings.
+
 <details>
 <summary>View all nine operations and how the estimates were calculated</summary>
 
@@ -243,6 +251,7 @@ The [root executable](src/app.blood) supplies host capabilities to `kicad-cli`. 
 
 ## Limits
 
+- ERC and DRC can check project-local KiCad footprint libraries. Global libraries and inaccessible sources can produce verification warnings. DRC compares common pad and drawing geometry, with partial coverage of custom pads, internal layers and zones. Narrow contact checks cover straight traces against pads, vias and other straight traces. Reported chord widths can differ from KiCad's measurements.
 - The parser rejects non-uniform per-layer padstacks and chamfered pads. Plots draw knockout text as plain strokes.
 - Zone filling uses project netclass clearances. DRC checks custom `.kicad_dru` zone clearances that the filler does not apply.
 - [Input and output limits](ARCHITECTURE.md#input-and-output-boundaries) apply to large designs. The [interactive viewport](packages/gui/HOST.md) requires a host and does not enforce clearances during manual track placement.
