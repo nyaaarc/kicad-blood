@@ -1,0 +1,93 @@
+namespace kicad
+
+const WRL_SAMPLE: str = r#"#VRML V2.0 utf8
+Shape { appearance Appearance { material DEF PIN-01 Material {
+ diffuseColor 1 0.5 0 transparency .25 specularColor .2 .3 .1
+} } }
+DEF BODY Shape {
+ geometry IndexedFaceSet {
+  coordIndex [0,1,2,3,-1] # generated before coordinates
+  coord Coordinate { point [0 0 0, 1e0 0 0,1 1 0,0 1 0] }
+ }
+ appearance Appearance { material USE PIN-01 }
+}
+"#
+
+test "VRML StepUp materials, polygons, and repeated shapes in nested transforms" {
+    let source = WRL_SAMPLE.clone()
+    source.push(r#"Transform { children [ Group { children [ USE BODY ] } ]
+        translation 1 2 3 scale 2 1 1 rotation 0 0 1 1.5707963267948966 }"#)
+    let mesh = wrl_faces(source)?
+    assert mesh.len() == 4
+    assert mesh[0].color == 0xff8000bf && mesh[3].color == mesh[0].color
+    assert (mesh[0].metal-0.6).abs() < 1e-9
+    assert mesh[0].b.x == 2.54 && mesh[1].c.y == 2.54
+    assert (mesh[2].b.x-2.54).abs() < 1e-9 && (mesh[2].b.y-10.16).abs() < 1e-9
+    assert (mesh[2].b.z-7.62).abs() < 1e-9
+}
+
+test "VRML rejects malformed arrays, invalid numbers, out of bounds indices and recursive references" {
+    for source in ["Shape { ]", "DEF G Group { children [ USE G ] }", WRL_SAMPLE.replace("1e0","nan"),
+                   WRL_SAMPLE.replace("2,3,-1","2,4,-1"), WRL_SAMPLE.replace("0 1 0]","0 1]")] {
+        let faces: Option<Vec<bridge_pcb.RayFace>> = try wrl_faces(source)
+        assert faces.is_none()
+    }
+}
+
+test "VRML model placement applies KiCad clockwise rotation before footprint rotation and bottom flip" {
+    let f = pcb.parse_footprint(r#"(footprint "Demo" (layer "F.Cu") (at 10 20 90)
+        (model "body.wrl" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90)) (scale (xyz 2 3 4))))"#)?
+    let point = model_point(1.0,2.0,3.0)
+    let top = model_placement(f,f.models[0],1.2).apply(point)
+    assert (top.x-10.0).abs() < 1e-9 && (top.y-13.0).abs() < 1e-9 && top.z == 15.0
+    f.layer = "B.Cu"
+    let back = model_placement(f,f.models[0],1.2).apply(model_point(0.0,0.0,0.0))
+    assert (back.x-12.0).abs() < 1e-9 && (back.y-19.0).abs() < 1e-9 && back.z == -4.2
+}
+
+test "VRML model resolution loads project and library meshes once per placement, preserving layer and opacity" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("design/models")?
+            std.sys.Fs.make_dir_all("lib/SMD.3dshapes")?
+            std.sys.write_text("design/models/body.wrl",WRL_SAMPLE)?
+            std.sys.write_text("lib/SMD.3dshapes/pin.wrl","Shape { geometry Box { size 2 1 1 } }")?
+            let b = pcb.parse_pcb(r#"(kicad_pcb (general (thickness 1.2))
+                (footprint "A" (layer "F.Cu") (at 5 6)
+                    (model "${KIPRJMOD}/models/body.wrl" (opacity 0.5))
+                    (model "models/body.wrl" (hide yes))
+                    (model "${KICAD8_3DMODEL_DIR}/SMD.3dshapes/pin.wrl"))
+                (footprint "B" (layer "B.Cu") (at 7 8)
+                    (model "${KIPRJMOD}/models/body.wrl")
+                    (model "${KICAD9_3DMODEL_DIR}/SMD.3dshapes/pin.step")
+                    (model "models/body.wrl" (opacity 0))))"#)?
+            let args = parse_args(["pcb","render","design/test.kicad_pcb","--model-dir","lib"])?
+            let faces = load_models(b,args)?
+            assert faces.len() == 28
+            assert faces[0].color == 0xff800060 && faces[0].a.x == 5.0 && faces[0].a.y == 6.0
+            assert faces[14].color == 0xff8000bf && faces[14].a.x == 7.0 && faces[14].a.z == -1.2
+            let roots = model_roots(args)
+            assert model_candidates(roots,"../outside.wrl").is_empty()
+            assert model_candidates(roots,r#"${UNKNOWN}/body.wrl"#).is_empty()
+            assert model_candidates(roots,"//host/share/a.wrl").is_empty()
+            assert model_candidates(roots,"models/body.wrl").len() == 3
+        }
+    }
+}
+
+test "VRML versioned library variables prefer their own root with explicit override and legacy fallback" {
+    provide { std.sys.MemFs } {
+        let a = Args { action: "pcb render", input: "project/demo.kicad_pcb" }
+        a.render_flags.insert("KICAD9_3DMODEL_DIR","v9")
+        a.render_flags.insert("KICAD8_3DMODEL_DIR","v8")
+        a.render_flags.insert("KISYS3DMOD","legacy")
+        let roots = model_roots(a)
+        let path = r#"${KICAD8_3DMODEL_DIR}/A.wrl"#
+        assert model_candidates(roots,path)[0] == std.path.join("v8","A.wrl")
+        assert model_candidates(roots,"$(KICAD9_3DMODEL_DIR)/A.wrl")[0] == std.path.join("v9","A.wrl")
+        assert model_candidates(roots,r#"${KISYS3DMOD}/A.wrl"#)[0] == std.path.join("legacy","A.wrl")
+        assert model_candidates(roots,r#"${KICAD10_3DMODEL_DIR}/A.wrl"#)[0] == std.path.join("v9","A.wrl")
+        a.render_flags.insert("--model-dir","override")
+        assert model_candidates(model_roots(a),path)[0] == std.path.join("override","A.wrl")
+    }
+}

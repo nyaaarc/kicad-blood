@@ -1,0 +1,174 @@
+namespace bridge_sch
+
+@derive(Copy)
+pub struct SymbolPlot {
+    unit: i64
+    multi_unit_reference: bool
+    convert: i64 = 1
+    hidden_pins: bool = false
+    hidden_fields: bool = false
+    theme: svg.Theme = .SymbolEditor
+}
+
+fn unit_letters(unit: i64) -> str {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let n = unit
+    let suffix = ""
+    while n > 0 {
+        n -= 1
+        let i = (n % 26).to_u64()
+        suffix = "${letters[i..i+1]}$suffix"
+        n /= 26
+    }
+    move suffix
+}
+
+fn plot_text(mut scene: svg.Scene, layer: svg.Layer, at: svg.Point, angle: i64, value: str,
+             style: sch.PlotStyle) fails { svg.InvalidSize } {
+    let h = style.height
+    if value.is_empty() || h == 0 { return }
+    if h < 0 || !svg.valid_nm(h) || std.text.char_count(value).to_i64() > svg.MAX_NM * 7 / (6 * h) {
+        fail svg.InvalidSize {}
+    }
+    let lines = value.split("\n")
+    let block = h + (lines.len().to_i64() - 1) * h * 3 / 2
+    let dy = -(style.vertical + 1) * block / 2
+    let rotation = -(angle % 360).to_f64()
+    let (sn, cs) = std.f64.sin_cos(rotation * std.f64.PI / 180.0)
+    for line in lines {
+        let dx = -(style.horizontal + 1) * text_width(line, h) / 2
+        let x = at.x + (dx.to_f64() * cs - dy.to_f64() * sn).round().to_i64()
+        let y = at.y + (dx.to_f64() * sn + dy.to_f64() * cs).round().to_i64()
+        scene.text_styled(layer, svg.point(x, y), line, h, rotation, style.bold)
+        dy += h * 3 / 2
+    }
+}
+
+fn plot_graphic(mut scene: svg.Scene, g: sch.Graphic, t: geom.Transform)
+    fails { std.Overflow, svg.InvalidSize, std.Malformed, sexpr.SyntaxError } {
+    let style = sch.plot_style(g.extra)?
+    let pen = style.width
+    if !svg.valid_nm(pen) { fail svg.InvalidSize {} }
+    let fill: Option<svg.Layer> = match style.fill {
+        "background" => .Some(.Body), "outline" => .Some(.Symbol), _ => .None,
+    }
+    match g.kind {
+        "rectangle" | "text_box" => {
+            let a = g.start
+            let b = g.end
+            if g.at is .Some(at) && g.size is .Some(size) {
+                a = at.point
+                b = geom.Pt { x: a.x + size.x, y: a.y + size.y }
+            }
+            let center = svg.point((a.x + b.x) / 2, -(a.y + b.y) / 2)
+            let box = svg.BoxShape { center, width: (a.x - b.x).abs(), height: (a.y - b.y).abs() }
+            if fill is .Some(color) { scene.rect(color, box) }
+            if pen > 0 { scene.rect(.Symbol, svg.BoxShape { stroke: pen, ..box }) }
+            if g.kind == "text_box" { plot_text(mut scene, .Symbol, center, 0, g.text, style)? }
+        },
+        "text" => {
+            if g.at is .Some(at) && !style.hidden {
+                plot_text(mut scene, .Symbol, point(t.apply(at.point)?), at.angle, g.text, style)?
+            }
+        },
+        "circle" => {
+            let center = point(t.apply(g.center)?)
+            if fill is .Some(color) { scene.circle(color, center, g.radius, 0) }
+            if pen > 0 { scene.circle(.Symbol, center, g.radius, pen) }
+        },
+        "arc" => arc(mut scene, .Symbol, t.apply(g.start)?, t.apply(g.mid)?, t.apply(g.end)?, pen),
+        _ => graphic_path(mut scene, g, t, .Symbol, pen, fill)?,
+    }
+}
+
+fn pin_position(base: svg.Point, dx: i64, dy: i64, along: i64, across: i64) -> svg.Point {
+    svg.point(base.x + dx * along - dy * across, base.y + dy * along + dx * across)
+}
+
+fn pin_cross(mut scene: svg.Scene, p: svg.Point, r: i64) {
+    scene.line(.Pin, svg.point(p.x - r, p.y - r), svg.point(p.x + r, p.y + r), 152400)
+    scene.line(.Pin, svg.point(p.x - r, p.y + r), svg.point(p.x + r, p.y - r), 152400)
+}
+
+fn plot_pin(mut scene: svg.Scene, pin: sch.SymbolPin, def: sch.SymbolDef, t: geom.Transform)
+    fails { std.Malformed, sexpr.SyntaxError, std.Overflow, svg.InvalidSize } {
+    let angle = (pin.at.angle % 360 + 360) % 360
+    if angle % 90 != 0 || pin.length < 0 { fail std.Malformed { at: 0 } }
+    let tip = point(t.apply(pin.at.point)?)
+    let dx = match angle { 0 => 1i64, 180 => -1i64, _ => 0i64 }
+    let dy = match angle { 90 => -1i64, 270 => 1i64, _ => 0i64 }
+    let base = pin_position(tip, dx, dy, pin.length, 0)
+    let mid = pin_position(tip, dx, dy, pin.length / 2, 0)
+    let end = base
+    let pen = 152400i64
+    let sign = dx - dy
+    let outside = pin_position(base, dx, dy, -1270000, 0)
+    if pin.style == "inverted" || pin.style == "inverted_clock" {
+        scene.circle(.Pin, pin_position(base, dx, dy, -635000, 0), 635000, pen)
+        end = outside
+    }
+    if pin.style == "clock" || pin.style == "inverted_clock" || pin.style == "clock_low" || pin.style == "edge_clock_high" {
+        let vertex = if pin.style == "edge_clock_high" { outside } else { pin_position(base, dx, dy, 1270000, 0) }
+        if pin.style == "edge_clock_high" { end = outside }
+        scene.polyline(.Pin, [pin_position(base, dx, dy, 0, -635000),
+            vertex, pin_position(base, dx, dy, 0, 635000)], pen, false)
+    }
+    if pin.style == "input_low" || pin.style == "clock_low" {
+        scene.polyline(.Pin, [outside, pin_position(outside, dx, dy, 0, -sign * 1270000), base], pen, false)
+    } else if pin.style == "output_low" {
+        scene.line(.Pin, pin_position(base, dx, dy, 0, -sign * 1270000), outside, pen)
+    }
+    if tip != end { scene.line(.Pin, tip, end, pen) }
+    if pin.electrical_type == "no_connect" { pin_cross(mut scene, tip, 381000) }
+    if pin.style == "non_logic" { pin_cross(mut scene, base, 635000) }
+    let rotation = if dx == 0 { 90i64 } else { 0i64 }
+    let offset = def.pin_names_offset ?? 508000
+    if !def.pin_names_hidden && pin.name != "~" {
+        let style = sch.plot_style(pin.name_extra)?
+        let pos = pin_position(base, dx, dy, offset, 0)
+        style.horizontal = -sign
+        if offset == 0 {
+            style.horizontal = 0
+            style.vertical = 1
+            pos = pin_position(mid, dx, dy, 0, -sign * 254000)
+        }
+        plot_text(mut scene, .PinText, pos, rotation, pin.name, style)?
+    }
+    if !def.pin_numbers_hidden && pin.number != "~" {
+        let style = sch.plot_style(pin.number_extra)?
+        style.vertical = if offset == 0 { -1 } else { 1 }
+        let pos = pin_position(mid, dx, dy, 0, -style.vertical * sign * 254000)
+        plot_text(mut scene, .Pin, pos, rotation, pin.number, style)?
+    }
+}
+
+pub fn render_symbol_svg(def: sch.SymbolDef, fields: [sch.Property], plot: SymbolPlot) -> str
+    fails { std.Malformed, sexpr.SyntaxError, std.Overflow, svg.InvalidSize } {
+    let scene = svg.Scene {}
+    let t = geom.Transform { mirror_x: true }
+    for u in def.units {
+        if !active(u, plot.unit, plot.convert) { continue }
+        for g in u.graphics { plot_graphic(mut scene, g, t)? }
+        for pin in u.pins {
+            if !pin.hidden || plot.hidden_pins { plot_pin(mut scene, pin, def, t)? }
+        }
+    }
+    let reference = false
+    for f in fields {
+        if f.name == "Reference" { reference = true }
+        let style = sch.plot_style(f.extra)?
+        if (style.hidden && !plot.hidden_fields) || f.value == "~" { continue }
+        let at = f.at ?? sch.At {}
+        let value = f.value.clone()
+        if f.name == "Reference" {
+            value.push("?")
+            if plot.multi_unit_reference { value.push(unit_letters(plot.unit)) }
+        }
+        plot_text(mut scene, .Local, point(t.apply(at.point)?), at.angle, value, style)?
+    }
+    if !reference {
+        let value = if plot.multi_unit_reference { "?${unit_letters(plot.unit)}" } else { "?" }
+        plot_text(mut scene, .Local, svg.point(0, 0), 0, value, sch.PlotStyle {})?
+    }
+    svg.render_svg_checked(scene, svg.Options { theme: plot.theme })?
+}

@@ -1,0 +1,184 @@
+namespace bridge_sch
+
+struct Pdf {
+    body: Vec<u8> = []
+    offsets: Vec<u64> = []
+}
+
+fn Pdf.put(mut d: Pdf, text: str) {
+    d.body.push_bytes(std.bytes.of_str(text))
+}
+
+fn Pdf.reserve(mut d: Pdf) -> u64 {
+    d.offsets.push(0)
+    d.offsets.len()
+}
+
+fn Pdf.begin(mut d: Pdf, id: u64) {
+    d.offsets[id - 1] = d.body.len()
+    d.put("$id 0 obj\n")
+}
+
+fn Pdf.object(mut d: Pdf, id: u64, dictionary: str) {
+    d.begin(id)
+    d.put("<< $dictionary >>\nendobj\n")
+}
+
+fn Pdf.stream(mut d: Pdf, dictionary: str, data: [u8]) -> u64 {
+    let id = d.reserve()
+    d.begin(id)
+    d.put("<< $dictionary /Length ${data.len()} >>\nstream\n")
+    d.body.push_bytes(data)
+    d.put("\nendstream\nendobj\n")
+    id
+}
+
+fn Pdf.finish(mut d: Pdf, root: u64) {
+    let start = d.body.len()
+    let size = d.offsets.len() + 1
+    d.put("xref\n0 $size\n0000000000 65535 f \n")
+    let zeros = "0000000000"
+    for i in 0..d.offsets.len() {
+        let offset = "${d.offsets[i]}"
+        d.put("${zeros[offset.len()..10]}$offset 00000 n \n")
+    }
+    d.put("trailer\n<< /Size $size /Root $root 0 R >>\nstartxref\n$start\n%%EOF\n")
+}
+
+fn pdf_hex(c: u32, length: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for n in 0..length {
+        let i = ((c >> ((length - 1 - n) * 4).to_u32()) & 15).to_u64()
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+fn pdf_title(title: str) -> str {
+    let out = "feff"
+    for c in title.chars() {
+        if c < 65536 { out.push(pdf_hex(c, 4)) }
+        else {
+            out.push(pdf_hex(55296 + ((c - 65536) >> 10), 4))
+            out.push(pdf_hex(56320 + (c & 1023), 4))
+        }
+    }
+    out
+}
+
+fn Pdf.font(mut d: Pdf, weight: u64, cmap: u64) -> u64 {
+    let procs = ""
+    let encoding = ""
+    let widths = ""
+    for i in 32u64..130 {
+        let code = match i { 127 => 937u32, 128 => 181u32, 129 => 176u32, _ => i.to_u32() }
+        let path = "600 0 d0 $weight w 1 J 1 j\n"
+        for s in svg.glyph_strokes(code) {
+            let x = (s.ax * 100.0).round().to_i64()
+            let y = (700.0 - s.ay * 100.0).round().to_i64()
+            let u = (s.bx * 100.0).round().to_i64()
+            let v = (700.0 - s.by * 100.0).round().to_i64()
+            path.push("$x $y m $u $v l S\n")
+        }
+        let obj = d.stream("", std.bytes.of_str(path))
+        procs.push("/g$i $obj 0 R ")
+        encoding.push("/g$i ")
+        widths.push("600 ")
+    }
+    let id = d.reserve()
+    d.object(id, "/Type /Font /Subtype /Type3 /FontBBox [-100 -200 600 800] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << $procs >> /Encoding << /Type /Encoding /Differences [32 $encoding] >> /FirstChar 32 /LastChar 129 /Widths [$widths] /Resources << >> /ToUnicode $cmap 0 R")
+    id
+}
+
+fn page_number(p: sch.Project, index: u64) -> str {
+    let page = p.pages[index]
+    if page.parent is .Some(i) {
+        let parent = p.pages[i]
+        for block in parent.schematic.sheets {
+            if "${parent.path}/${block.uuid}" != page.path { continue }
+            for inst in block.instances {
+                if inst.path == parent.path && !inst.page.is_empty() { return inst.page.clone() }
+            }
+        }
+    } else {
+        for inst in page.schematic.sheet_instances {
+            if inst.path == "/" && !inst.page.is_empty() { return inst.page.clone() }
+        }
+    }
+    "${index + 1}"
+}
+
+fn pdf_page_title(page: sch.Page) -> str {
+    if page.schematic.title_block is .Some(block) {
+        if !block.title.is_empty() { return block.title.clone() }
+    }
+    if !page.name_path.is_empty() && page.name_path != "/" { return page.name_path.clone() }
+    std.path.file_name(page.file) ?? page.file.clone()
+}
+
+fn pdf_number(value: f64) -> str {
+    geom.format_mm((value * 1000000.0).round().to_i64())
+}
+
+pub fn export_pdf(p: sch.Project) -> Vec<u8> fails { sch.ResolveError, std.Overflow } {
+    let count = p.pages.len()
+    if count == 0 { fail sch.ResolveError { path: "", message: "Empty schematic hierarchy" } }
+    let d = Pdf {}
+    d.put("%PDF-1.7\n%âãÏÓ\n")
+    let root = d.reserve()
+    let pages = d.reserve()
+    let outlines = d.reserve()
+    let unicode = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /KiCad-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <ff>\nendcodespacerange\n1 beginbfrange\n<20> <7e> <0020>\nendbfrange\n3 beginbfchar\n<7f> <03a9>\n<80> <00b5>\n<81> <00b0>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend end\n"
+    let cmap = d.stream("", std.bytes.of_str(unicode))
+    let regular = d.font(82, cmap)
+    let bold = d.font(112, cmap)
+    let order: Vec<u64> = []
+    let numbers: Vec<str> = []
+    let marks: Vec<u64> = []
+    for i in 0..count {
+        order.push(i)
+        numbers.push(page_number(p, i))
+        marks.push(d.reserve())
+    }
+    order.sort_by { a, b => bom.compare_refs(numbers[a], numbers[b]) }
+    let kids = ""
+    for i in 0..count {
+        let index = order[i]
+        let page = p.pages[index]
+        let title = pdf_page_title(page)
+        let number = numbers[index]
+        let sheet = page.schematic
+        let .Some((w, h)) = paper_size(sheet.paper, sheet.paper_extra) else {
+            fail sch.ResolveError { path: page.file.clone(), message: "Unsupported paper size '${sheet.paper}'" }
+        }
+        let width = pdf_number(w.to_f64() * 72.0 / 25400000.0)
+        let height = pdf_number(h.to_f64() * 72.0 / 25400000.0)
+        let scene = to_svg_scene(sheet, RenderOptions { path: page.path.clone() })?
+        let needs_title = if sheet.title_block is .Some(block) { block.title.is_empty() } else { true }
+        if needs_title {
+            let x = w - 7500000 - std.num.min(110000000, (w - 20000000) / 2)
+            scene.text_styled(.Border, svg.point(x, h - 33000000), title, title_height(title), 0.0, true)
+        }
+        scene.text(.Border, svg.point(w - 32000000, h - 23800000), "$number/$count", 2000000, 0.0)
+        let _ = scene.checked_view_box(svg.Options {}) ?? fail sch.ResolveError { path: page.file.clone(), message: "Invalid PDF geometry" }
+        let content = "q 2.834645669 0 0 -2.834645669 0 $height cm 1 J 1 j\n"
+        let images = d.images(mut content, page)?
+        pdf_draw(mut content, scene)
+        content.push("Q\n")
+        let data = std.compress.deflate.deflate_zlib_level(std.bytes.of_str(content), 1)
+        let stream = d.stream("/Filter /FlateDecode", data)
+        let id = d.reserve()
+        d.object(id, "/Type /Page /Parent $pages 0 R /MediaBox [0 0 $width $height] /Resources << /Font << /F1 $regular 0 R /F2 $bold 0 R >> /XObject << $images >> >> /Contents $stream 0 R")
+        kids.push("$id 0 R ")
+        let links = ""
+        if i > 0 { links.push("/Prev ${marks[i - 1]} 0 R ") }
+        if i + 1 < count { links.push("/Next ${marks[i + 1]} 0 R") }
+        d.object(marks[i], "/Title <${pdf_title(title)}> /Parent $outlines 0 R /Dest [$id 0 R /Fit] $links")
+    }
+    d.object(pages, "/Type /Pages /Kids [$kids] /Count $count")
+    d.object(outlines, "/Type /Outlines /First ${marks[0]} 0 R /Last ${marks[count - 1]} 0 R /Count $count")
+    d.object(root, "/Type /Catalog /Pages $pages 0 R /Outlines $outlines 0 R")
+    d.finish(root)
+    move d.body
+}

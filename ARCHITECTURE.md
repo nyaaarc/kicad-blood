@@ -84,11 +84,13 @@ flowchart TB
 | 3 | [bom](packages/bom) | Group parts, export placements and netlists, and package files in ZIP archives. |
 | 3 | [ipc_mcp](packages/ipc_mcp) | Define MCP tools, handle KiCad IPC and MCP framing and validate commands and transactions. |
 | 3 | [gui](packages/gui) | Manage the viewport, hit testing, tools, edit history and indexed triangle buffers. |
-| 4 | [bridge_pcb](packages/bridge_pcb) | Adapt board and project data for checks, routing, zone fills, fabrication and display. |
-| 4 | [bridge_sch](packages/bridge_sch) | Adapt schematic and project data for ERC, parts lists, simulation and display. |
+| 4 | [bridge_pcb](packages/bridge_pcb) | Adapt board and project data for checks, routing, zone fills, fabrication, mirrored plots and raytracing. |
+| 4 | [bridge_sch](packages/bridge_sch) | Adapt schematic and project data for ERC, parts lists, simulation, symbol plots and multi-page PDF output. |
 | 4 | [cli](packages/cli) | Dispatch commands, connect live IPC and MCP sessions to designs, and manage file I/O, diagnostics and exit status. |
 
 ## Command and protocol flow
+
+For `pcb render`, the CLI resolves model paths, reads VRML meshes and tessellates supported STEP faces. The PCB bridge builds the scene, uses board textures from `svg` and traces camera rays. The separate `step` package writes mechanical exports.
 
 The [root entrypoint](src/app.blood) supplies `std.sys.Host` and passes
 `std.os.args()` to `kicad.run`. The CLI declares direct dependencies on the

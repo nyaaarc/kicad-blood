@@ -1,0 +1,210 @@
+namespace bridge_sch
+
+fn decode_image_data(text: str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = []
+    let bits = 0u32
+    let pending = 0u32
+    let padding = 0u32
+    for c in std.bytes.of_str(text) {
+        if c == 10 || c == 13 || c == 32 || c == 9 { continue }
+        if c == 61 {
+            padding += 1
+            if padding > 2 { return .None }
+            continue
+        }
+        if padding != 0 { return .None }
+        let value = if c >= 65 && c <= 90 { c - 65 }
+            else if c >= 97 && c <= 122 { c - 71 }
+            else if c >= 48 && c <= 57 { c + 4 }
+            else if c == 43 { 62u8 } else if c == 47 { 63u8 } else { return .None }
+        pending = (pending << 6) | value.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            bytes.push((pending >> bits).to_u8())
+            pending &= (1u32 << bits) - 1
+        }
+    }
+    if bits != padding * 2 || pending != 0 { return .None }
+    .Some(move bytes)
+}
+
+struct PdfImage {
+    width: u64
+    height: u64
+    dpi: f64 = 300.0
+    jpeg_space: str = ""
+    rgb: Vec<u8> = []
+    alpha: Vec<u8> = []
+}
+
+fn png_u32(bytes: [u8], pos: u64) -> u32 {
+    let v = 0u32
+    for i in 0u64..4 { v = (v << 8) | bytes[pos + i].to_u32() }
+    v
+}
+
+fn png_predict(filter: u8, a: i64, b: i64, c: i64) -> i64 {
+    if filter == 0 { return 0 }
+    if filter == 1 { return a }
+    if filter == 2 { return b }
+    if filter == 3 { return (a + b) / 2 }
+    let pa = (b - c).abs()
+    let pb = (a - c).abs()
+    let pc = (a + b - 2 * c).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+fn decode_png(bytes: [u8]) -> Option<PdfImage> {
+    if bytes.len() < 45 || png_u32(bytes, 0) != 2303741511 || png_u32(bytes, 4) != 218765834 ||
+        png_u32(bytes, 8) != 13 || png_u32(bytes, 12) != 1229472850 { return .None }
+    let w = png_u32(bytes, 16).to_u64()
+    let h = png_u32(bytes, 20).to_u64()
+    if w == 0 || h == 0 || w > 16777216 / h || bytes[24] != 8 || bytes[26] != 0 ||
+        bytes[27] != 0 || bytes[28] != 0 { return .None }
+    let color = bytes[25]
+    let channels = match color { 0 | 3 => 1u64, 2 => 3u64, 4 => 2u64, 6 => 4u64, _ => return .None }
+    let palette: Vec<u8> = []
+    let transparency: Vec<u8> = []
+    let data: Vec<u8> = []
+    let pos = 8u64
+    let dpi = 300.0f64
+    let ended = false
+    while pos + 12 <= bytes.len() {
+        let start = pos + 8
+        let end = start + png_u32(bytes, pos).to_u64()
+        if end + 4 > bytes.len() || std.hash.crc32(bytes[pos + 4..end]) != png_u32(bytes, end) { return .None }
+        let tag = bytes[pos + 4..start]
+        if tag == std.bytes.of_str("IDAT") { data.push_bytes(bytes[start..end]) }
+        else if tag == std.bytes.of_str("PLTE") { palette.push_bytes(bytes[start..end]) }
+        else if tag == std.bytes.of_str("tRNS") { transparency.push_bytes(bytes[start..end]) }
+        else if tag == std.bytes.of_str("pHYs") && end == start + 9 && bytes[start + 8] == 1 {
+            let density = (png_u32(bytes, start).to_f64() * 0.0254).round()
+            if density > 0.0 { dpi = density }
+        }
+        else if tag == std.bytes.of_str("IEND") {
+            ended = end == start && end + 4 == bytes.len()
+            break
+        }
+        pos = end + 4
+    }
+    if !ended { return .None }
+    let stride = 1 + channels * w
+    let size = stride * h
+    let raw = std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: size }) ?? return .None
+    if raw.len() != size { return .None }
+    let image = PdfImage { width: w, height: h, dpi }
+    for y in 0..h {
+        let filter = raw[y * stride]
+        if filter > 4 { return .None }
+        for x in 0..stride - 1 {
+            let j = y * stride + 1 + x
+            let a = if x >= channels { raw[j - channels].to_i64() } else { 0i64 }
+            let b = if y > 0 { raw[j - stride].to_i64() } else { 0i64 }
+            let c = if x >= channels && y > 0 { raw[j - stride - channels].to_i64() } else { 0i64 }
+            raw[j] = ((raw[j].to_i64() + png_predict(filter, a, b, c)) & 255).to_u8()
+        }
+        for x in 0..w {
+            let j = y * stride + 1 + channels * x
+            if color == 3 {
+                let index = raw[j].to_u64()
+                if index * 3 + 3 > palette.len() { return .None }
+                image.rgb.push_bytes(palette.view_of()[index * 3..index * 3 + 3])
+                if !transparency.is_empty() {
+                    image.alpha.push(if index < transparency.len() { transparency[index] } else { 255u8 })
+                }
+            } else {
+                if color == 0 || color == 4 {
+                    image.rgb.push(raw[j])
+                    image.rgb.push(raw[j])
+                    image.rgb.push(raw[j])
+                } else { image.rgb.push_bytes(raw.view_of()[j..j + 3]) }
+                if color == 4 || color == 6 { image.alpha.push(raw[j + channels - 1]) }
+                else if !transparency.is_empty() {
+                    if transparency.len() != channels * 2 { return .None }
+                    let transparent = true
+                    for k in 0..channels {
+                        if transparency[k * 2] != 0 || transparency[k * 2 + 1] != raw[j + k] { transparent = false }
+                    }
+                    image.alpha.push(if transparent { 0u8 } else { 255u8 })
+                }
+            }
+        }
+    }
+    .Some(move image)
+}
+
+fn jpeg_word(bytes: [u8], pos: u64) -> u64 {
+    bytes[pos].to_u64() * 256 + bytes[pos + 1].to_u64()
+}
+
+fn pdf_image(bytes: [u8]) -> Option<PdfImage> {
+    if bytes.len() < 4 || jpeg_word(bytes, 0) != 65496 { return decode_png(bytes) }
+    if jpeg_word(bytes, bytes.len() - 2) != 65497 { return .None }
+    let image = PdfImage { width: 0, height: 0 }
+    let pos = 2u64
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 255 { return .None }
+        let marker = bytes[pos + 1]
+        if marker == 255 { pos += 1; continue }
+        let size = jpeg_word(bytes, pos + 2)
+        let start = pos + 4
+        let end = pos + 2 + size
+        if size < 2 || end > bytes.len() { return .None }
+        if marker == 224 && size >= 16 && bytes[start..start + 5] == std.bytes.of_str("JFIF\u{0}") {
+            let units = bytes[start + 7]
+            let density = jpeg_word(bytes, start + 8).to_f64()
+            if density > 0.0 {
+                if units == 1 { image.dpi = density }
+                if units == 2 { image.dpi = (density * 2.54).round() }
+            }
+        } else if marker == 192 || marker == 193 || marker == 194 {
+            if size < 8 || bytes[start] != 8 { return .None }
+            image.height = jpeg_word(bytes, start + 1)
+            image.width = jpeg_word(bytes, start + 3)
+            let channels = bytes[start + 5]
+            if size != 8 + 3 * channels.to_u64() { return .None }
+            image.jpeg_space = match channels { 1 => "DeviceGray", 3 => "DeviceRGB", _ => return .None }
+        } else if marker == 218 {
+            if image.height == 0 || image.width == 0 || image.width * image.height > 16777216 || size < 8 || end + 2 >= bytes.len() { return .None }
+            return .Some(move image)
+        }
+        pos = end
+    }
+    .None
+}
+
+fn Pdf.images(mut d: Pdf, mut content: str, page: sch.Page) -> str fails { sch.ResolveError } {
+    let images = sch.embedded_images(page.schematic) ?? fail sch.ResolveError { path: page.file.clone(), message: "Invalid embedded image" }
+    let objects = ""
+    for image in images {
+        let .Some(data) = decode_image_data(image.data) else {
+            fail sch.ResolveError { path: page.file.clone(), message: "Invalid image base64" }
+        }
+        let .Some(bitmap) = pdf_image(data) else {
+            fail sch.ResolveError { path: page.file.clone(), message: "Invalid or unsupported embedded image (expected non-interlaced 8-bit PNG or grayscale/RGB JPEG up to 16 megapixels)" }
+        }
+        let dict = "/Type /XObject /Subtype /Image /Width ${bitmap.width} /Height ${bitmap.height} /BitsPerComponent 8"
+        let mask = ""
+        if !bitmap.alpha.is_empty() {
+            let alpha = d.stream("$dict /Filter /FlateDecode /ColorSpace /DeviceGray", std.compress.deflate.deflate_zlib_level(bitmap.alpha, 1))
+            mask = "/SMask $alpha 0 R"
+        }
+        let id = if bitmap.jpeg_space.is_empty() {
+            d.stream("$dict /Filter /FlateDecode /ColorSpace /DeviceRGB $mask", std.compress.deflate.deflate_zlib_level(bitmap.rgb, 1))
+        } else {
+            d.stream("$dict /Filter /DCTDecode /ColorSpace /${bitmap.jpeg_space}", data)
+        }
+        objects.push("/I$id $id 0 R ")
+        let pixel = image.scale.to_f64() * 25.4 / bitmap.dpi
+        let w = bitmap.width.to_f64() * pixel
+        let h = bitmap.height.to_f64() * pixel
+        if w > 5000000000.0 || h > 5000000000.0 || image.at.x < -5000000000 || image.at.x > 5000000000 ||
+            image.at.y < -5000000000 || image.at.y > 5000000000 {
+            fail sch.ResolveError { path: page.file.clone(), message: "Image outside PDF coordinate range" }
+        }
+        let corner = pdf_xy(image.at.x.to_f64() - w / 2.0, image.at.y.to_f64() + h / 2.0)
+        content.push("q ${geom.format_mm(w.round().to_i64())} 0 0 -${geom.format_mm(h.round().to_i64())} $corner cm /I$id Do Q\n")
+    }
+    objects
+}

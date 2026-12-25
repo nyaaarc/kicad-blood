@@ -1,0 +1,82 @@
+namespace bridge_pcb
+
+test "raytrace resolves model depth, side, mask, drill and cutout at the requested resolution" {
+    let b = fixture()?
+    let via = b.footprints[0].pads[0].clone()
+    via.kind = .ThruHole
+    via.size = pt(1600000,1600000)
+    via.layers = ["*.Cu","*.Mask"]
+    via.drill = .Some(pcb.Drill { size: pt(1000000,1000000) })
+    b.footprints[0].pads[0] = move via
+    b.graphics.push(pcb.Graphic { kind:.Rect,layer:"Edge.Cuts",start:pt(7300000,3300000),end:pt(8700000,4700000) })
+    let red = RayFace { a:xyz(4.0,3.0,1.0),b:xyz(6.0,3.0,1.0),c:xyz(5.0,5.0,1.0),color:0xf00808ff }
+    let camera = RayCamera { width:120,height:100 }
+    provide { std.tasks.PoolTasks } {
+        let top = raytrace(b,[red.clone()],camera)?
+        assert top.width == 120 && top.height == 100
+        assert top.pixel(0,0) == 0 && top.pixel(31,50) == 0 && top.pixel(89,50) == 0
+        assert top.pixel(60,50)>>24 > 180 && (top.pixel(60,50)&255) == 255
+        assert top.pixel(37,50)>>24 > 180
+        camera.side = .Bottom
+        let bottom = raytrace(b,[red.clone()],camera)?
+        assert bottom.pixel(60,50)>>24 < 100
+        assert bottom.pixel(89,50) == 0 && bottom.pixel(31,50) == 0
+        camera.side = .Front
+        let front = raytrace(b,[red],camera)?
+        assert front.pixel(60,50) != 0 && front.pixel(60,38) == 0
+    }
+}
+
+test "raytrace high quality samples perspective edges and accepts opaque backgrounds" {
+    let b = fixture()?
+    let camera = RayCamera { width:96,height:64,high:true,perspective:true,rotate:xyz(-45.0,0.0,20.0) }
+    provide { std.tasks.PoolTasks } {
+        let frame = raytrace(b,[],camera)?
+        let partial = 0u64
+        for pixel in frame.pixels {
+            let alpha = pixel&255
+            if alpha > 0 && alpha < 255 { partial += 1 }
+        }
+        assert partial > 12
+        camera.transparent = false
+        let solid = raytrace(b,[],camera)?
+        for pixel in solid.pixels { assert (pixel&255) == 255 }
+    }
+}
+
+test "raytrace acceleration chooses the nearest intersection independent of triangle order" {
+    let faces = Vec.new<RayFace>()
+    for i in 0..32 {
+        let z = (i*13%32).to_f64()
+        faces.push(RayFace { a:xyz(-1.0,-1.0,z),b:xyz(1.0,-1.0,z),c:xyz(0.0,1.0,z),color:0xf00000ff })
+    }
+    let nodes = Vec.new<RayNode>()
+    ray_tree(mut nodes,mut faces,0,32,0)
+    let hit = RayHit {}
+    ray_faces(nodes,faces,xyz(0.0,0.0,50.0),xyz(0.0,0.0,-1.0),mut hit,false)
+    assert hit.depth == 19.0 && hit.normal.z == 1.0
+}
+
+test "raytrace composites model alpha and reads stackup colors" {
+    let b = fixture()?
+    b.setup.stackup.layers = [pcb.StackLayer { name:"F.Mask", color:"#1010FF" }]
+    let camera = RayCamera { width:96,height:80 }
+    let glass = RayFace { a:xyz(4.0,3.0,1.0),b:xyz(6.0,3.0,1.0),c:xyz(5.0,5.0,1.0),color:0xff010180 }
+    provide { std.tasks.PoolTasks } {
+        let frame = raytrace(b,[glass],camera)?
+        let mixed = frame.pixel(48,40)
+        assert (mixed>>24) > 80 && ((mixed>>8)&255) > 70 && (mixed&255) == 255
+        assert (frame.pixel(48,30)>>24) < 64 && ((frame.pixel(48,30)>>8)&255) > 180
+    }
+}
+
+test "raytrace camera applies KiCad viewport pan independently of centimeter pivot" {
+    let b = fixture()?
+    let o = RayCamera { width:400,height:260,pan:xyz(1.0,1.0,1.0),pivot:xyz(0.5,-0.3,0.1) }
+    let scene = ray_scene(b,[],o)?
+    let v = camera(scene,o)
+    let shift = v.center.minus(scene.center)
+    assert (shift.x-4.21875).abs() < 1.0e-6 && (shift.y-3.78125).abs() < 1.0e-6
+    assert (shift.z-0.21875).abs() < 1.0e-6
+    assert (scene.span/12.8/v.scale-19.62).abs() < 0.1
+}

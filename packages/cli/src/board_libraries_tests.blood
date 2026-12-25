@@ -13,7 +13,7 @@ const LIB_BOARD: str = r#"(kicad_pcb (version 20241229)
     (net 7 DATA)
     (footprint Demo:Part (layer F.Cu) (uuid a) (at 10 11 90) (attr smd dnp)
         (property Reference R1) (property Value 10k)
-        (pad 1 smd rect (at 0.5 1 120) (size 1 1.2) (layers F.Cu F.Mask) (net 7 DATA) (uuid p1))
+        (pad 1 smd rect (at 0.5 1 120) (size 1 1.2) (layers F.Cu F.Mask F.Paste) (net 7 DATA) (uuid p1))
         (fp_line (start 1 2) (end -1 2) (width 0.2) (layer F.SilkS) (uuid g1)))
     (footprint Demo:Part (layer B.Cu) (uuid b) (at 20 21 90) (attr smd)
         (property Reference R2)
@@ -73,5 +73,84 @@ test "board library DRC distinguishes absent, disabled and unsafe libraries" {
         assert execute(args)?.contains("Cannot verify")
         std.sys.write_text("project/demo.kicad_pcb",LIB_BOARD.replace("Demo:Part","Part"))?
         assert !execute(args)?.contains("lib_footprint")
+    }
+}
+
+test "board library inspection shows both geometries, stale content and failed lookups" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("files")?
+        std.sys.Fs.make_dir_all("project/libs/Demo.pretty")?
+        let path = "files/demo.kicad_pcb"
+        std.sys.write_text(path,LIB_BOARD)?
+        let args = parse_args(["pcb","inspect-footprint",path.clone(),"--ref","R1","--project","project/demo.kicad_pro"])?
+        assert field(std.json.Value.parse(execute(args)?)?,"status") == "missing_library"
+        std.sys.write_text("project/fp-lib-table",LIB_TABLE)?
+        let missing = std.json.Value.parse(execute(args)?)?
+        assert field(missing,"status") == "missing_footprint"
+        assert missing.get("library")?.is_null() && missing.get("matches")?.is_null()
+        let placed = missing.get("placed")?
+        assert placed.get("pad_count")?.as_u64() == .Some(1)
+        assert placed.get("drawing_count")?.as_u64() == .Some(1)
+        let pad = placed.get("pads")?.at(0)?
+        assert field(pad,"shape") == "rect"
+        assert pad.get("at")?.get("x")?.as_f64() == .Some(0.5)
+        assert pad.get("world_at")?.get("x")?.as_f64() == .Some(11.0)
+        assert pad.get("world_at")?.get("y")?.as_f64() == .Some(10.5)
+        assert pad.get("rotation")?.as_f64() == .Some(30.0)
+        assert field(placed.get("drawings")?.at(0)?,"layer") == "F.SilkS"
+        let member = "project/libs/Demo.pretty/Part.kicad_mod"
+        std.sys.write_text(member,LIB_PART)?
+        let same = std.json.Value.parse(execute(args)?)?
+        assert field(same,"status") == "match" && same.get("matches")? == .Bool(true)
+        std.sys.write_text(member,LIB_PART.replace("end 1 2","end 1 3"))?
+        let stale = std.json.Value.parse(execute(args)?)?
+        assert field(stale,"status") == "mismatch" && stale.get("matches")? == .Bool(false)
+        assert stale.get("library")?.get("drawings")?.at(0)?.get("end")?.get("y")?.as_f64() == .Some(3.0)
+        std.sys.write_text(member,"(broken")?
+        assert field(std.json.Value.parse(execute(args)?)?,"status") == "unreadable"
+        std.sys.write_text(path,LIB_BOARD.replace("Demo:Part","Part"))?
+        assert field(std.json.Value.parse(execute(args)?)?,"status") == "unlinked"
+        std.sys.write_text(path,LIB_BOARD.replace("R2","R1"))?
+        let duplicate: Option<str> = try execute(args)
+        assert duplicate.is_none()
+        args.reference = "R3"
+        let absent: Option<str> = try execute(args)
+        assert absent.is_none()
+    }
+}
+
+test "board library DRC and inspection prefer project entries over global configuration" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.Fs.make_dir_all("/global/Demo.pretty")?
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.write_text("/config/kicad_common.json",r#"{"environment":{"vars":{"MY_LIBS":"/global"}}}"#)?
+        let config = LibraryConfig { table: "/config/fp-lib-table", vars: common_library_vars("/config") }
+        let member = "/global/Demo.pretty/Part.kicad_mod"
+        let path = "/project/demo.kicad_pcb"
+        std.sys.write_text(path,LIB_BOARD)?
+        std.sys.write_text(member,LIB_PART)?
+        let args = Args { action: "pcb inspect-footprint", input: path.clone(), reference: "R2", library_config: config.clone() }
+        let drc_args = Args { action: "pcb drc", input: path.clone(), library_config: config.clone() }
+        for uri in [r#"${MY_LIBS}"#,"/global"] {
+            std.sys.write_text(config.table,LIB_TABLE.replace(r#"${KIPRJMOD}/libs"#,uri))?
+            assert field(std.json.Value.parse(execute(args)?)?,"status") == "match"
+            assert !execute(drc_args)?.contains("lib_footprint")
+        }
+        std.sys.write_text(member,LIB_PART.replace("F.Paste","B.Paste"))?
+        assert execute(drc_args)?.contains("lib_footprint_mismatch")
+        std.sys.write_text("/project/fp-lib-table",LIB_TABLE.replace("(type KiCad)","(type KiCad) (disabled)"))?
+        assert field(std.json.Value.parse(execute(args)?)?,"status") == "disabled"
+        assert execute(drc_args)?.contains("not enabled")
+        std.sys.Fs.symlink("/global","/project/linked")?
+        for uri in ["../global","/global","linked",r#"${MY_LIBS}"#,r#"${KICAD9_FOOTPRINT_DIR}/../global"#] {
+            args.library_config.vars.insert("KICAD9_FOOTPRINT_DIR","/global")
+            std.sys.write_text("/project/fp-lib-table",LIB_TABLE.replace(r#"${KIPRJMOD}/libs"#,uri))?
+            assert field(std.json.Value.parse(execute(args)?)?,"status") == "unavailable"
+        }
+        std.sys.write_text("/project/fp-lib-table",LIB_TABLE.replace(r#"${KIPRJMOD}/libs"#,r#"${KICAD9_FOOTPRINT_DIR}"#))?
+        assert field(std.json.Value.parse(execute(args)?)?,"status") == "mismatch"
+        std.sys.write_text(path,LIB_BOARD.replace("Demo:Part","Demo:../Part"))?
+        assert field(std.json.Value.parse(execute(args)?)?,"status") == "unavailable"
     }
 }

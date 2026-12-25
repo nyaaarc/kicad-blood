@@ -1,0 +1,84 @@
+namespace bridge_sch
+
+fn pdf_find(bytes: [u8], text: str, start: u64) -> u64 {
+    let needle = std.bytes.of_str(text)
+    let i = start
+    while i + needle.len() <= bytes.len() {
+        if bytes[i] == needle[0] && bytes[i..i + needle.len()] == needle { return i }
+        i += 1
+    }
+    bytes.len()
+}
+
+test "PDF follows numeric instance order and emits searchable vector pages" {
+    let root = sch.parse(r#"(kicad_sch (uuid r) (paper "A4" portrait)
+      (sheet_instances (path "/" (page "1")))
+      (sheet (uuid a) (at 10 10) (size 10 10) (instances (project P (path "/r" (page "10")))))
+      (sheet (uuid b) (at 30 30) (size 10 10) (instances (project P (path "/r" (page "2"))))))"#)?
+    let project = single(move root)
+    let child = sch.parse(r#"(kicad_sch (uuid c) (paper "User" 400 300)
+      (wire (pts (xy 11 12) (xy 21 12)))
+      (lib_symbols (symbol Device:X (symbol X_1_1 (circle (center 0 0) (radius 1)))))
+      (symbol (lib_id Device:X) (at 20 20 270) (unit 1) (uuid s)
+        (property "Reference" "X?" (at 20 15 90))
+        (instances (project P (path "/r/a" (reference "X1") (unit 1)) (path "/r/b" (reference "X2") (unit 1))))))"#)?
+    for name in ["a", "b"] {
+        project.pages.push(sch.Page { file: "c.kicad_sch", path: "/r/$name", name_path: "/$name", parent: .Some(0), schematic: child.clone() })
+    }
+    let doc = export_pdf(project)?
+    assert doc.slice(0, 8) == std.bytes.of_str("%PDF-1.7")
+    assert doc.slice(doc.len() - 6, doc.len()) == std.bytes.of_str("%%EOF\n")
+    assert pdf_find(doc, "/Count 3", 0) < doc.len()
+    assert pdf_find(doc, "/Subtype /Type3", 0) < doc.len()
+    assert pdf_find(doc, "/ToUnicode", 0) < doc.len()
+    assert pdf_find(doc, "/Subtype /Image", 0) == doc.len()
+    let b = pdf_find(doc, "/Title <feff002f0062>", 0)
+    let a = pdf_find(doc, "/Title <feff002f0061>", 0)
+    assert b < a && a < doc.len()
+    let tag = "/Filter /FlateDecode /Length "
+    let pos = pdf_find(doc, tag, 0)
+    assert pos < doc.len()
+    let start = pdf_find(doc, "stream\n", pdf_find(doc, tag, pos + 1)) + 7
+    let end = pdf_find(doc, "\nendstream", start)
+    assert start < end && end < doc.len()
+    let raw = std.compress.deflate.inflate_zlib(doc.view_of()[start..end], std.compress.deflate.Options.default())?
+    let content = std.text.from_utf8(raw)?
+    assert content.contains("11 12 m 21 12 l S")
+    assert content.contains(" c ") && content.contains(" 1 0 0 -1 ")
+    assert content.contains("<5832> Tj") && !content.contains("<5831> Tj")
+    assert content.contains("<322f33> Tj")
+}
+
+test "PDF decodes split PNG data with a soft mask and rejects corrupted images" {
+    let sheet = sch.parse(r#"(kicad_sch (uuid r) (paper "A4")
+        (image (at 10 20) (scale 1.5) (data
+         "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAGklEQVR4"
+         "nGP4xcDwn+E3QwMDA8MfB0YmZgYANpoEt5lVT9EAAAAASUVORK5CYII=")))"#)?
+    let images = sch.embedded_images(sheet)?
+    assert images.len() == 1 && images[0].scale == 1500000
+    let data = decode_image_data(images[0].data) ?? []
+    let .Some(png) = decode_png(data) else { assert false; return }
+    let rgb: Vec<u8> = [250, 0, 0, 0, 251, 0, 0, 0, 252, 1, 2, 3]
+    let alpha: Vec<u8> = [255, 128, 64, 0]
+    assert png.rgb == rgb && png.alpha == alpha
+    let doc = export_pdf(single(move sheet))?
+    assert pdf_find(doc, "/Subtype /Image /Width 2 /Height 2", 0) < doc.len()
+    assert pdf_find(doc, "/SMask ", 0) < doc.len()
+    data[50] = 0
+    assert decode_png(data).is_none()
+    assert decode_image_data("abc?").is_none()
+    let broken = sch.parse("(kicad_sch (uuid r) (image (at 0 0) (data AAAA)))")?
+    let invalid: Option<Vec<u8>> = try export_pdf(single(move broken))
+    assert invalid.is_none()
+}
+
+test "PDF uses embedded PNG and JPEG resolution for image scale" {
+    let jpeg = "/9j/4AAQSkZJRgABAQEAlgCWAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAMBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8ATf/Z"
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAAAAAC4HznGAAAACXBIWXMAABcSAAAXEgFnn9JSAAAAEElEQVR42mOczMDAxMDAAAAEHQCXVeFjRAAAAABJRU5ErkJggg=="
+    for data in [jpeg.clone(), png] {
+        let bytes = decode_image_data(data) ?? []
+        let .Some(image) = pdf_image(bytes) else { assert false; return }
+        assert image.width == 3 && image.height == 2 && image.dpi == 150.0
+        assert (image.jpeg_space == "DeviceGray") == (data == jpeg)
+    }
+}

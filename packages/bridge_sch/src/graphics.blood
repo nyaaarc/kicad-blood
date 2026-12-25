@@ -56,13 +56,13 @@ fn rectangle(mut scene: svg.Scene, layer: svg.Layer, a: geom.Pt, b: geom.Pt, fil
 }
 
 // Find the signed sweep through the middle point, including major arcs.
-fn arc(mut scene: svg.Scene, layer: svg.Layer, a: geom.Pt, mid: geom.Pt, end: geom.Pt) {
+fn arc(mut scene: svg.Scene, layer: svg.Layer, a: geom.Pt, mid: geom.Pt, end: geom.Pt, width: i64) {
     let u = mid.x.to_f64() - a.x.to_f64()
     let v = mid.y.to_f64() - a.y.to_f64()
     let x = end.x.to_f64() - a.x.to_f64()
     let y = end.y.to_f64() - a.y.to_f64()
     let d = 2.0 * (u * y - v * x)
-    if d == 0.0 { scene.line(layer, point(a), point(end), 160000); return }
+    if d == 0.0 { scene.line(layer, point(a), point(end), width); return }
     let cx = ((u*u + v*v) * y - (x*x + y*y) * v) / d
     let cy = ((x*x + y*y) * u - (u*u + v*v) * x) / d
     let start = (-cy).atan2(-cx)
@@ -72,7 +72,7 @@ fn arc(mut scene: svg.Scene, layer: svg.Layer, a: geom.Pt, mid: geom.Pt, end: ge
     scene.arc(layer, svg.Arc {
         center: svg.point((a.x.to_f64() + cx).round().to_i64(), (a.y.to_f64() + cy).round().to_i64()),
         radius: cx.hypot(cy).round().to_i64(), start: start * 360.0 / std.f64.TAU,
-        sweep: sweep * 360.0 / std.f64.TAU, width: 160000,
+        sweep: sweep * 360.0 / std.f64.TAU, width,
     })
 }
 
@@ -87,7 +87,7 @@ fn graphic(mut scene: svg.Scene, g: sch.Graphic, t: geom.Transform, layer: svg.L
     match g.kind {
         "rectangle" => rectangle(mut scene, layer, t.apply(g.start)?, t.apply(g.end)?, fill),
         "circle" => scene.circle(layer, point(t.apply(g.center)?), g.radius, if fill { 0i64 } else { 160000i64 }),
-        "arc" => arc(mut scene, layer, t.apply(g.start)?, t.apply(g.mid)?, t.apply(g.end)?),
+        "arc" => arc(mut scene, layer, t.apply(g.start)?, t.apply(g.mid)?, t.apply(g.end)?, 160000),
         "text" | "text_box" => {
             if g.at is .Some(at) {
                 let p = t.apply(at.point)?
@@ -104,24 +104,25 @@ fn graphic(mut scene: svg.Scene, g: sch.Graphic, t: geom.Transform, layer: svg.L
                 }
             }
         },
-        _ => {
-            let pts = Vec.new<svg.Point>()
-            for p in g.points { pts.push(point(t.apply(p)?)) }
-            if g.kind == "bezier" && pts.len() == 4 {
-                let prev = pts[0]
-                for i in 1u64..25 {
-                    let f = i.to_f64() / 24.0
-                    let next = svg.point(cubic(pts[0].x, pts[1].x, pts[2].x, pts[3].x, f),
-                                         cubic(pts[0].y, pts[1].y, pts[2].y, pts[3].y, f))
-                    scene.line(layer, prev, next, 160000)
-                    prev = next
-                }
-            } else {
-                scene.polyline(layer, pts, 160000, false)
-                if fill && pts.len() >= 3 { scene.add(layer, .Polygon { rings: [move pts] }) }
-            }
-        },
+        _ => graphic_path(mut scene, g, t, layer, 160000, if fill { .Some(layer) } else { .None })?,
     }
+}
+
+fn graphic_path(mut scene: svg.Scene, g: sch.Graphic, t: geom.Transform, layer: svg.Layer,
+                width: i64, fill: Option<svg.Layer>) fails { std.Overflow } {
+    let pts = Vec.new<svg.Point>()
+    for p in g.points { pts.push(point(t.apply(p)?)) }
+    if g.kind == "bezier" && pts.len() == 4 {
+        let curve = Vec.new<svg.Point>()
+        for i in 0u64..25 {
+            let f = i.to_f64() / 24.0
+            curve.push(svg.point(cubic(pts[0].x, pts[1].x, pts[2].x, pts[3].x, f),
+                                 cubic(pts[0].y, pts[1].y, pts[2].y, pts[3].y, f)))
+        }
+        pts = move curve
+    }
+    scene.polyline(layer, pts, width, false)
+    if fill is .Some(color) && pts.len() >= 3 { scene.add(color, .Polygon { rings: [move pts] }) }
 }
 
 fn pin_base(tip: sch.At, length: i64) -> svg.Point {
@@ -157,8 +158,9 @@ fn draw_symbol(mut scene: svg.Scene, sym: sch.Symbol, def: sch.SymbolDef, path: 
         let w = text_width(value, fh)
         let offset = if f.extra.contains("justify left") { 0i64 }
             else if f.extra.contains("justify right") { w } else { w / 2 }
-        let pos = if at.angle % 180 == 0 { svg.point(at.point.x - offset, at.point.y - fh / 2) }
+        let angle = (at.angle % 180 + sym.at.angle % 180 + 360) % 180
+        let pos = if angle == 0 { svg.point(at.point.x - offset, at.point.y - fh / 2) }
             else { svg.point(at.point.x - fh / 2, at.point.y + offset) }
-        scene.text_styled(layer, pos, value, fh, -at.angle.to_f64(), bold)
+        scene.text_styled(layer, pos, value, fh, -angle.to_f64(), bold)
     }
 }

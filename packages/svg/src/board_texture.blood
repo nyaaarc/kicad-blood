@@ -1,0 +1,49 @@
+namespace svg
+
+@derive(Copy)
+pub struct BoardPalette {
+    laminate: u32 = 0x274735ff
+    copper: u32 = 0x485232ff
+    finish: u32 = 0xf3c632ff
+    silk: u32 = 0xe7ebdcff
+}
+
+pub fn board_texture(scene: Scene, side: Side, palette: BoardPalette, box: ViewBox, width: u64, height: u64) -> Frame fails { InvalidSize } {
+    if width == 0 || height == 0 || width > 16777216/height || box.width <= 0 || box.height <= 0 { fail InvalidSize {} }
+    let mask = if side == .Top { Layer.FMask } else { Layer.BMask }
+    let paste = if side == .Top { Layer.FPaste } else { Layer.BPaste }
+    let silk = if side == .Top { Layer.FSilk } else { Layer.BSilk }
+    let copper: Vec<Layer> = if side == .Top { [.FZone,.FCu,.FPad,.Through] } else { [.BZone,.BCu,.BPad,.Through] }
+    let _ = scene.checked_view_box(Options { only: [.Substrate, mask, paste, silk, .Drill] })?
+    let _ = scene.checked_view_box(Options { only: copper.clone() })?
+    let f = Frame { width, height, pixels: Vec.filled(width*height,0u32) }
+    let scale = width.to_f64()/box.width.to_f64()
+    let camera = Camera { origin: point(box.x,box.y), scale, mirror:false, left:0.0, top:0.0 }
+    for item in scene.items {
+        if item.layer == .Substrate { draw(mut f,camera,item.shape,palette.laminate) }
+    }
+    let solid = [pixel != 0 for pixel in f.pixels]
+    for item in scene.items {
+        if copper.contains(item.layer) { draw(mut f,camera,item.shape,palette.copper) }
+    }
+    let openings = Frame { width,height,pixels:Vec.filled(width*height,0u32) }
+    for item in scene.items {
+        if item.layer == mask { draw(mut openings,camera,item.shape,0xffffffffu32) }
+    }
+    for i in 0..f.pixels.len() {
+        if openings.pixels[i] != 0 {
+            f.pixels[i] = if f.pixels[i] == palette.laminate { 0x87623affu32 } else { palette.finish }
+        }
+    }
+    for item in scene.items {
+        if item.layer == paste { draw(mut f,camera,item.shape,0xd6d4caffu32) }
+    }
+    for item in scene.items {
+        if item.layer == silk { draw(mut f,camera,item.shape,palette.silk) }
+    }
+    for item in scene.items {
+        if item.layer == .Drill { draw(mut f,camera,item.shape,0u32) }
+    }
+    for i in 0..f.pixels.len() { if !solid[i] { f.pixels[i] = 0 } }
+    f
+}

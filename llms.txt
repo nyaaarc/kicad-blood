@@ -88,6 +88,11 @@ sexpr stats FILE
 bench BOARD
 
 pcb info BOARD
+pcb inspect-footprint BOARD --ref REF [--project PRO] [-o JSON]
+pcb render BOARD [-o PNG] [--width PX] [--height PX] [--side top|bottom|front|back|left|right]
+    [--quality basic|high] [--background transparent|opaque] [--perspective] [--zoom N]
+    [--rotate X,Y,Z] [--pan X,Y,Z] [--pivot X,Y,Z] [--model-dir DIR]
+    [--light-top N] [--light-bottom N] [--light-side N] [--light-camera N] [--light-side-elevation DEGREES]
 pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schematic-parity] [--format report|json] [-o FILE]
 pcb fill-zones BOARD [--project PRO] [-o BOARD]
 pcb route BOARD [--project PRO] [--net NAME] [--allow-partial] [-o BOARD]
@@ -99,6 +104,7 @@ pcb export dsn BOARD [--project PRO] [-o FILE]
 pcb export step BOARD [--board-only] [-o FILE]
 pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
 pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
+    [--mirror] [--mode-single] [--page-size-mode 2] [--exclude-drawing-sheet]
 pcb export png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [--width PX] [--height PX] [-o FILE]
 pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
 
@@ -108,8 +114,11 @@ sch annotate ROOT [-o ROOT]
 sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
 sch export netlist ROOT [--format kicad|xml] [-o FILE]
 sch export spice ROOT [-o FILE]
+sch export pdf ROOT [-o FILE]
 sch export svg SHEET [-o FILE]
 sch export png SHEET [--width PX] [--height PX] [-o FILE]
+sym export svg LIBRARY [-o DIR] [--symbol NAME] [--theme classic|dark|bw]
+    [--black-and-white] [--include-hidden-pins] [--include-hidden-fields]
 
 import eagle FILE -o BOARD
 import easyeda FILE -o BOARD
@@ -119,7 +128,10 @@ mcp serve [--output-root DIR]
 
 - `BOARD` is a `.kicad_pcb`, `ROOT` is the hierarchy's root `.kicad_sch` and `SHEET` is one `.kicad_sch`. `SESSION` is a Specctra `.ses` file.
 - Checks discover same-stem project settings (`.kicad_pro`) and board DRC rules (`.kicad_dru`). Use `--project` and `--dru` to override their paths.
-- Reports go to stdout by default. Exports go beside the input and edits default to new files. Gerbers and drill use directories. Both top-level imports require `-o`.
+- Reports go to stdout by default. Exports go beside the input except for symbol SVGs, which default to the working directory. Edits default to new files. Gerbers and drill use directories. Both top-level imports require `-o`.
+- `pcb inspect-footprint` returns JSON with the placed footprint, library geometry in mm and a comparison status. Check `status` when `matches` is null. The project table takes precedence over the global table. Set `KICAD_BLOOD_FP_LIB_TABLE` to an absolute path to select a global table.
+- `pcb render` raytraces a PNG at the requested dimensions. Set `--model-dir` to the directory containing the KiCad `.3dshapes` folders. Check stderr for skipped models. For a flat plot, use `pcb export png` or `pcb export svg`. SVG page mode 2 crops to the board area.
+- `sch export pdf` follows the hierarchy from the root. `sym export svg` accepts a `.kicad_sym` library and writes one SVG per unit and body style.
 - `pcb export gerbers --subtract-soldermask` clears each side's mask openings from that side's silkscreen, even when exporting just the legend. Without the option, the silkscreen remains untrimmed.
 - `sexpr check` checks syntax only. `sexpr stats` reports bytes, node counts and depth. `bench` times the board pipeline.
 

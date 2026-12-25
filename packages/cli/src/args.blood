@@ -6,6 +6,11 @@ Usage: kicad-blood <command> [options]
   --version | version | --help
   sexpr check|stats FILE
   pcb info BOARD
+  pcb inspect-footprint BOARD --ref REF [--project PRO] [-o JSON]
+  pcb render BOARD [-o PNG] [--width PX] [--height PX] [--side SIDE] [--quality basic|high]
+      [--background transparent|opaque] [--perspective] [--rotate X,Y,Z] [--zoom N]
+      [--pan X,Y,Z] [--pivot X,Y,Z] [--model-dir DIR] [--light-side-elevation DEGREES]
+      [--light-top N] [--light-bottom N] [--light-side N] [--light-camera N]
   pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schematic-parity] [--format report|json] [-o FILE]
   pcb export gerbers BOARD [-o DIR] [--layers F.Cu,B.Cu,...] [--subtract-soldermask]
   pcb export drill BOARD [-o DIR]
@@ -14,6 +19,7 @@ Usage: kicad-blood <command> [options]
   pcb export step BOARD [--board-only] [-o FILE]
   pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
   pcb export svg|png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
+      SVG options: [--mirror] [--mode-single] [--page-size-mode 2] [--exclude-drawing-sheet]
   pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
   pcb import ses BOARD SESSION [-o BOARD]
   pcb fill-zones BOARD [--project PRO] [-o BOARD]
@@ -24,6 +30,9 @@ Usage: kicad-blood <command> [options]
   sch export netlist ROOT [--format kicad|xml] [-o FILE]
   sch export spice ROOT [-o FILE]
   sch export svg|png SHEET [-o FILE]
+  sch export pdf ROOT [-o FILE]
+  sym export svg LIBRARY [-o DIR] [--symbol NAME] [--theme classic|dark|bw]
+      [--black-and-white] [--include-hidden-pins] [--include-hidden-fields]
   sch annotate ROOT [-o ROOT]
   import eagle|easyeda FILE -o BOARD
   ipc serve [--json] [--project FILE]
@@ -51,6 +60,17 @@ struct Args {
     theme: str = "dark"
     layers: Vec<str> = []
     net: str = ""
+    reference: str = ""
+    library_config: LibraryConfig = LibraryConfig {}
+    symbol: str = ""
+    include_hidden_pins: bool = false
+    include_hidden_fields: bool = false
+    black_and_white: bool = false
+    mirror: bool = false
+    mode_single: bool = false
+    exclude_drawing_sheet: bool = false
+    page_size_mode: str = ""
+    render_flags: Map<str,str> = Map.new<str,str>()
     width: u64 = 0
     height: u64 = 0
     board_only: bool = false
@@ -78,6 +98,7 @@ fn suffix(a: Args) -> str {
         "pcb export fab-zip" => "-fab.zip", "pcb export dsn" => ".dsn",
         "pcb import ses" | "pcb route" => "-routed.kicad_pcb",
         "pcb fill-zones" => "-filled.kicad_pcb",
+        "pcb render" => "-render.png", "sch export pdf" => ".pdf",
         "sch export bom" => if a.format == "jlcpcb" { "-bom.csv" } else { "-bom.${a.format}" },
         "sch export netlist" => if a.format == "xml" { ".xml" } else { ".net" },
         "sch export spice" => ".cir", "sch annotate" => "-annotated/root.kicad_sch",
@@ -92,15 +113,25 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
     let flags = Map.new<str,str>()
     let i = 0u64
     while i < args.len() {
-        let key = args[i]
+        let key = match args[i] {
+            "-m" => "--mirror", "-t" => "--theme", "-s" => "--symbol",
+            "--output" => "-o", "-w" => "--width",
+            _ => args[i].clone(),
+        }
         i += 1
         if !key.starts_with("-") { words.push(key.clone()); continue }
         if key == "--help" || key == "-h" { return Args { action: "help" } }
         if key == "--version" { words.push("version"); continue }
         if flags.contains(key) { fail Usage { message: "Duplicate option $key" } }
         if key == "--board-only" || key == "--json" || key == "--severity-all" || key == "--schematic-parity" ||
-            key == "--allow-partial" || key == "--subtract-soldermask" { flags.insert(key.clone(),"yes"); continue }
-        if i == args.len() || args[i].starts_with("-") || args[i].is_empty() {
+            key == "--allow-partial" || key == "--subtract-soldermask" || key == "--mirror" ||
+            key == "--perspective" || key == "--mode-single" || key == "--exclude-drawing-sheet" ||
+            key == "--black-and-white" || key == "--include-hidden-pins" || key == "--include-hidden-fields" {
+            flags.insert(key.clone(),"yes")
+            continue
+        }
+        let signed = key == "--rotate" || key == "--pan" || key == "--pivot"
+        if i == args.len() || (args[i].starts_with("-") && (!signed || args[i].starts_with("--"))) || args[i].is_empty() {
             fail Usage { message: "Unknown option or missing value for $key" }
         }
         flags.insert(key.clone(),args[i].clone())
@@ -115,6 +146,10 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         "version" | "sexpr check" | "sexpr stats" | "bench" | "pcb info" | "sch info" => "",
         "mcp serve" => "--output-root",
         "pcb fill-zones" => "-o --project",
+        "pcb inspect-footprint" => "-o --ref --project",
+        "pcb render" => "-o --width --height --side --quality --background --perspective --rotate --zoom --pan --pivot --model-dir --light-top --light-bottom --light-side --light-camera --light-side-elevation",
+        "sch export pdf" => "-o",
+        "sym export svg" => "-o --symbol --theme --include-hidden-pins --include-hidden-fields --black-and-white",
         "pcb route" => "-o --project --net --allow-partial",
         "ipc serve" => "--json --project",
         "pcb drc" => "-o --project --dru --sch --format --severity-all --schematic-parity",
@@ -122,7 +157,7 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         "pcb export gerbers" => "-o --layers --subtract-soldermask",
         "pcb export step" => "-o --board-only",
         "pcb export pos" | "sch export bom" | "sch export netlist" => "-o --format",
-        "pcb export svg" => "-o --theme --layers",
+        "pcb export svg" => "-o --theme --layers --mirror --mode-single --exclude-drawing-sheet --page-size-mode",
         "pcb export png" => "-o --theme --layers --width --height",
         "sch export png" => "-o --width --height",
         "pcb export fab-zip" => "-o --sch",
@@ -135,6 +170,7 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         else if action == "pcb import ses" { 2u64 } else { 1u64 }
     if words.len() != n+count { fail Usage { message: "Expected $count path(s) for $action" } }
     let a = Args { action: action.clone() }
+    if action == "sym export svg" { a.theme = "classic" }
     if count > 0 { a.input = words[n].clone() }
     if count > 1 { a.session = words[n+1].clone() }
     let formats: Vec<str> = match action {
@@ -157,20 +193,39 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
             "--allow-partial" => a.allow_partial = true,
             "--subtract-soldermask" => a.subtract_soldermask = true,
             "--net" => a.net = v,
+            "--ref" => a.reference = v,
+            "--symbol" => a.symbol = v,
+            "--include-hidden-fields" => a.include_hidden_fields = true,
+            "--include-hidden-pins" => a.include_hidden_pins = true,
+            "--black-and-white" => a.black_and_white = true,
+            "--mirror" => a.mirror = true,
+            "--mode-single" => a.mode_single = true,
+            "--exclude-drawing-sheet" => a.exclude_drawing_sheet = true,
+            "--page-size-mode" => {
+                if v != "2" { fail Usage { message: "Only board area (--page-size-mode 2) is supported" } }
+                a.page_size_mode = v
+            },
             "--layers" => {
                 for layer in v.split(",") {
                     if layer.trim().is_empty() { fail Usage { message: "Empty layer name" } }
                     a.layers.push(layer.trim().clone())
                 }
             },
-            _ => {
+            "--width" | "--height" => {
                 let pixels = std.num.parse_u64(v) ?? 0
                 if pixels == 0 || pixels > 67108864 { fail Usage { message: "Invalid dimension $v" } }
                 if key == "--width" { a.width = pixels } else { a.height = pixels }
             },
+            _ => a.render_flags.insert(key.clone(),v),
         }
     }
     if !formats.contains(a.format) { fail Usage { message: "Invalid format ${a.format}" } }
+    if action == "pcb inspect-footprint" && a.reference.trim().is_empty() {
+        fail Usage { message: "Specify --ref to select a placed footprint" }
+    }
+    if action == "sym export svg" && a.theme.starts_with("fab-") {
+        fail Usage { message: "Use a symbol theme: classic, dark or bw" }
+    }
     let themes: Vec<str> = ["dark","classic","bw","fab-top","fab-bottom"]
     if !themes.contains(a.theme) { fail Usage { message: "Invalid theme ${a.theme}" } }
     if a.output.is_empty() {

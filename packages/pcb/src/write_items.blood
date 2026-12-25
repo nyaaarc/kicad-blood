@@ -193,6 +193,8 @@ fn emit_footprint(mut out: str, f: Footprint, embedded: bool) {
     for m in f.models {
         let o = m.offset
         out.push(" (model ${quoted(m.path)}")
+        bit(mut out, "hide", m.hide)
+        if m.opacity != 1.0 { out.push(" (opacity ${decimal(m.opacity)})") }
         out.push(" (offset (xyz ${geom.format_mm(o.x)} ${geom.format_mm(o.y)} ${geom.format_mm(o.z)}))")
         out.push(" (scale (xyz ${triple(m.scale)})) (rotate (xyz ${triple(m.rotate)}))")
         finish(mut out, m.extra)

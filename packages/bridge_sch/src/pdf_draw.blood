@@ -1,0 +1,92 @@
+namespace bridge_sch
+
+fn pdf_color(layer: svg.Layer) -> str {
+    match layer {
+        .Wire | .Junction => "0 0.5 0",
+        .Body => "1 1 0.76",
+        .Bus | .NoConnect => "0 0 0.7",
+        .PinText | .Hierarchical => "0 0.46 0.46",
+        .Local => "0 0 0",
+        _ => "0.52 0 0",
+    }
+}
+
+fn pdf_pt(p: svg.Point) -> str {
+    "${geom.format_mm(p.x)} ${geom.format_mm(p.y)}"
+}
+
+fn pdf_xy(x: f64, y: f64) -> str {
+    "${geom.format_mm(x.round().to_i64())} ${geom.format_mm(y.round().to_i64())}"
+}
+
+fn pdf_arc(mut out: str, a: svg.Arc) {
+    let steps = std.num.max(1u64, (a.sweep.abs() / 90.0).ceil().to_u64())
+    let step = a.sweep * std.f64.PI / 180.0 / steps.to_f64()
+    let (s, c) = std.f64.sin_cos(step / 4.0)
+    let k = 4.0 / 3.0 * s / c
+    let x = a.center.x.to_f64()
+    let y = a.center.y.to_f64()
+    let r = a.radius.to_f64()
+    let start = a.start * std.f64.PI / 180.0
+    for i in 0..steps {
+        let t = start + i.to_f64() * step
+        let (sn, cs) = std.f64.sin_cos(t)
+        let (ns, nc) = std.f64.sin_cos(t + step)
+        if i == 0 { out.push("${pdf_xy(x + cs * r, y + sn * r)} m ") }
+        out.push("${pdf_xy(x + (cs - sn * k) * r, y + (sn + cs * k) * r)} ")
+        out.push("${pdf_xy(x + (nc + ns * k) * r, y + (ns - nc * k) * r)} ")
+        out.push("${pdf_xy(x + nc * r, y + ns * r)} c ")
+    }
+    if a.width == 0 { out.push("f\n") }
+    else { out.push("${geom.format_mm(a.width)} w S\n") }
+}
+
+fn pdf_text(mut out: str, at: svg.Point, value: str, height: i64, rotation: f64, bold: bool) {
+    let (s, c) = std.f64.sin_cos(rotation * std.f64.PI / 180.0)
+    let h = height.to_f64()
+    let pos = pdf_xy(at.x.to_f64() - s * h, at.y.to_f64() + c * h)
+    let font = if bold { "F2" } else { "F1" }
+    out.push("BT /$font ${geom.format_mm(height * 10 / 7)} Tf ${pdf_number(c)} ${pdf_number(s)} ${pdf_number(s)} ${pdf_number(-c)} $pos Tm <")
+    for scalar in value.chars() {
+        let ch: u32 = scalar
+        let code = match ch {
+            937 => 127u32, 181 => 128u32, 176 => 129u32,
+            _ => if ch >= 32 && ch < 127 { ch } else { 63u32 },
+        }
+        out.push(pdf_hex(code, 2))
+    }
+    out.push("> Tj ET\n")
+}
+
+fn pdf_draw(mut out: str, scene: svg.Scene) {
+    let layers: Vec<svg.Layer> = [.Border, .Body, .Symbol, .Wire, .Bus, .Junction, .Pin, .PinText,
+        .NoConnect, .Local, .Hierarchical, .Global, .Power, .Erc]
+    for layer in layers {
+        let color = pdf_color(layer)
+        out.push("$color RG $color rg\n")
+        for item in scene.items {
+            if item.layer != layer { continue }
+            match item.shape {
+                .Line { a, b, width } => out.push("${geom.format_mm(width)} w ${pdf_pt(a)} m ${pdf_pt(b)} l S\n"),
+                .Arc(a) => pdf_arc(mut out, a),
+                .Circle { center, radius, stroke } => pdf_arc(mut out, svg.Arc { center, radius, start: 0.0, sweep: 360.0, width: stroke }),
+                .Box(b) => {
+                    let top = svg.point(b.center.x - b.width / 2, b.center.y - b.height / 2)
+                    out.push("${pdf_pt(top)} ${geom.format_mm(b.width)} ${geom.format_mm(b.height)} re ")
+                    if b.stroke == 0 { out.push("f\n") }
+                    else { out.push("${geom.format_mm(b.stroke)} w S\n") }
+                },
+                .Polygon { rings } => {
+                    for ring in rings {
+                        if ring.len() == 0 { continue }
+                        out.push("${pdf_pt(ring[0])} m ")
+                        for i in 1u64..ring.len() { out.push("${pdf_pt(ring[i])} l ") }
+                        out.push("h ")
+                    }
+                    out.push("f*\n")
+                },
+                .Text { at, value, height, rotation, bold, .. } => pdf_text(mut out, at, value, height, rotation, bold),
+            }
+        }
+    }
+}

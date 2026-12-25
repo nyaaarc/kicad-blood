@@ -10,7 +10,7 @@ fn rounded(n: f64) -> i64 fails { std.Overflow } {
 
 // Board Y grows downwards, so a positive KiCad angle maps +X toward -Y.
 // Embedded back-side geometry has already been mirrored by KiCad.
-fn world(p: geom.Pt, placement: Placement) -> geom.Pt fails { std.Overflow } {
+pub fn world(p: geom.Pt, placement: Placement) -> geom.Pt fails { std.Overflow } {
     let a = placement.rotation.rem_euclid(360.0)
     if a == 0.0 || a == 90.0 || a == 180.0 || a == 270.0 {
         let t = geom.Transform { turns: (4 - (a / 90.0).to_u8()) % 4,

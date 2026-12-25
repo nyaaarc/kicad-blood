@@ -18,18 +18,54 @@ fn art_layer(name: str) -> Option<svg.Layer> {
         "F.Cu" => .Some(.FCu), "B.Cu" => .Some(.BCu), _ => .None,
     }
 }
-fn svg_art(mut s: svg.Scene, graphics: Vec<pcb.Graphic>, t: pcb.Placement) {
+fn svg_layer(name: str, board_area: bool) -> Option<svg.Layer> {
+    if board_area && name == "Edge.Cuts" { return .Some(.EdgeCuts) }
+    if svg.user_layer(name) is .Some(layer) { return .Some(layer) }
+    art_layer(name)
+}
+
+priv fn svg_text(mut s: svg.Scene, layer: svg.Layer, at: geom.Pt, rotation: f64, value: str, extra: Vec<str>, upright: bool, plot: bool) {
+    let angle = rotation
+    if upright { angle = 90.0-std.f64.rem_euclid(90.0-angle,180.0) }
+    if value.is_empty() { return }
+    let l = sized_label(at,angle,value,extra,plot)
+    s.add(layer,.Text { at: vp(l.t.at), value: value.clone(), height: l.height, rotation: -angle, bold: l.bold, mirrored: l.mirror,
+        plot_width: if plot { l.width } else { 0 }, plot_height: l.plot_height })
+}
+
+priv fn svg_arc(mut s: svg.Scene, layer: svg.Layer, c: Curve, width: i64) {
+    s.arc(layer,svg.Arc { center: vp(c.center), radius: c.radius.round().to_i64(),
+        start: c.start*180.0/std.f64.PI, sweep: c.sweep*180.0/std.f64.PI, width })
+}
+
+fn svg_art(mut s: svg.Scene, graphics: Vec<pcb.Graphic>, t: pcb.Placement, board_area: bool, reference: str, value: str) {
     for g in graphics {
-        let .Some(layer) = art_layer(g.layer) else { continue }
+        let .Some(layer) = svg_layer(g.layer,board_area) else { continue }
         if g.kind == .Text {
-            let l = label(world(t,g.at),g.rotation,g.text,g.extra)
-            s.text_styled(layer,vp(l.t.at),g.text,l.height,-g.rotation,l.bold)
+            let text = if g.text_kind.is_empty() { g.text.clone() } else {
+                g.text.replace(r#"${REFERENCE}"#,reference).replace(r#"${VALUE}"#,value)
+            }
+            svg_text(mut s,layer,world(t,g.at),g.rotation,text,g.extra,!g.text_kind.is_empty(),board_area)
+            continue
+        }
+        let filled = g.fill == "solid" || g.fill == "yes"
+        let width = g.width ?? 100000
+        if board_area && g.kind == .Arc && !filled && curve(world(t,g.start),world(t,g.mid),world(t,g.end)) is .Some(c) {
+            svg_arc(mut s,layer,c,width)
+            continue
+        }
+        if board_area && g.kind == .Circle {
+            let x = (g.end.x-g.center.x).to_f64()
+            let y = (g.end.y-g.center.y).to_f64()
+            let r = (x*x+y*y).sqrt().round().to_i64()
+            if filled { s.circle(layer,vp(world(t,g.center)),r+width/2,0) }
+            else { s.circle(layer,vp(world(t,g.center)),r,width) }
             continue
         }
         let points = [vp(v) for v in path(g,t)]
-        if points.len() > 2 && (g.fill == "solid" || g.fill == "yes") {
+        if points.len() > 2 && filled {
             s.add(layer,.Polygon { rings: [move points] })
-        } else { s.polyline(layer,points,g.width ?? 100000,false) }
+        } else { s.polyline(layer,points,width,false) }
     }
 }
 fn copper_svg(name: str, front: str) -> Option<(svg.Layer, svg.Layer)> {
@@ -48,7 +84,10 @@ pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.
     let s = svg.Scene {}
     let rings: Vec<Vec<svg.Point>> = []
     for l in pcb.outline_loops(b)? { rings.push([vp(v) for v in loop_points(l)]) }
-    if !rings.is_empty() { s.outline(move rings,50000) }
+    if !rings.is_empty() {
+        if opts.style.board_area { s.add(.Substrate,.Polygon { rings: move rings }) }
+        else { s.outline(move rings,50000) }
+    }
     for z in b.zones {
         for p in z.filled_polygons {
             if copper_svg(p.layer,opts.front) is .Some((_, zone_layer)) {
@@ -64,9 +103,7 @@ pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.
     for a in b.arcs {
         if copper_svg(a.layer,opts.front) is .Some((cu_layer, _)) {
             if curve(a.start,a.mid,a.end) is .Some(c) {
-                s.arc(cu_layer,svg.Arc { center: vp(c.center),
-                    radius: c.radius.round().to_i64(), start: c.start*180.0/std.f64.PI,
-                    sweep: c.sweep*180.0/std.f64.PI, width: a.width })
+                svg_arc(mut s,cu_layer,c,a.width)
             }
         }
     }
@@ -87,11 +124,10 @@ pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.
         if !b_closed && v.size+2*m_margin > 0 { s.circle(.BMask,vp(v.at),(v.size+2*m_margin)/2,0) }
     }
     for f in b.footprints {
-        svg_art(mut s,f.graphics,pose(f))
+        svg_art(mut s,f.graphics,pose(f),opts.style.board_area,field(f,"Reference"),field(f,"Value"))
         for prop in f.properties {
-            if !prop.hide && art_layer(prop.layer) is .Some(layer) {
-                let l = label(world(pose(f),prop.at),prop.rotation,prop.value,prop.extra)
-                s.text_styled(layer,vp(l.t.at),prop.value,l.height,-prop.rotation,l.bold)
+            if !prop.hide && svg_layer(prop.layer,opts.style.board_area) is .Some(layer) {
+                svg_text(mut s,layer,world(pose(f),prop.at),prop.rotation,prop.value,prop.extra,true,opts.style.board_area)
             }
         }
         for p in f.pads {
@@ -120,7 +156,7 @@ pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.
             }
         }
     }
-    svg_art(mut s,b.graphics,identity())
+    svg_art(mut s,b.graphics,identity(),opts.style.board_area,"","")
     move s
 }
 pub fn render_svg(b: pcb.Board, opts: RenderOptions) -> str fails { std.Overflow } {

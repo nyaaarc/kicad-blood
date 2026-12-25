@@ -1,0 +1,432 @@
+namespace bridge_pcb
+
+@derive(Copy)
+pub struct RayPoint { x: f64, y: f64, z: f64 }
+
+pub struct RayFace {
+    a: RayPoint, b: RayPoint, c: RayPoint, color: u32, metal: f64 = 0.0
+}
+
+@derive(Copy)
+pub enum RaySide { Top, Bottom, Front, Back, Right, Left }
+pub struct RayCamera {
+    width: u64 = 1600, height: u64 = 900, side: RaySide = .Top
+    zoom: f64 = 1.0, perspective: bool = false, transparent: bool = true, high: bool = false
+    rotate: RayPoint = RayPoint { x:0.0, y:0.0, z:0.0 }
+    pivot: RayPoint = RayPoint { x:0.0, y:0.0, z:0.0 }
+    pan: RayPoint = RayPoint { x:0.0, y:0.0, z:0.0 }
+    light_top: RayPoint = RayPoint { x:0.48, y:0.48, z:0.48 }
+    light_bottom: RayPoint = RayPoint { x:0.35, y:0.35, z:0.35 }
+    light_side: RayPoint = RayPoint { x:0.26, y:0.26, z:0.26 }
+    light_camera: RayPoint = RayPoint { x:0.18, y:0.18, z:0.18 }
+    elevation: f64 = 60.0
+}
+
+fn xyz(x:f64, y:f64, z:f64) -> RayPoint { RayPoint { x,y,z } }
+fn RayPoint.plus(a: RayPoint, b: RayPoint) -> RayPoint { xyz(a.x+b.x,a.y+b.y,a.z+b.z) }
+fn RayPoint.minus(a: RayPoint, b: RayPoint) -> RayPoint { xyz(a.x-b.x,a.y-b.y,a.z-b.z) }
+fn RayPoint.times(a: RayPoint, b: f64) -> RayPoint { xyz(a.x*b,a.y*b,a.z*b) }
+fn RayPoint.mul(a: RayPoint, b: RayPoint) -> RayPoint { xyz(a.x*b.x,a.y*b.y,a.z*b.z) }
+fn RayPoint.dot(a: RayPoint, b: RayPoint) -> f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+fn RayPoint.cross(a: RayPoint, b: RayPoint) -> RayPoint {
+    xyz(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)
+}
+fn RayPoint.unit(a: RayPoint) -> RayPoint {
+    let length = a.dot(a).sqrt()
+    if length > 0.0 { a.times(1.0/length) } else { a }
+}
+fn RayPoint.low(a: RayPoint, b: RayPoint) -> RayPoint { xyz(a.x.min(b.x),a.y.min(b.y),a.z.min(b.z)) }
+fn RayPoint.high(a: RayPoint, b: RayPoint) -> RayPoint { xyz(a.x.max(b.x),a.y.max(b.y),a.z.max(b.z)) }
+fn RayPoint.axis(a: RayPoint, axis: u64) -> f64 { if axis == 0 { a.x } else if axis == 1 { a.y } else { a.z } }
+
+struct RayNode {
+    lo: RayPoint, hi: RayPoint, end: u64, first: u64, count: u64
+}
+
+fn ray_tree(mut nodes: Vec<RayNode>, mut faces: Vec<RayFace>, first:u64, end:u64, depth:u64) {
+    let lo = faces[first].a
+    let hi = lo
+    for i in first..end {
+        let f = faces[i]
+        lo = lo.low(f.a).low(f.b).low(f.c)
+        hi = hi.high(f.a).high(f.b).high(f.c)
+    }
+    let root = nodes.len()
+    nodes.push(RayNode { lo,hi,end:root+1,first,count:end-first })
+    if end-first <= 5 || depth >= 36 { return }
+    let size = hi.minus(lo)
+    let axis = if size.z > size.x && size.z > size.y { 2u64 } else if size.y > size.x { 1u64 } else { 0u64 }
+    let pivot = 1.5*(lo.axis(axis)+hi.axis(axis))
+    let mid = first
+    for i in first..end {
+        let f = faces[i]
+        if f.a.axis(axis)+f.b.axis(axis)+f.c.axis(axis) < pivot {
+            if i != mid { faces.swap(i,mid) }
+            mid += 1
+        }
+    }
+    if mid == first || mid == end { mid = first+(end-first)/2 }
+    ray_tree(mut nodes,mut faces,first,mid,depth+1)
+    ray_tree(mut nodes,mut faces,mid,end,depth+1)
+    nodes[root].end = nodes.len()
+    nodes[root].count = 0
+}
+
+@derive(Copy)
+struct RayHit {
+    depth: f64 = 1.0e18
+    transmission: f64 = 1.0
+    color: u32 = 0
+    normal: RayPoint = RayPoint { x:0.0,y:0.0,z:0.0 }
+    metal: f64 = 0.0
+}
+
+fn reciprocal(x:f64) -> f64 { if x.abs() > 1.0e-14 { 1.0/x } else { 1.0e18 } }
+
+fn ray_faces(nodes: Vec<RayNode>, faces: Vec<RayFace>, origin: RayPoint, direction: RayPoint, mut hit: RayHit, shadow: bool) {
+    let inv = xyz(reciprocal(direction.x),reciprocal(direction.y),reciprocal(direction.z))
+    let i = 0u64
+    while i < nodes.len() {
+        let node = nodes[i]
+        let a = node.lo.minus(origin).mul(inv)
+        let b = node.hi.minus(origin).mul(inv)
+        let lo = a.low(b)
+        let hi = a.high(b)
+        if lo.x.max(lo.y).max(lo.z).max(0.0) > hi.x.min(hi.y).min(hi.z).min(hit.depth) {
+            i = node.end
+            continue
+        }
+        i += 1
+        for k in node.first..node.first+node.count {
+            let f = faces[k]
+            let ab = f.b.minus(f.a)
+            let ac = f.c.minus(f.a)
+            let h = direction.cross(ac)
+            let det = ab.dot(h)
+            if det.abs() < 1.0e-13 { continue }
+            let invdet = 1.0/det
+            let delta = origin.minus(f.a)
+            let u = delta.dot(h)*invdet
+            if u < -1.0e-9 || u > 1.000000001 { continue }
+            let q = delta.cross(ab)
+            let v = direction.dot(q)*invdet
+            if v < -1.0e-9 || u+v > 1.000000001 { continue }
+            let t = ac.dot(q)*invdet
+            if t <= 0.00001 || t >= hit.depth { continue }
+            if shadow {
+                hit.transmission *= 1.0-(f.color&255).to_f64()/255.0
+                if hit.transmission < 0.001 { return }
+                continue
+            }
+            hit.depth = t
+            hit.color = f.color
+            hit.normal = ab.cross(ac).unit()
+            if det < 0.0 { hit.normal = hit.normal.times(-1.0) }
+            hit.metal = f.metal
+        }
+    }
+}
+
+struct RayScene {
+    top: svg.Frame, bottom: svg.Frame
+    center: RayPoint, depth: f64, span: f64
+    origin: RayPoint, scale: f64
+    nodes: Vec<RayNode>, faces: Vec<RayFace>
+}
+
+fn millimeter(n:i64) -> f64 { n.to_f64()*0.000001 }
+fn surface_point(p:geom.Pt) -> RayPoint { xyz(millimeter(p.x),millimeter(p.y),0.0) }
+
+fn wall(mut faces:Vec<RayFace>, a:RayPoint, b:RayPoint, depth:f64, plated:bool) {
+    let c = xyz(b.x,b.y,-depth)
+    let d = xyz(a.x,a.y,-depth)
+    let color = if plated { 0xb98143ffu32 } else { 0x87623affu32 }
+    let metal = if plated { 0.8 } else { 0.0 }
+    faces.push(RayFace { a,b,c,color,metal })
+    faces.push(RayFace { a,b:c,c:d,color,metal })
+}
+
+fn barrel(mut faces:Vec<RayFace>, s:geom.Seg, diameter:i64, depth:f64, plated:bool) {
+    let a = surface_point(s.a)
+    let b = surface_point(s.b)
+    let radius = millimeter(diameter)*0.5
+    let start = (b.y-a.y).atan2(b.x-a.x)-std.f64.PI*0.5
+    let n = if diameter > 1000000 { 20u64 } else { 8u64 }
+    let first = b.plus(xyz(start.cos(),start.sin(),0.0).times(radius))
+    let prev = first
+    for i in 0..2 {
+        let center = if i == 0 { b } else { a }
+        for j in 0..=n {
+            let angle = start+std.f64.PI*(i.to_f64()+j.to_f64()/n.to_f64())
+            let p = center.plus(xyz(angle.cos(),angle.sin(),0.0).times(radius))
+            if i+j > 0 { wall(mut faces,prev,p,depth,plated) }
+            prev = p
+        }
+    }
+    wall(mut faces,prev,first,depth,plated)
+}
+
+fn stack_color(name:str, fallback:u32) -> u32 {
+    if name.starts_with("#") && (name.len() == 7 || name.len() == 9) {
+        let rgb = 0u32
+        for i in 1..7 {
+            let c = name.byte(i)
+            if c >= '0' && c <= '9' { rgb = rgb*16+(c-'0').to_u32() }
+            else if c >= 'a' && c <= 'f' { rgb = rgb*16+(c-'a').to_u32()+10 }
+            else { return fallback }
+        }
+        return (rgb<<8)|255
+    }
+    match name {
+        "green" => 0x274735ff, "red" => 0x952129ff, "blue" => 0x173982ff,
+        "black" => 0x15151aff, "white" => 0xe7ebdcff, "purple" => 0x532379ff,
+        "yellow" => 0xdbb431ff, "orange" => 0xd25a1aff, "brown" => 0x7f5236ff,
+        "gray" | "grey" => 0x878787ff, _ => fallback,
+    }
+}
+
+fn stack_palette(stack:pcb.Stackup, side:svg.Side) -> svg.BoardPalette {
+    let palette = svg.BoardPalette {}
+    let prefix = if side == .Top { "F." } else { "B." }
+    for layer in stack.layers {
+        if !layer.name.starts_with(prefix) { continue }
+        let name = std.text.ascii_lower_str(layer.color)
+        if layer.name.ends_with(".SilkS") { palette.silk = stack_color(name,palette.silk) }
+        if layer.name.ends_with(".Mask") {
+            palette.laminate = stack_color(name,palette.laminate)
+            if palette.laminate != 0x274735ff {
+                palette.copper = ((palette.laminate>>1)&0x7f7f7f00)+0x473a1fff
+            }
+        }
+    }
+    let finish = std.text.ascii_lower_str(stack.copper_finish)
+    if finish.starts_with("hasl") || finish.contains("tin") || finish.contains("silver") {
+        palette.finish = 0xc9ced1ff
+    } else if finish == "osp" || finish == "bare copper" { palette.finish = 0xb97440ff }
+    palette
+}
+
+fn texture(b:pcb.Board, side:svg.Side, box:svg.ViewBox, width:u64, height:u64) -> svg.Frame fails { std.Overflow, svg.InvalidSize } {
+    let opts = RenderOptions { style: svg.Options { theme: .Fab { side,mask:.Green,finish:.Enig } } }
+    let scene = to_svg_scene(b,opts)?
+    svg.board_texture(scene,side,stack_palette(b.setup.stackup,side),box,width,height)?
+}
+
+fn ray_scene(b:pcb.Board, move faces:Vec<RayFace>, options:RayCamera) -> RayScene fails { std.Overflow, svg.InvalidSize } {
+    let loops = pcb.outline_loops(b)?
+    let depth = if b.general.thickness > 0 { millimeter(b.general.thickness) } else { 1.6 }
+    let bounds = svg.Scene {}
+    let rings: Vec<Vec<svg.Point>> = []
+    for l in loops {
+        let path = loop_points(l)
+        if path.len() < 3 { continue }
+        for i in 0..path.len() {
+            wall(mut faces,surface_point(path[i]),surface_point(path[(i+1)%path.len()]),depth,false)
+        }
+        rings.push([vp(p) for p in path])
+    }
+    if rings.is_empty() { fail svg.InvalidSize {} }
+    bounds.outline(move rings,0)
+    let box = bounds.checked_view_box(svg.Options { only:[.Substrate], margin:0 })?
+    let target = (options.height.to_f64()*options.zoom*2.1).clamp(768.0,4096.0)
+    let aspect = box.width.to_f64()/box.height.to_f64()
+    let w = (target*aspect.min(1.0)).round().max(1.0).to_u64()
+    let h = (w.to_f64()/aspect).ceil().clamp(1.0,4096.0).to_u64()
+    let top = texture(b,.Top,box,w,h)?
+    let bottom = texture(b,.Bottom,box,w,h)?
+    let front_tent = tented(b.setup.extra,"front",true)
+    let back_tent = tented(b.setup.extra,"back",true)
+    for via in b.vias {
+        if via.kind == .Through && (!tented(via.extra,"front",front_tent) || !tented(via.extra,"back",back_tent)) {
+            barrel(mut faces,geom.Seg {a:via.at,b:via.at},via.drill,depth,true)
+        }
+    }
+    for footprint in b.footprints {
+        for p in footprint.pads {
+            if slot(pcb.pad_world(footprint,p)?,p) is .Some(s) {
+                barrel(mut faces,s,drill(p),depth,p.kind != .NpThruHole)
+            }
+        }
+    }
+    let count = faces.len()
+    let nodes = Vec.new<RayNode>()
+    if count > 0 { ray_tree(mut nodes,mut faces,0,count,0) }
+    let origin = xyz(millimeter(box.x),millimeter(box.y),0.0)
+    let center = origin.plus(xyz(millimeter(box.width),millimeter(box.height),-depth).times(0.5))
+    RayScene { top:move top,bottom:move bottom,center,depth,origin,
+        span:millimeter(std.num.max(box.width,box.height)),scale:w.to_f64()/millimeter(box.width),
+        nodes:move nodes,faces:move faces }
+}
+
+fn ray_board(scene:RayScene, origin:RayPoint, direction:RayPoint, mut hit:RayHit) {
+    if direction.z.abs() < 1.0e-12 { return }
+    for i in 0..2 {
+        let z = if i == 0 { 0.0 } else { -scene.depth }
+        let t = (z-origin.z)/direction.z
+        if t <= 0.00001 || t >= hit.depth { continue }
+        let point = origin.plus(direction.times(t)).minus(scene.origin)
+        let px = point.x*scene.scale
+        let py = point.y*scene.scale
+        if px < 0.0 || py < 0.0 || px >= scene.top.width.to_f64() || py >= scene.top.height.to_f64() { continue }
+        let idx = py.to_u64()*scene.top.width+px.to_u64()
+        let color = if z == 0.0 { scene.top.pixels[idx] } else { scene.bottom.pixels[idx] }
+        if color == 0 { continue }
+        hit.depth = t
+        hit.color = color
+        hit.normal = xyz(0.0,0.0,if direction.z < 0.0 { 1.0 } else { -1.0 })
+        hit.metal = if ((color >> 24) & 255) > ((color >> 16) & 255) { 0.78 } else { 0.12 }
+    }
+}
+
+fn unrotate(v:RayPoint, axis:u64, angle:f64) -> RayPoint {
+    let r = angle*std.f64.PI/180.0
+    let s = r.sin()
+    let c = r.cos()
+    match axis {
+        0 => xyz(v.x,v.y*c-v.z*s,v.z*c+v.y*s),
+        1 => xyz(v.x*c-v.z*s,v.y,v.z*c+v.x*s),
+        _ => xyz(v.x*c-v.y*s,v.y*c+v.x*s,v.z),
+    }
+}
+
+fn view_axis(options:RayCamera, initial:RayPoint) -> RayPoint {
+    let v = match options.side {
+        .Top => initial,
+        .Bottom => xyz(-initial.x,initial.y,-initial.z),
+        .Front => xyz(initial.x,initial.z,-initial.y),
+        .Back => xyz(-initial.x,-initial.z,-initial.y),
+        .Right => xyz(initial.z,-initial.x,-initial.y),
+        .Left => xyz(-initial.z,initial.x,-initial.y),
+    }
+    v = unrotate(v,0,options.rotate.x)
+    v = unrotate(v,1,options.rotate.y)
+    unrotate(v,2,options.rotate.z)
+}
+
+struct RayView { right: RayPoint, down: RayPoint, eye: RayPoint, center: RayPoint, scale: f64, distance: f64 }
+
+fn camera(scene: RayScene, o: RayCamera) -> RayView {
+    let right = view_axis(o,xyz(1.0,0.0,0.0))
+    let down = view_axis(o,xyz(0.0,1.0,0.0))
+    let eye = view_axis(o,xyz(0.0,0.0,1.0))
+    let distance = scene.span*1.25/o.zoom
+    let pan_unit = scene.span/12.8
+    let center = scene.center.plus(xyz(o.pivot.x,-o.pivot.y,o.pivot.z).times(10.0))
+        .minus(right.times(pan_unit*o.pan.x)).plus(down.times(pan_unit*o.pan.y)).minus(eye.times(pan_unit*o.pan.z))
+    RayView { right,down,eye,center,distance,scale:0.82842712474619*distance/o.height.to_f64() }
+}
+
+fn lit(scene: RayScene, point:RayPoint, n:RayPoint, view:RayPoint, albedo:RayPoint, metallic:f64,
+       direction:RayPoint, light:RayPoint, cast:bool) -> RayPoint {
+    let cosine = n.dot(direction)
+    if cosine <= 0.0 || light.x+light.y+light.z <= 0.0 { return xyz(0.0,0.0,0.0) }
+    let transmission = 1.0f64
+    if cast {
+        let shadow = RayHit {}
+        ray_board(scene,point,direction,mut shadow)
+        if shadow.color != 0 { return xyz(0.0,0.0,0.0) }
+        ray_faces(scene.nodes,scene.faces,point,direction,mut shadow,true)
+        if shadow.transmission < 0.001 { return xyz(0.0,0.0,0.0) }
+        transmission = shadow.transmission
+    }
+    let half = direction.plus(view).unit()
+    let peak = n.dot(half).max(0.0)
+    let p2 = peak*peak
+    let p4 = p2*p2
+    let p8 = p4*p4
+    let p16 = p8*p8
+    let gloss = p16*p16*(0.06+metallic*0.44)
+    albedo.times(cosine).plus(xyz(gloss,gloss,gloss)).mul(light).times(transmission)
+}
+
+@derive(Copy)
+struct RaySample { color:RayPoint, coverage:f64 }
+
+fn ray_sample(scene: RayScene, o:RayCamera, v:RayView, x:f64, y:f64, jitter:RayPoint) -> RaySample {
+    let dx = (x-o.width.to_f64()*0.5)*v.scale
+    let dy = (y-o.height.to_f64()*0.5)*v.scale
+    let offset = v.right.times(dx).plus(v.down.times(dy))
+    let origin = v.center.plus(v.eye.times(v.distance))
+    let dir = v.eye.times(-1.0)
+    if o.perspective { dir = dir.times(v.distance).plus(offset).unit() }
+    else { origin = origin.plus(offset).plus(v.eye.times(scene.span*5.0)) }
+    let result = RaySample { color:xyz(0.0,0.0,0.0),coverage:0.0 }
+    for _ in 0..32 {
+        let hit = RayHit {}
+        ray_board(scene,origin,dir,mut hit)
+        ray_faces(scene.nodes,scene.faces,origin,dir,mut hit,false)
+        if hit.color == 0 { break }
+        let weight = (1.0-result.coverage)*(hit.color&255).to_f64()/255.0
+        let surface = shade(scene,o,origin,dir,jitter,hit)
+        result.color = result.color.plus(surface.times(weight))
+        result.coverage += weight
+        if result.coverage > 0.9999 { return result }
+        origin = origin.plus(dir.times(hit.depth+0.00002))
+    }
+    if !o.transparent {
+        let t = y/o.height.to_f64()
+        let background = xyz(0.27,0.32,0.39).plus(xyz(0.28,0.29,0.30).times(t))
+        result.color = result.color.plus(background.times(1.0-result.coverage))
+        result.coverage = 1.0
+    }
+    result
+}
+
+fn shade(scene:RayScene, o:RayCamera, origin:RayPoint, dir:RayPoint, jitter:RayPoint, hit:RayHit) -> RayPoint {
+    let n = hit.normal
+    let p = origin.plus(dir.times(hit.depth)).plus(n.times(0.0002))
+    let c = hit.color
+    let base = xyz((c>>24).to_f64(),((c>>16)&255).to_f64(),((c>>8)&255).to_f64()).times(1.0/255.0)
+    let view = dir.times(-1.0)
+    let up = n.z >= 0.0
+    let l = if up { o.light_top } else { o.light_bottom }
+    let key = xyz(-0.28,-0.37,if up { 1.0 } else { -1.0 }).plus(jitter).unit()
+    let result = base.times(0.18)
+    result = result.plus(lit(scene,p,n,view,base,hit.metal,key,l,true))
+    let elevation = o.elevation*std.f64.PI/180.0
+    let side = xyz(0.894427*elevation.cos(),-0.447214*elevation.cos(),if up { elevation.sin() } else { -elevation.sin() })
+    result = result.plus(lit(scene,p,n,view,base,hit.metal,side.plus(jitter).unit(),o.light_side,o.high))
+    result = result.plus(lit(scene,p,n,view,base,hit.metal,view,o.light_camera,false))
+    result
+}
+
+fn channel(value:f64) -> u32 { (value*255.0).round().clamp(0.0,255.0).to_u32() }
+
+fn scan_rows(scene:RayScene, options:RayCamera, view:RayView, start:u64) -> Vec<u32> {
+    let end = std.num.min(options.height,start+8)
+    let row = Vec.with_capacity<u32>(options.width*(end-start))
+    let count = if options.high { 4u64 } else { 1u64 }
+    for y in start..end {
+        for x in 0..options.width {
+            let color = xyz(0.0,0.0,0.0)
+            let coverage:f64 = 0.0
+            for i in 0..count {
+                let u = if options.high { (i*2+1).to_f64()/8.0 } else { 0.5 }
+                let v = if options.high { match i { 0 => 0.375f64, 1 => 0.875, 2 => 0.125, _ => 0.625 } } else { 0.5 }
+                let jitter = xyz((u-0.5)*0.25,(v-0.5)*0.25,0.0)
+                let sample = ray_sample(scene,options,view,x.to_f64()+u,y.to_f64()+v,jitter)
+                color = color.plus(sample.color)
+                coverage += sample.coverage
+            }
+            if coverage == 0.0 { row.push(0); continue }
+            color = color.times(1.0/coverage)
+            row.push((channel(color.x)<<24) | (channel(color.y)<<16) | (channel(color.z)<<8) | channel(coverage/count.to_f64()))
+        }
+    }
+    move row
+}
+
+pub fn raytrace(b:pcb.Board, move models:Vec<RayFace>, options:RayCamera) -> svg.Frame needs { std.tasks.Tasks }
+    fails { std.Overflow, svg.InvalidSize } {
+    if options.width == 0 || options.height == 0 || options.width > 67108864/options.height ||
+        options.width > 32768 || options.height > 32768 || !options.zoom.is_finite() || options.zoom <= 0.0 {
+        fail svg.InvalidSize {}
+    }
+    let scene = ray_scene(b,move models,options)?
+    let view = camera(scene,options)
+    let rows = [i*8 for i in 0..(options.height+7)/8]
+    let stripes = std.tasks.par_map(rows) { y => scan_rows(scene,options,view,y) }
+    let pixels = Vec.with_capacity<u32>(options.width*options.height)
+    for stripe in stripes { for value in stripe { pixels.push(value) } }
+    svg.Frame { width:options.width,height:options.height,pixels:move pixels }
+}

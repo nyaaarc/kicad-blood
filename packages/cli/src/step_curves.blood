@@ -1,0 +1,154 @@
+namespace kicad
+
+@derive(Copy)
+struct StepVec { x: f64, y: f64, z: f64 }
+
+fn StepVec.plus(a: StepVec, b: StepVec) -> StepVec { StepVec { x:a.x+b.x, y:a.y+b.y, z:a.z+b.z } }
+fn StepVec.minus(a: StepVec, b: StepVec) -> StepVec { StepVec { x:a.x-b.x, y:a.y-b.y, z:a.z-b.z } }
+fn StepVec.times(a: StepVec, k: f64) -> StepVec { StepVec { x:a.x*k, y:a.y*k, z:a.z*k } }
+fn StepVec.dot(a: StepVec, b: StepVec) -> f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+fn StepVec.cross(a: StepVec, b: StepVec) -> StepVec {
+    StepVec { x:a.y*b.z-a.z*b.y, y:a.z*b.x-a.x*b.z, z:a.x*b.y-a.y*b.x }
+}
+fn StepVec.length(a: StepVec) -> f64 { a.dot(a).sqrt() }
+fn StepVec.unit(a: StepVec) -> StepVec fails { Problem } {
+    let length = a.length()
+    if length < 1e-12 { fail step_problem("degenerate axis") }
+    a.times(1.0/length)
+}
+fn StepVec.ray(a: StepVec) -> bridge_pcb.RayPoint {
+    bridge_pcb.RayPoint { x:a.x, y:a.y, z:a.z }
+}
+
+fn StepData.vector(data: StepData, id: u64, kind: str) -> StepVec fails { Problem } {
+    let item: view StepItem = data.items[id]
+    item.expect(kind,0)?
+    if item.numbers.len() != 3 { fail step_problem("expected 3 coordinates at #$id") }
+    let p = StepVec { x:item.numbers[0], y:item.numbers[1], z:item.numbers[2] }
+    if kind == "DIRECTION" { return p.unit()? }
+    let mm = p.times(data.scale)
+    if mm.length() > 100000.0 { fail step_problem("position out of range at #$id") }
+    mm
+}
+
+fn StepData.vertex(data: StepData, id: u64) -> StepVec fails { Problem } {
+    let v: view StepItem = data.items[id]
+    v.expect("VERTEX_POINT",1)?
+    data.vector(v.refs[0],"CARTESIAN_POINT")?
+}
+
+struct StepFrame { origin: StepVec, normal: StepVec, x: StepVec, y: StepVec }
+
+fn step_frame(origin: StepVec, normal: StepVec, reference: StepVec) -> StepFrame fails { Problem } {
+    let y = normal.cross(reference).unit()?
+    StepFrame { origin, normal, x:y.cross(normal), y }
+}
+
+fn StepData.frame(data: StepData, id: u64) -> StepFrame fails { Problem } {
+    let placement: view StepItem = data.items[id]
+    if placement.kind != "AXIS2_PLACEMENT_3D" || placement.refs.is_empty() || placement.refs.len() > 3 {
+        fail step_problem("invalid axis placement at #$id")
+    }
+    let origin = data.vector(placement.refs[0],"CARTESIAN_POINT")?
+    let normal = if placement.refs.len() >= 2 { data.vector(placement.refs[1],"DIRECTION")? }
+        else { StepVec { x:0.0, y:0.0, z:1.0 } }
+    let reference = if placement.refs.len() == 3 { data.vector(placement.refs[2],"DIRECTION")? }
+        else if normal.x.abs() < 0.9 { StepVec { x:1.0, y:0.0, z:0.0 } }
+        else { StepVec { x:0.0, y:1.0, z:0.0 } }
+    step_frame(origin,normal,reference)?
+}
+
+fn StepData.radius(data: StepData, item: StepItem) -> f64 fails { Problem } {
+    if item.numbers.len() != 1 || item.numbers[0] <= 0.0 || item.numbers[0]*data.scale > 100000.0 {
+        fail step_problem("invalid radius")
+    }
+    item.numbers[0]*data.scale
+}
+
+fn step_arc(mut points: Vec<StepVec>, frame: StepFrame, radius: f64, a: StepVec, b: StepVec, forward: bool) fails { Problem } {
+    let u = a.minus(frame.origin)
+    let end = b.minus(frame.origin)
+    if (u.length()-radius).abs() > 1e-5 || (end.length()-radius).abs() > 1e-5 ||
+        u.dot(frame.normal).abs() > 1e-5 || end.dot(frame.normal).abs() > 1e-5 {
+        fail step_problem("circle does not meet its vertices")
+    }
+    let v = frame.normal.cross(u)
+    let sweep = end.dot(v).atan2(end.dot(u))
+    if forward && sweep <= 0.0 { sweep += std.f64.TAU }
+    if !forward && sweep >= 0.0 { sweep -= std.f64.TAU }
+    let steps = ((sweep.abs()*24.0/std.f64.PI-1e-9).ceil().max(1.0)).to_u64()
+    for i in 1..steps {
+        let theta = sweep*i.to_f64()/steps.to_f64()
+        points.push(frame.origin.plus(u.times(theta.cos())).plus(v.times(theta.sin())))
+    }
+}
+
+fn StepData.wire(data: StepData, id: u64) -> Vec<StepVec> fails { Problem } {
+    let bound: view StepItem = data.items[id]
+    if bound.kind != "FACE_BOUND" && bound.kind != "FACE_OUTER_BOUND" || bound.refs.len() != 1 {
+        fail step_problem("invalid boundary #$id")
+    }
+    let _ = bound.forward()?
+    let wire: view StepItem = data.items[bound.refs[0]]
+    if wire.kind != "EDGE_LOOP" || wire.refs.is_empty() { fail step_problem("expected EDGE_LOOP") }
+    let points: Vec<StepVec> = []
+    let first = 0u64
+    let last = 0u64
+    for ref in wire.refs {
+        if points.len() >= 8192 { fail step_problem("too many edge samples") }
+        let oriented: view StepItem = data.items[ref]
+        oriented.expect("ORIENTED_EDGE",1)?
+        let edge: view StepItem = data.items[oriented.refs[0]]
+        edge.expect("EDGE_CURVE",3)?
+        let forward = oriented.forward()?
+        let same_sense = edge.forward()?
+        let start = if forward { edge.refs[0] } else { edge.refs[1] }
+        let end = if forward { edge.refs[1] } else { edge.refs[0] }
+        if first == 0 { first = start }
+        else if last != start { fail step_problem("disconnected loop at #$ref") }
+        last = end
+        let a = data.vertex(start)?
+        points.push(a)
+        let curve_id = edge.refs[2]
+        let geometry: view StepItem = data.items[curve_id]
+        if geometry.kind == "SURFACE_CURVE" || geometry.kind == "SEAM_CURVE" {
+            if geometry.refs.is_empty() { fail step_problem("missing 3D curve") }
+            curve_id = geometry.refs[0]
+        }
+        let curve: view StepItem = data.items[curve_id]
+        match curve.kind {
+            "LINE" => { curve.expect("LINE",2)? },
+            "B_SPLINE_CURVE_WITH_KNOTS" => {
+                if curve.numbers.is_empty() || curve.numbers[0] != 1.0 || curve.refs.len() != 2 {
+                    fail step_problem("unsupported spline curve #$curve_id")
+                }
+            },
+            "CIRCLE" => {
+                curve.expect("CIRCLE",1)?
+                step_arc(mut points,data.frame(curve.refs[0])?,data.radius(curve)?,a,data.vertex(end)?,forward == same_sense)?
+            },
+            _ => fail step_problem("unsupported curve ${curve.kind} at #$curve_id"),
+        }
+    }
+    if first != last || points.len() < 3 { fail step_problem("open or degenerate loop at #$id") }
+    move points
+}
+
+fn StepData.surface(data: StepData, id: u64) -> StepFrame fails { Problem } {
+    let surface: view StepItem = data.items[id]
+    if surface.kind == "PLANE" || surface.kind == "CYLINDRICAL_SURFACE" {
+        if surface.refs.len() != 1 { fail step_problem("invalid surface #$id") }
+        return data.frame(surface.refs[0])?
+    }
+    if surface.kind == "B_SPLINE_SURFACE_WITH_KNOTS" && surface.refs.len() == 4 &&
+        surface.numbers.len() >= 2 && surface.numbers[0] == 1.0 && surface.numbers[1] == 1.0 {
+        let origin = data.vector(surface.refs[0],"CARTESIAN_POINT")?
+        let u = data.vector(surface.refs[2],"CARTESIAN_POINT")?.minus(origin)
+        let v = data.vector(surface.refs[1],"CARTESIAN_POINT")?.minus(origin)
+        let normal = u.cross(v).unit()?
+        if normal.dot(data.vector(surface.refs[3],"CARTESIAN_POINT")?.minus(origin)).abs() < 1e-5 {
+            return step_frame(origin,normal,u)?
+        }
+    }
+    fail step_problem("unsupported surface ${surface.kind} at #$id")
+}

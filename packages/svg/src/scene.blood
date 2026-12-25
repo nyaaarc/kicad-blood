@@ -11,7 +11,7 @@ pub enum Layer {
     Substrate, BZone, BCu, In4Zone, In4Cu, In3Zone, In3Cu, In2Zone, In2Cu, In1Zone, In1Cu,
     FZone, FCu, BPad, FPad, Through, Drill,
     BMask, FMask, BPaste, FPaste, BSilk, FSilk, BFab, FFab,
-    EdgeCuts, BCourtyard, FCourtyard, Ratsnest, Drc,
+    EdgeCuts, Dwgs, Cmts, Eco1, Eco2, User(u64), BCourtyard, FCourtyard, Ratsnest, Drc,
     Border, Body, Symbol, Wire, Bus, Junction, Pin, PinText, NoConnect,
     Local, Hierarchical, Global, Power, Erc
 }
@@ -27,13 +27,15 @@ pub enum Finish { Enig, Hasl }
 
 @derive(Copy, Eq)
 pub enum Theme {
-    DefaultDark, Classic, Print,
+    DefaultDark, Classic, Print, SymbolEditor,
     Fab { side: Side, mask: Mask, finish: Finish }
 }
 
 pub struct Options {
     pub theme: Theme = .DefaultDark,
     pub margin: i64 = 1000000,
+    pub mirror: bool = false,
+    pub board_area: bool = false,
     pub hidden: Vec<Layer> = [],
     pub only: Vec<Layer> = []
 }
@@ -73,7 +75,8 @@ pub enum Shape {
     Circle { center: Point, radius: i64, stroke: i64 },
     Box(BoxShape), Arc(Arc),
     Polygon { rings: Vec<Vec<Point>> },
-    Text { at: Point, value: str, height: i64, rotation: f64, bold: bool = false }
+    Text { at: Point, value: str, height: i64, rotation: f64, bold: bool = false,
+           mirrored: bool = false, plot_width: i64 = 0, plot_height: i64 = 0 }
 }
 
 pub struct Item { pub layer: Layer, pub shape: Shape }

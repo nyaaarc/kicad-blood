@@ -210,6 +210,8 @@ pub struct Triple { x: f64, y: f64, z: f64 }
 pub struct Offset { x: i64, y: i64, z: i64 }
 pub struct Model {
     path: str
+    hide: bool = false
+    opacity: f64 = 1.0
     offset: Offset = Offset { x: 0, y: 0, z: 0 }
     scale: Triple = Triple { x: 1.0, y: 1.0, z: 1.0 }
     rotate: Triple = Triple { x: 0.0, y: 0.0, z: 0.0 }

@@ -194,7 +194,7 @@ priv fn draw(mut f: Frame, c: Camera, shape: Shape, color: u32) {
         },
         .Box(b) => rounded(mut f, c, b, color),
         .Polygon { rings } => polygon(mut f, c, rings, color),
-        .Text { at, value, height, rotation, bold } => stroke_text(mut f, c.project(at), value, height.to_f64() * c.scale, rotation, bold, color, c.mirror)
+        .Text { at, value, height, rotation, bold, mirrored, .. } => stroke_text(mut f, c.project(at), value, height.to_f64() * c.scale, rotation, bold, color, c.mirror, mirrored)
     }
 }
 
@@ -208,7 +208,7 @@ pub fn rasterize(scene: Scene, options: Options, width: u64, height: u64) -> Fra
     let bg = (options.theme.background() << 8) | 255
     let f = Frame { width, height, pixels: Vec.filled(width * height, bg) }
     let scale = std.f64.min(width.to_f64() / v.width.to_f64(), height.to_f64() / v.height.to_f64())
-    let c = Camera { origin: point(v.x, v.y), scale, mirror: options.theme.mirrored(),
+    let c = Camera { origin: point(v.x, v.y), scale, mirror: options.mirror || options.theme.mirrored(),
         left: (width.to_f64() - v.width.to_f64() * scale) / 2.0,
         top: (height.to_f64() - v.height.to_f64() * scale) / 2.0 }
     for layer in layers() {

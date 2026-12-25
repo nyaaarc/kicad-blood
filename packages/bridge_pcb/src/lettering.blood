@@ -8,10 +8,39 @@ struct Label {
     thickness: i64,
     bold: bool,
     mirror: bool,
+    plot_height: i64 = 0,
     columns: u64
 }
 
 fn label(at: geom.Pt, degrees: f64, value: str, extra: Vec<str>) -> Label {
+    sized_label(at,degrees,value,extra,false)
+}
+
+priv fn kicad_advance(code: u32) -> i64 {
+    if code > 127 { return 20 }
+    match code.to_u8() {
+        '`' => 8,
+        '!' | '\'' | ',' | '.' | ':' | ';' | 'I' | 'i' | 'j' => 10,
+        'l' => 11,
+        '^' | 'f' | 't' => 12,
+        'r' => 13,
+        '(' | ')' | '[' | '\\' | ']' | '{' | '}' => 14,
+        '~' => 15,
+        ' ' | '"' | '*' | 'J' | 'T' | '_' | 'v' | 'y' => 16,
+        'L' | 'k' | 's' | 'x' | 'z' => 17,
+        '?' | 'A' | 'F' | 'V' | 'Y' | 'c' | 'e' => 18,
+        'E' | 'a' | 'b' | 'd' | 'g' | 'h' | 'n' | 'o' | 'p' | 'q' | 'u' => 19,
+        '#' | 'B' | 'C' | 'D' | 'G' | 'K' | 'P' | 'R' => 21,
+        '/' | 'H' | 'N' | 'O' | 'Q' | 'U' | 'w' => 22,
+        '%' | 'M' | 'W' => 24,
+        '&' | '+' | '-' | '<' | '=' | '>' => 26,
+        '@' => 27,
+        'm' => 28,
+        _ => 20,
+    }
+}
+
+fn sized_label(at: geom.Pt, degrees: f64, value: str, extra: Vec<str>, plot: bool) -> Label {
     let height = 1000000i64
     let char_width = 0i64
     let thickness = 0i64
@@ -64,10 +93,19 @@ fn label(at: geom.Pt, degrees: f64, value: str, extra: Vec<str>) -> Label {
     let columns = 0u64
     for _ in value.chars() { columns += 6 }
     let width = columns.to_i64() * char_width / 7
+    let plot_height = 0i64
+    if plot {
+        let stroke = std.num.min(thickness,std.num.min(char_width,height)/4)
+        plot_height = (height+3*stroke)*117/100
+        width = 3*stroke-char_width/5
+        for code in value.chars() { width += (kicad_advance(code)*char_width+10)/21 }
+        if mirror { let swap = left; left = right; right = swap }
+    }
     let x = if left { 0i64 } else if right { -width } else { -width/2 }
-    let y = if top { 0i64 } else if bottom { -height } else { -height/2 }
+    let pad = std.num.max(0,plot_height-height)/2
+    let y = if top { pad } else if bottom { -height-pad } else { -height/2 }
     let start = world(pcb.Placement { at, rotation: degrees },pt(x,y))
-    Label { t: pcb.Placement { at: start, rotation: degrees }, height, char_width, width, thickness, bold, mirror, columns }
+    Label { t: pcb.Placement { at: start, rotation: degrees }, height, char_width, width, thickness, bold, mirror, columns, plot_height }
 }
 
 // Convert text directly into vector stroke segments from the shared CAD stroke font.

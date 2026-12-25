@@ -141,6 +141,52 @@ priv fn hidden(d: sexpr.Document, id: u64) -> bool fails { std.Malformed } {
     flag(d, id, "hide", false)?
 }
 
+pub struct PlotStyle {
+    height: i64 = 1270000
+    bold: bool = false
+    hidden: bool = false
+    horizontal: i64 = 0
+    vertical: i64 = 0
+    width: i64 = 152400
+    fill: str = ""
+}
+
+pub fn plot_style(extra: str) -> PlotStyle fails { std.Malformed, sexpr.SyntaxError } {
+    let style = PlotStyle {}
+    if extra.is_empty() { return move style }
+    let d = sexpr.parse("(style $extra)")?
+    style.hidden = hidden(d, 0)?
+    let effects = sub(d, 0, "effects")
+    if effects != 0 {
+        style.hidden = style.hidden || hidden(d, effects)?
+        let font = sub(d, effects, "font")
+        if font != 0 {
+            style.bold = flag(d, font, "bold", false)?
+            let size = sub(d, font, "size")
+            if size != 0 { style.height = nm(d, size, 1)? }
+        }
+        let justify = sub(d, effects, "justify")
+        if justify != 0 {
+            for i in items(d, justify, 1) {
+                match d.raw(i) {
+                    "left" => style.horizontal = -1, "right" => style.horizontal = 1,
+                    "top" => style.vertical = -1, "bottom" => style.vertical = 1,
+                    _ => {},
+                }
+            }
+        }
+    }
+    let stroke = sub(d, 0, "stroke")
+    if stroke != 0 {
+        let width = sub(d, stroke, "width")
+        if width != 0 { style.width = nm(d, width, 1)? }
+    }
+    if style.width == 0 { style.width = 152400 }
+    let fill = sub(d, 0, "fill")
+    if fill != 0 { style.fill = field(d, fill, "type")? }
+    move style
+}
+
 priv fn read_pin(d: sexpr.Document, id: u64) -> SymbolPin fails { std.Malformed } {
     let name = sub(d, id, "name")
     let number = sub(d, id, "number")

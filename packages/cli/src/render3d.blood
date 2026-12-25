@@ -1,0 +1,62 @@
+namespace kicad
+
+fn render_number(key:str, text:str, lo:f64, hi:f64) -> f64 fails { Problem } {
+    let v = std.num.parse_f64(text.trim()) ?? fail Problem { message:"Invalid number for $key" }
+    if !v.is_finite() || v < lo || v > hi { fail Problem { message:"Out of range value for $key" } }
+    v
+}
+
+fn render_vector(a:Args, key:str, default_value:bridge_pcb.RayPoint, light:bool) -> bridge_pcb.RayPoint fails { Problem } {
+    let .Some(raw) = a.render_flags.lookup(key) else { return default_value }
+    let text = if raw.len() >= 2 && raw.starts_with("'") && raw.ends_with("'") { raw[1..raw.len()-1].clone() } else { raw.clone() }
+    let values = text.split(",")
+    if light && values.len() == 1 {
+        let value = render_number(key,text,0.0,1.0)?
+        return bridge_pcb.RayPoint { x:value,y:value,z:value }
+    }
+    if values.len() != 3 { fail Problem { message:"Expected three comma-separated values for $key" } }
+    let lo = if light { 0.0f64 } else { -1.0e6f64 }
+    let hi = if light { 1.0f64 } else { 1.0e6f64 }
+    bridge_pcb.RayPoint { x:render_number(key,values[0],lo,hi)?,
+        y:render_number(key,values[1],lo,hi)?, z:render_number(key,values[2],lo,hi)? }
+}
+
+fn render_camera(a:Args) -> bridge_pcb.RayCamera fails { Problem, svg.InvalidSize } {
+    let o = bridge_pcb.RayCamera {}
+    if a.width != 0 { o.width = a.width }
+    if a.height != 0 { o.height = a.height }
+    if o.width > 32768 || o.height > 32768 || o.width > 67108864/o.height { fail svg.InvalidSize {} }
+    o.side = match a.render_flags.lookup("--side") ?? "top" {
+        "top" => .Top, "bottom" => .Bottom, "front" => .Front, "back" => .Back, "left" => .Left, "right" => .Right,
+        _ => fail Problem { message:"Expected top, bottom, front, back, left or right for --side" },
+    }
+    o.high = match a.render_flags.lookup("--quality") ?? "basic" {
+        "basic" => false, "high" => true,
+        _ => fail Problem { message:"Expected basic or high for --quality" },
+    }
+    o.transparent = match a.render_flags.lookup("--background") ?? "default" {
+        "default" | "transparent" => true, "opaque" => false,
+        _ => fail Problem { message:"Expected default, transparent or opaque for --background" },
+    }
+    o.perspective = a.render_flags.contains("--perspective")
+    o.zoom = render_number("--zoom",a.render_flags.lookup("--zoom") ?? "1",0.001,1000.0)?
+    o.elevation = render_number("--light-side-elevation",a.render_flags.lookup("--light-side-elevation") ?? "60",0.0,90.0)?
+    o.rotate = render_vector(a,"--rotate",o.rotate,false)?
+    o.pan = render_vector(a,"--pan",o.pan,false)?
+    o.pivot = render_vector(a,"--pivot",o.pivot,false)?
+    o.light_top = render_vector(a,"--light-top",o.light_top,true)?
+    o.light_bottom = render_vector(a,"--light-bottom",o.light_bottom,true)?
+    o.light_side = render_vector(a,"--light-side",o.light_side,true)?
+    o.light_camera = render_vector(a,"--light-camera",o.light_camera,true)?
+    o
+}
+
+fn render_3d(b: pcb.Board, a: Args) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Problem, std.sys.IoError, svg.InvalidSize, std.Overflow } {
+    let camera = render_camera(a)?
+    if !std.text.ascii_lower_str(a.output).ends_with(".png") { fail Problem { message:"pcb render requires a PNG output" } }
+    if pcb.outline_loops(b)?.is_empty() { fail Problem { message:"pcb render requires a closed Edge.Cuts outline" } }
+    let faces = load_models(b,a)?
+    let frame = bridge_pcb.raytrace(b,move faces,camera)?
+    std.sys.Fs.write_atomic(a.output,svg.encode_png(frame)?)?
+}

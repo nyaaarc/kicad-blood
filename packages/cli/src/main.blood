@@ -61,6 +61,7 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
         "version" => return "kicad-blood 0.1.0\n",
         "sexpr check" | "sexpr stats" => return inspect(a.input,a.action == "sexpr stats")?,
         "bench" => return bench(a)?,
+        "sym export svg" => return export_symbols(a)?,
         "import eagle" | "import easyeda" => {
             let text = std.sys.Fs.read_text(a.input)?
             let b = if a.action == "import eagle" { importers.import_eagle(text)? } else { importers.import_easyeda(text)? }
@@ -90,6 +91,7 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
                 let b = parse_board(std.sys.Fs.read_text(a.input)?)?
                 match a.action {
                     "pcb info" => return "${board_summary(b,a.input)}\n",
+                    "pcb inspect-footprint" => return inspect_footprint(b,a)?,
                     "pcb drc" => return board_report(b,a,"all")?,
                     "pcb export dsn" => {
                         std.sys.Fs.write_atomic(a.output,bridge_pcb.export_dsn_with_project(b,settings(a)?)?)?
@@ -130,8 +132,20 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     let a = try { parse_args(args)? } catch {
         Usage { message } => { std.sys.Stdio.eprintln("$message\nTry kicad-blood --help"); return 2 },
     }
+    if a.action == "pcb drc" || a.action == "pcb inspect-footprint" { a.library_config = host_library_config() }
+    if a.action == "pcb render" && !a.render_flags.contains("--model-dir") {
+        for name in ["KICAD10_3DMODEL_DIR","KICAD9_3DMODEL_DIR","KICAD8_3DMODEL_DIR","KISYS3DMOD"] {
+            if std.sys.Env.var_non_empty(name) is .Some(path) {
+                a.render_flags.insert(name.clone(),path.clone())
+            }
+        }
+    }
     let error = try {
         if a.action.ends_with(" serve") { serve(a)? }
+        else if a.action == "pcb render" {
+            let b = parse_board(std.sys.Fs.read_text(a.input)?)?
+            render_3d(b,a)?
+        }
         else {
             let text = execute(a)?
             if !text.is_empty() {

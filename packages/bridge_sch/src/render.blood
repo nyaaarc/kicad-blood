@@ -10,21 +10,38 @@ pub struct RenderOptions {
 }
 
 fn paper_size(paper: str, extra: str) -> Option<(i64, i64)> {
+    if paper == "User" {
+        let fields = std.text.split(extra.trim(), " ")
+        if fields.len() < 2 { return .None }
+        let w = geom.parse_mm(fields[0]) ?? return .None
+        let h = geom.parse_mm(fields[1]) ?? return .None
+        if w <= 0 || h <= 0 || w > 5000000000 || h > 5000000000 { return .None }
+        return .Some((w, h))
+    }
     let portrait = extra.contains("portrait")
     let dims: Option<(i64, i64)> = match paper {
-        "A4" => .Some((297000000, 210000000)),
+        "" | "A4" => .Some((297000000, 210000000)),
         "A3" => .Some((420000000, 297000000)),
         "A2" => .Some((594000000, 420000000)),
         "A1" => .Some((841000000, 594000000)),
+        "A0" => .Some((1189000000, 841000000)),
         "A5" => .Some((210000000, 148000000)),
         "A" | "USLetter" => .Some((279400000, 215900000)),
         "B" | "USLedger" => .Some((431800000, 279400000)),
+        "C" => .Some((558800000, 431800000)),
+        "D" => .Some((863600000, 558800000)),
+        "E" => .Some((1117600000, 863600000)),
         "USLegal" => .Some((355600000, 215900000)),
         _ => .None,
     }
     if dims is .Some((w, h)) {
         if portrait { .Some((h, w)) } else { .Some((w, h)) }
     } else { .None }
+}
+
+fn title_height(title: str) -> i64 {
+    let chars = std.num.max(1i64, std.text.char_count(title).to_i64())
+    std.num.min(3200000, 105000000 * 7 / (6 * chars))
 }
 
 fn draw_frame(mut scene: svg.Scene, sheet: sch.Schematic) {
@@ -47,7 +64,7 @@ fn draw_frame(mut scene: svg.Scene, sheet: sch.Schematic) {
     scene.line(.Border, svg.point(left, top + 18000000), svg.point(right, top + 18000000), pen)
     if sheet.title_block is .Some(tb) {
         if !tb.title.is_empty() {
-            scene.text_styled(.Border, svg.point(left + 2500000, top + 3000000), tb.title, 3200000, 0.0, true)
+            scene.text_styled(.Border, svg.point(left + 2500000, top + 3000000), tb.title, title_height(tb.title), 0.0, true)
         }
         let meta = ""
         if !tb.rev.is_empty() { meta.push("Rev ${tb.rev}") }

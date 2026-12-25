@@ -23,7 +23,72 @@ fn library_layer(a: str, b: str, flip: bool) -> bool {
     a == b
 }
 
-fn library_pad(a: pcb.Pad, b: pcb.Pad, flip: bool) -> bool {
+priv fn other_layers_present(a: Vec<str>, b: Vec<str>, flip: bool) -> bool {
+    for layer in a {
+        if layer.ends_with(".Cu") || layer.ends_with(".Mask") || layer.ends_with(".Paste") { continue }
+        let found = for other in b { if library_layer(layer,other,flip) { break true } } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+fn layer_set_matches(a: Vec<str>, b: Vec<str>, flip: bool, copper: Vec<str>) -> bool {
+    for layer in copper {
+        let other = if flip && layer == "F.Cu" { "B.Cu" } else if flip && layer == "B.Cu" { "F.Cu" } else { layer.clone() }
+        if on(a,layer) != on(b,other) { return false }
+    }
+    for suffix in ["Mask","Paste"] {
+        if on(a,"F.$suffix") != on(b,if flip { "B.$suffix" } else { "F.$suffix" }) ||
+            on(a,"B.$suffix") != on(b,if flip { "F.$suffix" } else { "B.$suffix" }) { return false }
+    }
+    other_layers_present(a,b,flip) && other_layers_present(b,a,flip)
+}
+
+fn library_vertex(a: geom.Pt, b: geom.Pt, flip: bool, placement: pcb.Placement) -> bool {
+    if placement.at == pcb.ORIGIN && placement.rotation == 0.0 { return library_point(a,b,flip) }
+    let p = b
+    if flip { p.y = 0i64.checked_sub(b.y) ?? return false }
+    let expected = pcb.world(p,placement) ?? return false
+    library_point(a,expected,false)
+}
+
+fn library_points(a: pcb.Points, b: pcb.Points, flip: bool, placement: pcb.Placement) -> bool {
+    if a.vertices.len() != b.vertices.len() || a.inserts.len() != b.inserts.len() { return false }
+    for i in 0..a.vertices.len() {
+        if !library_vertex(a.vertices[i],b.vertices[i],flip,placement) { return false }
+    }
+    for i in 0..a.inserts.len() {
+        if a.inserts[i].index != b.inserts[i].index { return false }
+        if a.inserts[i].arc is .Some(x) {
+            let .Some(y) = b.inserts[i].arc else { return false }
+            if !library_vertex(x.start,y.start,flip,placement) || !library_vertex(x.mid,y.mid,flip,placement) ||
+                !library_vertex(x.end,y.end,flip,placement) { return false }
+        } else if b.inserts[i].arc.is_some() || a.inserts[i].raw != b.inserts[i].raw { return false }
+    }
+    true
+}
+
+fn library_zone(a: pcb.Zone, b: pcb.Zone, flip: bool, placement: pcb.Placement, copper: Vec<str>) -> bool {
+    if a.name != b.name || (a.priority ?? 0) != (b.priority ?? 0) || a.min_thickness != b.min_thickness ||
+        a.polygons.len() != b.polygons.len() || !layer_set_matches(a.layers,b.layers,flip,copper) { return false }
+    if a.keepout is .Some(x) {
+        let .Some(y) = b.keepout else { return false }
+        if x.tracks != y.tracks || x.vias != y.vias || x.pads != y.pads ||
+            x.copperpour != y.copperpour || x.footprints != y.footprints { return false }
+    } else if b.keepout.is_some() || a.clearance != b.clearance || a.connect_pads != b.connect_pads { return false }
+    if a.fill is .Some(x) {
+        let .Some(y) = b.fill else { return false }
+        if x.mode != y.mode || x.thermal_gap != y.thermal_gap || x.thermal_bridge_width != y.thermal_bridge_width ||
+            x.hatch_gap != y.hatch_gap || x.hatch_thickness != y.hatch_thickness ||
+            x.smoothing != y.smoothing || x.radius != y.radius || x.island_removal_mode != y.island_removal_mode { return false }
+    } else if b.fill.is_some() { return false }
+    for i in 0..a.polygons.len() {
+        if !library_points(a.polygons[i].points,b.polygons[i].points,flip,placement) { return false }
+    }
+    true
+}
+
+fn library_pad(a: pcb.Pad, b: pcb.Pad, flip: bool, copper: Vec<str>) -> bool {
     if a.number != b.number || a.kind != b.kind || a.shape != b.shape || a.size != b.size ||
         !library_point(a.at,b.at,flip) { return false }
     let angle = if flip { -b.rotation } else { b.rotation }
@@ -34,18 +99,27 @@ fn library_pad(a: pcb.Pad, b: pcb.Pad, flip: bool) -> bool {
         let .Some(y) = b.drill else { return false }
         if x.oval != y.oval || x.size != y.size || !library_point(x.offset,y.offset,flip) { return false }
     } else if b.drill.is_some() { return false }
-    let front = if flip { "B.Cu" } else { "F.Cu" }
-    let back = if flip { "F.Cu" } else { "B.Cu" }
-    on(a.layers,"F.Cu") == on(b.layers,front) && on(a.layers,"B.Cu") == on(b.layers,back)
+    if !layer_set_matches(a.layers,b.layers,flip,copper) { return false }
+    if a.shape is .Custom | .Trapezoid {
+        let x = pcb.pad_geometry(a) ?? return false
+        let y = pcb.pad_geometry(b) ?? return false
+        if !library_point(x.delta,y.delta,flip) || !library_graphics(x.primitives,y.primitives,flip,true) { return false }
+    }
+    true
 }
 
 fn library_artwork(g: pcb.Graphic) -> bool {
     g.kind is .Line | .Rect | .Circle | .Arc | .Poly | .Curve
 }
 
-fn library_graphic(a: pcb.Graphic, b: pcb.Graphic, flip: bool) -> bool {
+fn graphic_filled(g: pcb.Graphic, primitive: bool) -> bool {
+    g.fill == "yes" || g.fill == "solid" || (primitive && g.kind == .Poly && g.fill.is_empty())
+}
+
+priv fn library_graphic(a: pcb.Graphic, b: pcb.Graphic, flip: bool, primitive: bool) -> bool {
     if a.kind != b.kind || !library_layer(a.layer,b.layer,flip) { return false }
-    if (a.fill == "yes" || a.fill == "solid") != (b.fill == "yes" || b.fill == "solid") { return false }
+    if primitive && (a.width ?? 0) != (b.width ?? 0) { return false }
+    if graphic_filled(a,primitive) != graphic_filled(b,primitive) { return false }
     if a.kind == .Circle { return library_point(a.center,b.center,flip) && library_point(a.end,b.end,flip) }
     if a.kind == .Rect {
         let x = close_coordinate(a.start.x,b.start.x) && close_coordinate(a.end.x,b.end.x) ||
@@ -55,11 +129,7 @@ fn library_graphic(a: pcb.Graphic, b: pcb.Graphic, flip: bool) -> bool {
         return x && y
     }
     if a.kind is .Poly | .Curve {
-        if a.points.vertices.len() != b.points.vertices.len() { return false }
-        for i in 0..a.points.vertices.len() {
-            if !library_point(a.points.vertices[i],b.points.vertices[i],flip) { return false }
-        }
-        return true
+        return library_points(a.points,b.points,flip,identity())
     }
     if a.kind == .Arc && !library_point(a.mid,b.mid,flip) { return false }
     (library_point(a.start,b.start,flip) && library_point(a.end,b.end,flip)) ||
@@ -67,6 +137,12 @@ fn library_graphic(a: pcb.Graphic, b: pcb.Graphic, flip: bool) -> bool {
 }
 
 pub fn footprint_matches(placed: pcb.Footprint, source: pcb.Footprint) -> bool {
+    let copper: Vec<str> = ["F.Cu","B.Cu"]
+    for i in 1..31 { copper.push("In$i.Cu") }
+    footprint_matches_on(placed,source,copper)
+}
+
+pub fn footprint_matches_on(placed: pcb.Footprint, source: pcb.Footprint, copper: Vec<str>) -> bool {
     if placed.attr.smd != source.attr.smd || placed.attr.through_hole != source.attr.through_hole ||
         placed.pads.len() != source.pads.len() || placed.zones.len() != source.zones.len() { return false }
     let flip = (placed.layer == "B.Cu") != (source.layer == "B.Cu")
@@ -74,25 +150,39 @@ pub fn footprint_matches(placed: pcb.Footprint, source: pcb.Footprint) -> bool {
     for i in 0..placed.pads.len() {
         let found = for k in 0..source.pads.len() {
             let j = (i+k) % source.pads.len()
-            if pads[j] || !library_pad(placed.pads[i],source.pads[j],flip) { continue }
+            if pads[j] || !library_pad(placed.pads[i],source.pads[j],flip,copper) { continue }
             pads[j] = true
             break true
         } else { false }
         if !found { return false }
     }
-    let artwork = Vec.filled(source.graphics.len(),false)
-    for i in 0..placed.graphics.len() {
-        if !library_artwork(placed.graphics[i]) { continue }
-        let found = for k in 0..source.graphics.len() {
-            let j = (i+k) % source.graphics.len()
-            if artwork[j] || !library_graphic(placed.graphics[i],source.graphics[j],flip) { continue }
+    if !library_graphics(placed.graphics,source.graphics,flip,false) { return false }
+    let zones = Vec.filled(source.zones.len(),false)
+    for area in placed.zones {
+        let found = for j in 0..source.zones.len() {
+            if zones[j] || !library_zone(area,source.zones[j],flip,pose(placed),copper) { continue }
+            zones[j] = true
+            break true
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn library_graphics(placed: Vec<pcb.Graphic>, source: Vec<pcb.Graphic>, flip: bool, primitive: bool) -> bool {
+    let artwork = Vec.filled(source.len(),false)
+    for i in 0..placed.len() {
+        if !library_artwork(placed[i]) { continue }
+        let found = for k in 0..source.len() {
+            let j = (i+k) % source.len()
+            if artwork[j] || !library_graphic(placed[i],source[j],flip,primitive) { continue }
             artwork[j] = true
             break true
         } else { false }
         if !found { return false }
     }
-    for j in 0..source.graphics.len() {
-        if !artwork[j] && library_artwork(source.graphics[j]) { return false }
+    for j in 0..source.len() {
+        if !artwork[j] && library_artwork(source[j]) { return false }
     }
     true
 }

@@ -249,7 +249,7 @@ fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
         "Ratsnest" => ratsnest(b,field(args,"net"))?,
         "RunDrc" => {
             check_board_geometry(b)?
-            let a = Args { action: "pcb drc", input: s.board_path.clone(), format: "json" }
+            let a = Args { action: "pcb drc", input: s.board_path.clone(), format: "json", library_config: host_library_config() }
             std.json.Value.parse(board_report(b,a,field(args,"severity"))?)?
         },
         _ => export_tool(s,b,cmd)?,

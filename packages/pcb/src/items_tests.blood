@@ -25,7 +25,7 @@ test "standalone footprint properties drills shapes graphics and models" {
         (pad "4" smd custom (at 1 2) (size 1 1) (layers "B.Cu") (options (anchor rect))
             (primitives (gr_circle (center 0 0) (end 1 0) (width 0.1))))
         (pad "5" smd rect (at 1 2) (size 1 1) (layers "B.Cu"))
-        (model "path\\asset.step" (offset (xyz 1 2 -0.001)) (scale (xyz 2 3 4))
+        (model "path\\asset.step" (hide yes) (offset (xyz 1 2 -0.001)) (scale (xyz 2 3 4))
             (rotate (xyz 90 0 45.5)) (opacity 0.9))
         (new_footprint_section (items "future"))) "#
     let fp = parse_footprint(input)?
@@ -53,6 +53,7 @@ test "standalone footprint properties drills shapes graphics and models" {
     assert f.pads[1].drill is .Some(hole) && !hole.oval && hole.size.x == hole.size.y
     assert f.models[0].path == "path\\asset.step" && f.models[0].offset.z == -1000
     assert f.models[0].rotate.z == 45.5 && f.models[0].scale.y == 3.0
+    assert f.models[0].hide && f.models[0].opacity == 0.9
     assert output.contains("(new_footprint_section (items \"future\"))")
     assert output.contains("(primitives (gr_circle") && output.contains("(color 1 2 3 1)")
 }

@@ -2,12 +2,30 @@ namespace svg
 
 /// Painter's order is independent of the file order. Preserve order inside each layer.
 priv fn layers() -> Vec<Layer> {
-    [.Substrate, .BZone, .BCu, .In4Zone, .In4Cu, .In3Zone, .In3Cu, .In2Zone, .In2Cu, .In1Zone, .In1Cu,
+    let order: Vec<Layer> = [.Substrate, .BZone, .BCu, .In4Zone, .In4Cu, .In3Zone, .In3Cu, .In2Zone, .In2Cu, .In1Zone, .In1Cu,
      .FZone, .FCu, .BPad, .FPad, .Through, .Drill,
      .BMask, .FMask, .BPaste, .FPaste, .BSilk, .FSilk, .BFab, .FFab,
-     .EdgeCuts, .BCourtyard, .FCourtyard, .Ratsnest, .Drc,
+     .EdgeCuts, .Dwgs, .Cmts, .Eco1, .Eco2, .BCourtyard, .FCourtyard, .Ratsnest, .Drc,
      .Border, .Body, .Symbol, .Wire, .Bus, .Junction, .Pin, .PinText, .NoConnect,
      .Local, .Hierarchical, .Global, .Power, .Erc]
+    for n in 1u64..=45 { order.push(.User(n)) }
+    move order
+}
+
+pub fn user_layer(name: str) -> Option<Layer> {
+    match name {
+        "Dwgs.User" | "User.Drawings" => .Some(.Dwgs),
+        "Cmts.User" | "User.Comments" => .Some(.Cmts),
+        "Eco1.User" | "User.Eco1" => .Some(.Eco1),
+        "Eco2.User" | "User.Eco2" => .Some(.Eco2),
+        _ => {
+            if name.starts_with("User.") && name.len() >= 6 && name.len() <= 7 {
+                let n = std.num.parse_u64(name[5..name.len()]) ?? 0
+                if n >= 1 && n <= 45 && name == "User.$n" { return .Some(.User(n)) }
+            }
+            .None
+        },
+    }
 }
 
 pub fn Layer.name(l: Layer) -> str {
@@ -19,7 +37,8 @@ pub fn Layer.name(l: Layer) -> str {
         .Through => "Through", .Drill => "Drill",
         .BMask => "B.Mask", .FMask => "F.Mask", .BPaste => "B.Paste", .FPaste => "F.Paste",
         .BSilk => "B.SilkS", .FSilk => "F.SilkS", .BFab => "B.Fab", .FFab => "F.Fab",
-        .EdgeCuts => "Edge.Cuts", .BCourtyard => "B.CrtYd",
+        .Dwgs => "Dwgs.User", .Cmts => "Cmts.User", .Eco1 => "Eco1.User", .Eco2 => "Eco2.User",
+        .User(n) => "User.$n", .EdgeCuts => "Edge.Cuts", .BCourtyard => "B.CrtYd",
         .FCourtyard => "F.CrtYd", .Ratsnest => "Ratsnest", .Drc => "DRC",
         .Border => "Border", .Body => "Body", .Symbol => "Symbol", .Wire => "Wire",
         .Bus => "Bus", .Junction => "Junction", .Pin => "Pin", .PinText => "PinText",
@@ -32,7 +51,7 @@ pub fn Options.visible(o: Options, l: Layer) -> bool {
     if !o.only.is_empty() { return o.only.contains(l) }
     if o.hidden.contains(l) { return false }
     if l is .In1Zone | .In1Cu | .In2Zone | .In2Cu | .In3Zone | .In3Cu | .In4Zone | .In4Cu |
-        .BMask | .FMask | .BPaste | .FPaste | .BFab | .FFab { return false }
+        .BMask | .FMask | .BPaste | .FPaste | .BFab | .FFab | .Dwgs | .Cmts | .Eco1 | .Eco2 | .User(_) { return false }
     if o.theme is .Fab { side, .. } {
         return match l {
             .BZone | .BCu | .BPad | .BSilk => side == .Bottom,
@@ -52,7 +71,7 @@ pub fn Theme.mirrored(t: Theme) -> bool {
 pub fn Theme.background(t: Theme) -> u32 {
     match t {
         .DefaultDark => 0x1d2027, .Classic => 0x000000,
-        .Print => 0xffffff, .Fab { .. } => 0x20242b
+        .Print | .SymbolEditor => 0xffffff, .Fab { .. } => 0x20242b
     }
 }
 
@@ -67,6 +86,12 @@ priv fn mask_colors(mask: Mask) -> (u32, u32) {
 pub fn Theme.color(t: Theme, l: Layer) -> u32 {
     if l == .Drill { return t.background() }
     if t == .Print { return if l == .Body { 0xffffff } else { 0 } }
+    if t == .SymbolEditor {
+        return match l {
+            .Body => 0xffffc2, .PinText | .Local => 0x006464,
+            _ => 0x840000
+        }
+    }
     if t is .Fab { mask, finish, .. } {
         let colors = mask_colors(mask)
         return match l {
@@ -98,6 +123,7 @@ pub fn Theme.color(t: Theme, l: Layer) -> u32 {
         .BPaste => 0x5c9ead, .FPaste => 0xb4a09a,
         .BFab => 0x7a8899, .FFab => 0xafbac8,
         .BSilk => 0xe276df, .FSilk => 0xf2f2f2, .EdgeCuts => 0xd0d200,
+        .Dwgs => 0xc2c2c2, .Cmts => 0x4584ea, .Eco1 => 0x46aa46, .Eco2 => 0xc2c200, .User(_) => 0xc2c2c2,
         .BCourtyard => 0x369494, .FCourtyard => 0xc2368b, .Ratsnest => 0x94d0eb,
         .Drc | .Erc => 0xff633f,
         .Border | .Symbol | .Pin | .Global | .Power => 0xf08080,

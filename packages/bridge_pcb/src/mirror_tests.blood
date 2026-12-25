@@ -1,0 +1,54 @@
+namespace bridge_pcb
+
+test "mirror uses the KiCad 9 board area and preserves back silk orientation" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb
+        (gr_rect (start 10 20) (end 40 50) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts"))
+        (gr_line (start 12 22) (end 14 33) (stroke (width 0.2) (type default)) (layer "Dwgs.User"))
+        (gr_text "BACK" (at 16 27) (layer "B.SilkS") (effects (font (size 1 1) (thickness 0.15)) (justify mirror)))
+        (footprint "Spot" (layer "F.Cu") (at 14 22 180)
+            (property "Reference" "R1" (at 0 5 180) (layer "F.Fab") (hide yes) (effects (font (size 1 1))))
+            (fp_text user "${REFERENCE}" (at 0 0 180) (layer "Dwgs.User") (effects (font (size 1 1) (thickness 0.15))))))"#)?
+    let opts = RenderOptions { style: svg.Options { board_area: true, mirror: true, only: [.BSilk,.Dwgs] } }
+    let doc = render_svg(b,opts)?
+    assert doc.contains("viewBox=\"0 0 30099000 30099000\"")
+    assert doc.contains("translate(-9950000 -19950000)")
+    assert doc.contains("translate(49999000 0) scale(-1 1)")
+    assert doc.contains("translate(4107143 0) scale(-1 1)") && doc.contains(">BACK</text>")
+    assert doc.contains("id=\"Dwgs.User\"") && !doc.contains("id=\"Edge.Cuts\"")
+    assert doc.contains("x1=\"12000000\" y1=\"22000000\" x2=\"14000000\" y2=\"33000000\"")
+    assert doc.contains("translate(12898810 21500000)") && doc.contains(">R1</text>")
+    assert !doc.contains("rotate(-180") && !doc.contains("rotate(180")
+    opts.style.only = [.Dwgs]
+    opts.style.mirror = false
+    let drawing = render_svg(b,opts)?
+    assert drawing.contains("viewBox=\"0 0 30099000 30099000\"")
+    assert !drawing.contains("scale(-1 1)") && !drawing.contains("BACK")
+}
+
+test "mirror accounts for the rotated fabrication field outside the selected layers" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb
+        (gr_line (start -15.25 0) (end 10 0) (stroke (width 0.05)) (layer "Dwgs.User"))
+        (footprint "Module" (layer "F.Cu") (at 146.15 46 -90)
+            (property "Reference" "U_BTAUDIO1" (at 0 0 -90) (layer "F.Fab")
+                (effects (font (size 0.8 0.8) (thickness 0.12))))))"#)?
+    let opts = RenderOptions { style: svg.Options { board_area: true, mirror: true, only: [.Dwgs] } }
+    let box = to_svg_scene(b,opts)?.checked_view_box(opts.style)?
+    assert box.x == -15275000 && box.width == 162102800
+}
+
+test "mirror drawing layers use canonical aliases and stay opt in" {
+    assert svg.user_layer("User.Drawings") == svg.user_layer("Dwgs.User")
+    assert svg.user_layer("User.Comments") == .Some(.Cmts)
+    assert svg.user_layer("Eco1.User") == .Some(.Eco1)
+    assert svg.user_layer("User.Eco2") == .Some(.Eco2)
+    assert svg.user_layer("User.45") == .Some(.User(45))
+    assert svg.user_layer("User.46").is_none()
+    assert svg.user_layer("User.0").is_none()
+    let b = pcb.parse_pcb(r#"(kicad_pcb
+        (gr_line (start 12 22) (end 14 33) (stroke (width 0.2)) (layer "User.Drawings"))
+        (gr_line (start 14 22) (end 12 33) (stroke (width 0.2)) (layer "User.5")))"#)?
+    let doc = render_svg(b,RenderOptions { style: svg.Options { only: [.Dwgs,.User(5)] } })?
+    assert doc.contains("id=\"Dwgs.User\"") && doc.contains("id=\"User.5\"")
+    let legacy = render_svg(b,RenderOptions {})?
+    assert !legacy.contains("id=\"Dwgs.User\"") && !legacy.contains("id=\"User.5\"")
+}

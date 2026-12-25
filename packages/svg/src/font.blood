@@ -316,10 +316,11 @@ pub fn glyph_strokes(code: u32) -> Vec<Stroke> {
     move out
 }
 
-priv fn stroke_text(mut f: Frame, at: XY, value: str, height: f64, angle: f64, bold: bool, color: u32, mirror: bool) {
+priv fn stroke_text(mut f: Frame, at: XY, value: str, height: f64, angle: f64, bold: bool, color: u32, mirror: bool, mirrored: bool) {
     let (sn, cs) = trig(angle)
     let unit = height / 7.0
     let radius = std.f64.max(0.65, height * (if bold { 0.095 } else { 0.072 }))
+    let span = if mirrored { std.text.char_count(value).to_f64() * 6.0 } else { 0.0 }
     let advance = 0.0f64
     for code in value.chars() {
         for s in glyph_strokes(code) {
@@ -327,6 +328,7 @@ priv fn stroke_text(mut f: Frame, at: XY, value: str, height: f64, angle: f64, b
             let uy = s.ay
             let vx = advance + s.bx
             let vy = s.by
+            if mirrored { ux = span - ux; vx = span - vx }
             let a = XY { x: at.x + (ux * cs - uy * sn) * unit, y: at.y + (ux * sn + uy * cs) * unit }
             let b = XY { x: at.x + (vx * cs - vy * sn) * unit, y: at.y + (vx * sn + vy * cs) * unit }
             capsule(mut f, a, b, radius, color, mirror)

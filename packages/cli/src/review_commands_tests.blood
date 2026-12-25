@@ -1,0 +1,34 @@
+namespace kicad
+
+test "review commands resolve outputs and preserve signed camera values" {
+    let a = parse_args(["pcb","render","--rotate","-45,0,20","--perspective","--width","1200",
+        "--model-dir","C:/Model Library","--background","transparent","--height","750","design.v1.kicad_pcb"])?
+    assert a.output == "design.v1-render.png" && a.width == 1200 && a.height == 750
+    assert a.render_flags.get("--rotate")? == "-45,0,20"
+    assert a.render_flags.get("--perspective")? == "yes"
+    assert a.render_flags.get("--model-dir")? == "C:/Model Library"
+    let svg = parse_args(["pcb","export","svg","-m","--page-size-mode","2","--exclude-drawing-sheet",
+        "--mode-single","--layers","B.Cu, Dwgs.User","--output","bottom.svg","board"])?
+    assert svg.mirror && svg.mode_single && svg.exclude_drawing_sheet && svg.page_size_mode == "2"
+    assert svg.layers == ["B.Cu","Dwgs.User"] && svg.output == "bottom.svg"
+    assert parse_args(["sch","export","pdf","boards/alpha.v1.kicad_sch"])?.output == "boards/alpha.v1.pdf"
+    let sym = parse_args(["sym","export","svg","-s","LM358","--include-hidden-pins","lib.kicad_sym"])?
+    assert sym.symbol == "LM358" && sym.include_hidden_pins && !sym.include_hidden_fields && sym.theme == "classic"
+    let placed = parse_args(["pcb","inspect-footprint","board","--ref","U12"])?
+    assert placed.reference == "U12" && placed.output.is_empty()
+}
+
+test "review flags reject ambiguous and unsupported requests" {
+    let rejected: Vec<Vec<str>> = [
+        ["pcb","render","b","--rotate","--perspective"],
+        ["pcb","render","b","--output","x","-o","y"],
+        ["pcb","export","svg","b","--mirror","-m"],
+        ["pcb","export","svg","b","--page-size-mode","1"],
+        ["pcb","export","png","b","--mirror"],
+        ["pcb","inspect-footprint","b"],
+        ["pcb","inspect-footprint","b","--ref","  "],
+        ["sym","export","svg","lib","--theme","fab-bottom"],
+        ["sch","export","pdf","s","--symbol","R"],
+    ]
+    for args in rejected { assert (try parse_args(args)).is_err() }
+}

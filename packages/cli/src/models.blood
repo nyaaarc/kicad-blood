@@ -1,0 +1,150 @@
+namespace kicad
+
+struct ModelRoots {
+    project: str
+    libraries: Vec<str> = []
+    versions: Map<str,str> = Map.new<str,str>()
+}
+
+fn model_roots(a: Args) -> ModelRoots {
+    let roots = ModelRoots { project: std.path.parent(a.input.replace("\\","/")) ?? "." }
+    if a.render_flags.lookup("--model-dir") is .Some(dir) && !dir.is_empty() {
+        roots.libraries.push(dir.replace("\\","/"))
+        return move roots
+    }
+    for key in ["KICAD10_3DMODEL_DIR","KICAD9_3DMODEL_DIR","KICAD8_3DMODEL_DIR","KISYS3DMOD"] {
+        if a.render_flags.lookup(key) is .Some(dir) && !dir.is_empty() {
+            let path = dir.replace("\\","/")
+            roots.versions.insert(key.clone(),path.clone())
+            if !roots.libraries.contains(path) { roots.libraries.push(move path) }
+        }
+    }
+    if roots.libraries.is_empty() {
+        roots.libraries = ["/usr/share/kicad/3dmodels","/usr/local/share/kicad/3dmodels",
+                           "/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels",
+                           "C:/Program Files/KiCad/10.0/share/kicad/3dmodels",
+                           "C:/Program Files/KiCad/9.0/share/kicad/3dmodels",
+                           "C:/Program Files/KiCad/8.0/share/kicad/3dmodels"]
+    }
+    move roots
+}
+
+fn model_candidates(roots: ModelRoots, name: str) -> Vec<str> needs { std.sys.Fs } {
+    if name.is_empty() || name.len() > 4096 { return [] }
+    let path = name.replace("\\","/")
+    let bases: Vec<str> = []
+    let relative = path.clone()
+    if path.starts_with("$") {
+        let prefix = path.split("/")[0]
+        if prefix.len() < 4 || prefix.len() == path.len() { return [] }
+        if !(prefix.starts_with(r#"${"#) && prefix.ends_with("}")) &&
+           !(prefix.starts_with("$(") && prefix.ends_with(")")) { return [] }
+        let key = prefix[2..prefix.len()-1]
+        relative = path[prefix.len()+1..path.len()].clone()
+        if key == "KIPRJMOD" { bases.push(roots.project.clone()) }
+        else if roots.versions.lookup(key) is .Some(base) { bases.push(base.clone()) }
+        else if key == "KISYS3DMOD" || (key.starts_with("KICAD") && key.ends_with("_3DMODEL_DIR") &&
+                (std.num.parse_u64(key[5..key.len()-12]) ?? 0) > 0) {
+            bases = roots.libraries.clone()
+        } else { return [] }
+    } else {
+        bases.push(roots.project.clone())
+        for dir in roots.libraries { bases.push(dir.clone()) }
+        if path.starts_with("/") || (path.len() > 2 && path.byte(1) == ':') {
+            for base in bases {
+                if path.starts_with("$base/") { return model_under(base,path[base.len()+1..path.len()].clone()) }
+            }
+            return []
+        }
+    }
+    let paths: Vec<str> = []
+    for base in bases {
+        for candidate in model_under(base,relative) { paths.push(candidate.clone()) }
+    }
+    move paths
+}
+
+fn model_under(root: str, relative: str) -> Vec<str> needs { std.sys.Fs } {
+    let path = root.clone()
+    let parts = relative.split("/")
+    if parts.len() > 64 { return [] }
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part == "." { continue }
+        if !safe_component(part) { return [] }
+        path = std.path.join(path,part)
+        if i+1 < parts.len() {
+            let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+            if !(info is .Some(entry) && entry.kind == .Dir) { return [] }
+        }
+    }
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".wrl") { return [path.clone(),"${stem(path)}.step","${stem(path)}.stp"] }
+    if lower.ends_with(".step") || lower.ends_with(".stp") { return [path.clone(),"${stem(path)}.wrl"] }
+    []
+}
+
+fn read_model_mesh(roots: ModelRoots, name: str) -> Vec<bridge_pcb.RayFace> needs { std.sys.Fs, std.sys.Stdio } {
+    let reason = "file not found or unsupported path (check --model-dir)"
+    for path in model_candidates(roots,name) {
+        let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let .Some(file) = info else { continue }
+        if file.kind != .File || file.len > 64000000 {
+            reason = "expected a regular file up to 64 MB"
+            continue
+        }
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(source) = text else { reason = "cannot read model text"; continue }
+        let faces = try {
+            if std.text.ascii_lower_str(path).ends_with(".wrl") { wrl_faces(source)? }
+            else { step_faces(source)? }
+        } catch {
+            Problem { message } => { reason = message.clone(); continue },
+        }
+        if !faces.is_empty() { return move faces }
+        reason = "no renderable faces"
+    }
+    std.sys.Stdio.eprintln("warning: skipping 3D model ${std.json.encode(name)}: $reason")
+    []
+}
+
+fn load_models(b: pcb.Board, a: Args) -> Vec<bridge_pcb.RayFace> needs { std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    if a.board_only { return [] }
+    let roots = model_roots(a)
+    let thickness = if b.general.thickness > 0 { b.general.thickness.to_f64()/1000000.0 } else { 1.6 }
+    let ids = Map.new<str,u64>()
+    let meshes: Vec<Vec<bridge_pcb.RayFace>> = []
+    let faces: Vec<bridge_pcb.RayFace> = []
+    let skipped = 0u64
+    let loaded = 0u64
+    for f in b.footprints {
+        for m in f.models {
+            if m.hide || m.opacity <= 0.0 { continue }
+            let id = ids.lookup(m.path) ?? meshes.len()
+            if id == meshes.len() {
+                ids.insert(m.path.clone(),id)
+                meshes.push(read_model_mesh(roots,m.path))
+            }
+            let mesh: view Vec<bridge_pcb.RayFace> = meshes[id]
+            if mesh.is_empty() { skipped += 1; continue }
+            if mesh.len()+faces.len() > 2000000 { fail Problem { message: "3D model scene exceeds 2 million triangles" } }
+            let t = model_placement(f,m,thickness)
+            for index in 0..mesh.len() {
+                let face = mesh[index]
+                let alpha = ((face.color & 255).to_f64()*m.opacity.min(1.0)).round().to_u32()
+                if alpha == 0 { continue }
+                let p = t.apply(face.a)
+                let q = t.apply(face.b)
+                let r = t.apply(face.c)
+                if !valid_model_point(p) || !valid_model_point(q) || !valid_model_point(r) {
+                    fail Problem { message: "3D model placement out of range" }
+                }
+                faces.push(bridge_pcb.RayFace { a: p, b: q, c: r, color: (face.color & 0xffffff00) | alpha, metal: face.metal })
+            }
+            loaded += 1
+        }
+    }
+    if skipped > 0 { std.sys.Stdio.write_err_bytes("warning: loaded $loaded model instances, skipped $skipped\n")? }
+    move faces
+}

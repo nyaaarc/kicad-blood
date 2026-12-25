@@ -25,7 +25,8 @@ fn check_board_libraries(b: pcb.Board, a: Args, input: bridge_pcb.DrcInput, mut 
         groups.insert(link.clone(),move indices)
     }
     if links.is_empty() { return }
-    let libraries = project_footprint_libraries(a)?
+    let copper = copper_layers(b)
+    let libraries = board_footprint_libraries(a,links)?
     for link in links {
         let parts = link.split(":")
         let library = parts[0]
@@ -34,9 +35,9 @@ fn check_board_libraries(b: pcb.Board, a: Args, input: bridge_pcb.DrcInput, mut 
         let source: Option<pcb.Footprint> = .None
         let problem = match resolve_footprint(libraries,link) {
             .Missing => "Footprint '$name' not found in library '$library'.",
-            .Unknown => "Cannot verify footprint '$link'. Library '$library' is not in the project library table.",
+            .Unknown => "Cannot verify footprint '$link'. Library '$library' is not in the project library table or global configuration.",
             .Disabled => "The footprint library '$library' is not enabled in the current configuration.",
-            .Unavailable => "Cannot verify footprint '$link' in the project library.",
+            .Unavailable => "Cannot verify footprint '$link' in the configured library.",
             .File(path) => {
                 source = load_library_footprint(path)
                 "Cannot read or parse footprint '$name' in library '$library'."
@@ -45,7 +46,7 @@ fn check_board_libraries(b: pcb.Board, a: Args, input: bridge_pcb.DrcInput, mut 
         for i in indices {
             let placed: view pcb.Footprint = b.footprints[input.board.items[i].owner-1]
             if source is .Some(fp) {
-                if compare && !bridge_pcb.footprint_matches(placed,fp) {
+                if compare && !bridge_pcb.footprint_matches_on(placed,fp,copper) {
                     drc.report_library_issue(mut report,input.board,input.rules,i,placed.at,
                         "lib_footprint_mismatch","Footprint '$name' does not match copy in library '$library'.")
                 }

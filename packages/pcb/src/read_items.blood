@@ -266,6 +266,8 @@ fn read_pad(d: sexpr.Document, id: u64, parent_rotation: f64) -> Pad fails { sex
 fn read_model(d: sexpr.Document, id: u64) -> Model fails { std.Malformed, std.Overflow } {
     let m = Model { path: first(d, id)? }
     for i in fields(d, id, 2) {
+        if key(d, i) == "hide" { m.hide = flag(d, i)?; continue }
+        if d.has_head(i, "opacity") { m.opacity = real(d, i, 1)?; continue }
         let .Some(j) = d.find_child(i, "xyz") else { m.extra.push(d.raw(i).to_owned()); continue }
         if d.has_head(i, "offset") {
             m.offset = Offset { x: nm(d, j, 1)?, y: nm(d, j, 2)?, z: nm(d, j, 3)? }

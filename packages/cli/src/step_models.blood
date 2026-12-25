@@ -1,0 +1,126 @@
+namespace kicad
+
+@derive(Copy)
+struct StepSection { u: i64, v: f64, p: StepVec }
+
+struct StepSpan { a: StepSection, b: StepSection }
+
+fn StepSpan.at(span: StepSpan, u: i64) -> StepSection {
+    let t = (u-span.a.u).to_f64()/(span.b.u-span.a.u).to_f64()
+    StepSection { u, v:span.a.v+(span.b.v-span.a.v)*t, p:span.a.p.plus(span.b.p.minus(span.a.p).times(t)) }
+}
+
+fn step_project(frame: StepFrame, radius: f64, p: StepVec) -> StepSection fails { Problem } {
+    let offset = p.minus(frame.origin)
+    let x = frame.x.dot(offset)
+    let y = frame.y.dot(offset)
+    let z = frame.normal.dot(offset)
+    if radius == 0.0 {
+        if z.abs() > 1e-5 { fail step_problem("nonplanar face boundary") }
+        return StepSection { u:(x*1e9).round().to_i64(), v:y, p }
+    }
+    if ((x*x+y*y).sqrt()-radius).abs() > 1e-5 { fail step_problem("boundary off cylinder") }
+    StepSection { u:(y.atan2(x)*1e9).round().to_i64(), v:z, p }
+}
+
+fn step_spans(mut spans: Vec<StepSpan>, frame: StepFrame, radius: f64, points: Vec<StepVec>) fails { Problem } {
+    let a = step_project(frame,radius,points[points.len()-1])?
+    for p in points {
+        let b = step_project(frame,radius,p)?
+        if a.u != b.u {
+            let lo = if a.u < b.u { a } else { b }
+            let hi = if a.u < b.u { b } else { a }
+            let pi = (std.f64.PI*1e9).round().to_i64()
+            if radius > 0.0 && hi.u-lo.u > pi {
+                let shifted = StepSection { u:lo.u+2*pi, v:lo.v, p:lo.p }
+                if shifted.u > hi.u {
+                    let seam = StepSpan { a:hi, b:shifted }.at(pi)
+                    if hi.u < pi { spans.push(StepSpan { a:hi, b:seam }) }
+                    if lo.u > -pi { spans.push(StepSpan { a:StepSection { u:-pi, v:seam.v, p:seam.p }, b:lo }) }
+                }
+            } else { spans.push(StepSpan { a:lo, b:hi }) }
+        }
+        a = b
+    }
+}
+
+struct StepMesh {
+    faces: Vec<bridge_pcb.RayFace> = []
+    work: u64 = 0
+}
+
+fn StepMesh.triangle(mut mesh: StepMesh, a: StepVec, b: StepVec, c: StepVec, forward: bool, color: u32) fails { Problem } {
+    if b.minus(a).cross(c.minus(a)).length() < 1e-12 { return }
+    if mesh.faces.len() >= 500000 { fail step_problem("triangle limit exceeded") }
+    mesh.faces.push(bridge_pcb.RayFace { a:a.ray(), b:if forward { b.ray() } else { c.ray() },
+        c:if forward { c.ray() } else { b.ray() }, color })
+}
+
+fn StepMesh.fill(mut mesh: StepMesh, spans: Vec<StepSpan>, forward: bool, color: u32) fails { Problem } {
+    let levels: Vec<i64> = []
+    for span in spans {
+        levels.push(span.a.u)
+        levels.push(span.b.u)
+    }
+    levels.sort_by { a,b => a.cmp(b) }
+    let active: Vec<u64> = []
+    for i in 1..levels.len() {
+        let left = levels[i-1]
+        let right = levels[i]
+        if left == right { continue }
+        mesh.work += spans.len()
+        if mesh.work > 30000000 { fail step_problem("tessellation budget exceeded") }
+        active.clear()
+        for index in 0..spans.len() {
+            let span: view StepSpan = spans[index]
+            if span.a.u <= left && span.b.u >= right { active.push(index) }
+        }
+        if active.len()%2 != 0 { fail step_problem("open surface boundary") }
+        active.sort_by { a,b =>
+            let ya = spans[a].at(left).v+spans[a].at(right).v
+            let yb = spans[b].at(left).v+spans[b].at(right).v
+            ya.cmp(yb)
+        }
+        let j = 0u64
+        while j < active.len() {
+            let a = spans[active[j]].at(left).p
+            let b = spans[active[j]].at(right).p
+            let c = spans[active[j+1]].at(right).p
+            let d = spans[active[j+1]].at(left).p
+            mesh.triangle(a,b,c,forward,color)?
+            mesh.triangle(a,c,d,forward,color)?
+            j += 2
+        }
+    }
+}
+
+fn step_faces(source: str) -> Vec<bridge_pcb.RayFace> fails { Problem } {
+    let data = step_data(source)?
+    let colors = step_colors(data)?
+    let mesh = StepMesh {}
+    for i in 0..data.items.len() {
+        let face: view StepItem = data.items[i]
+        if face.kind != "ADVANCED_FACE" && face.kind != "FACE_SURFACE" { continue }
+        if face.refs.len() < 2 { fail step_problem("missing face boundary or surface at #$i") }
+        let last = face.refs.len()-1
+        let id = face.refs[last]
+        let surface: view StepItem = data.items[id]
+        let frame = data.surface(id)?
+        let radius = if surface.kind == "CYLINDRICAL_SURFACE" { data.radius(surface)? } else { 0.0 }
+        let spans: Vec<StepSpan> = []
+        let count = 0u64
+        for j in 0..last {
+            let points = data.wire(face.refs[j])?
+            count += points.len()
+            mesh.work += points.len()
+            if count > 8192 || mesh.work > 30000000 { fail step_problem("face sample limit exceeded") }
+            step_spans(mut spans,frame,radius,points)?
+        }
+        let before = mesh.faces.len()
+        let color = if colors[i] == 0 { 0x969696ffu32 } else { colors[i] }
+        mesh.fill(spans,face.forward()?,color)?
+        if before == mesh.faces.len() { fail step_problem("degenerate face #$i") }
+    }
+    if mesh.faces.is_empty() { fail step_problem("no supported BREP faces") }
+    mesh.faces
+}

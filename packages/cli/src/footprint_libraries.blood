@@ -23,26 +23,48 @@ fn project_footprint_libraries(a: Args) -> Map<str, FootprintLibrary> needs { st
     fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
     let file = if a.project.is_empty() { a.input.clone() } else { a.project.clone() }
     let root = std.path.parent(file.replace("\\", "/")) ?? "."
-    let path = std.path.join(root, "fp-lib-table")
     let libraries = Map.new<str, FootprintLibrary>()
+    read_footprint_table(mut libraries,root,std.path.join(root,"fp-lib-table"),a.library_config,false,Set.new<str>())?
+    move libraries
+}
+
+fn board_footprint_libraries(a: Args, links: Vec<str>) -> Map<str, FootprintLibrary> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    let libraries = project_footprint_libraries(a)?
+    let table = a.library_config.table
+    if table.is_empty() { return move libraries }
+    let needed = Set.new<str>()
+    for link in links {
+        let parts = link.split(":")
+        if parts.len() == 2 && !libraries.contains(parts[0]) { let _ = needed.insert(parts[0].clone()) }
+    }
+    if !needed.is_empty() {
+        read_footprint_table(mut libraries,std.path.parent(table) ?? ".",table,a.library_config,true,needed)?
+    }
+    move libraries
+}
+
+fn read_footprint_table(mut libraries: Map<str, FootprintLibrary>, root: str, path: str, cfg: LibraryConfig,
+    global: bool, needed: Set<str>) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
     let info = try { std.sys.Fs.lstat(path)? } catch {
         std.sys.IoError { kind, .. } => {
-            if kind == .NotFound { return move libraries }
-            fail std.sys.IoError { kind, path: move path }
+            if kind == .NotFound { return }
+            fail std.sys.IoError { kind, path: path.clone() }
         },
     }
     if info.kind != .File { fail std.Malformed { at: 0 } }
     let table = importers.parse_library_table(std.sys.Fs.read_text(path)?)?
     if table.kind != .Footprints { fail std.Malformed { at: 0 } }
     for lib in table.libraries {
+        if global && !needed.contains(lib.name) { continue }
         if libraries.contains(lib.name) { fail std.Malformed { at: 0 } }
         let dir = if lib.disabled { FootprintLibrary.Disabled }
-            else if lib.kind == "KiCad" && library_directory(root, lib.uri) is .Some(base) {
+            else if lib.kind == "KiCad" && configured_directory(root,lib.uri,cfg,global) is .Some(base) {
                 FootprintLibrary.Directory(base.clone())
             } else { FootprintLibrary.Unavailable }
         libraries.insert(lib.name.clone(), move dir)
     }
-    move libraries
 }
 
 fn resolve_footprint(libraries: Map<str, FootprintLibrary>, link: str) -> FootprintLocation needs { std.sys.Fs } {

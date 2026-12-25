@@ -1,0 +1,142 @@
+namespace kicad
+
+test "STEP BREP preserves a recessed outline, drill openings, wall normals and face colors" {
+    let board = step.StepBoard {
+        name: "U1; #'7"
+        outline: step.polygon([
+            step.StepPoint { x:0, y:0 }, step.StepPoint { x:10000000, y:0 },
+            step.StepPoint { x:10000000, y:6000000 }, step.StepPoint { x:6000000, y:6000000 },
+            step.StepPoint { x:6000000, y:4000000 }, step.StepPoint { x:0, y:4000000 }
+        ])
+        holes: [step.StepHole { center:step.StepPoint { x:3000000, y:2000000 }, diameter:2000000 }]
+    }
+    let doc = step.write_step(board,step.StepOptions {
+        thickness:2000000, copper:step.StepColor { r:255, g:128, b:0 }
+    })?
+    let faces = step_faces(doc)?
+    let top = 0.0f64
+    let bottom = 0.0f64
+    let wall = 0u64
+    for f in faces {
+        let dx = f.b.x-f.a.x
+        let dy = f.b.y-f.a.y
+        let dz = f.b.z-f.a.z
+        let ex = f.c.x-f.a.x
+        let ey = f.c.y-f.a.y
+        let ez = f.c.z-f.a.z
+        let nz = dx*ey-dy*ex
+        if f.color == 0xff8000ff {
+            let nx = dy*ez-dz*ey
+            let ny = dz*ex-dx*ez
+            assert nx*(f.a.x-3.0)+ny*(f.a.y-2.0) < 0.0
+            assert nz.abs() < 1e-8
+            wall += 1
+        } else if nz.abs() > 1e-8 {
+            assert f.color == 0x126238ff
+            if f.a.z == 2.0 { assert nz > 0.0; top += nz*0.5 }
+            else { assert f.a.z == 0.0 && nz < 0.0; bottom -= nz*0.5 }
+        }
+    }
+    assert wall >= 64
+    assert (top-(48.0-std.f64.PI)).abs() < 0.01
+    assert (top-bottom).abs() < 1e-8
+}
+
+const STEP_DISK: str = r#"ISO-10303-21;
+HEADER; FILE_DESCRIPTION(('a; #77'';'),'2;1'); ENDSEC;
+DATA;
+#1 = ADVANCED_FACE('',(#2),#10,.T.);
+#2 = FACE_BOUND('',#3,.T.);
+#3 = EDGE_LOOP('',(#4));
+#4 = ORIENTED_EDGE('',*,*,#5,.F.);
+#5 = EDGE_CURVE('',#6,#6,#7,.T.);
+#6 = VERTEX_POINT('',#8);
+#7 = CIRCLE('',#9,1.E-03);
+#8 = CARTESIAN_POINT('',
+    (1.E-03,0.,0.));
+#9 = AXIS2_PLACEMENT_3D('',#11,#12,#13);
+#10 = PLANE('',#9);
+#11 = CARTESIAN_POINT('',(0.,0.,0.));
+#12 = DIRECTION('',(0.,0.,1.));
+#13 = DIRECTION('',(1.,0.,0.));
+#14 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.) );
+/* #1=PLANE('',#3); */
+#15 = OPEN_SHELL('',(#1));
+#16 = STYLED_ITEM('',(#17),#15);
+#17 = PRESENTATION_STYLE_ASSIGNMENT((#18));
+#18 = SURFACE_STYLE_USAGE(.BOTH.,#19);
+#19 = SURFACE_SIDE_STYLE('',(#20));
+#20 = SURFACE_STYLE_FILL_AREA(#21);
+#21 = FILL_AREA_STYLE('',(#22));
+#22 = FILL_AREA_STYLE_COLOUR('',#23);
+#23 = COLOUR_RGB('body',0.,0.5,1.);
+ENDSEC;END-ISO-10303-21;"#
+
+test "STEP BREP full circle, metre units, multiline records and inherited shell appearance" {
+    let faces = step_faces(STEP_DISK)?
+    let area = 0.0f64
+    for f in faces {
+        assert f.color == 0x0080ffff
+        area += ((f.b.x-f.a.x)*(f.c.y-f.a.y)-(f.b.y-f.a.y)*(f.c.x-f.a.x))*0.5
+    }
+    assert (area-std.f64.PI).abs() < 0.01
+}
+
+test "STEP BREP refuses dangling references, unsupported geometry, malformed and oversized records" {
+    for source in ["","DATA; #1=PLANE('',#2);","/*", "#1=STYLED_ITEM('",
+        STEP_DISK.replace("#13);","#99);"), STEP_DISK.replace("#23 =","#14 ="),
+        STEP_DISK.replace("PLANE(","TOROIDAL_SURFACE("), STEP_DISK.replace("CIRCLE(","ELLIPSE("),
+        STEP_DISK.replace("#23","#500001"), STEP_DISK.replace("1.E-03","1.E+500"),
+        STEP_DISK.replace("#6,#6","#4,#6"), STEP_DISK.replace("#9,1.E-03","#9,-1."),
+        STEP_DISK.replace("ENDSEC;END-ISO","END-ISO")] {
+        let result: Option<Vec<bridge_pcb.RayFace>> = try step_faces(source)
+        assert result.is_none()
+    }
+}
+
+test "STEP BREP handles StepUp planar degree-one splines and surface curves" {
+    let doc = r#"DATA;
+    #1=MANIFOLD_SOLID_BREP('',#2);
+    #2=CLOSED_SHELL('',(#3));
+    #3=ADVANCED_FACE('',(#4),#6,.T.);
+    #4=FACE_BOUND('',#5,.T.);
+    #5=EDGE_LOOP('',(#7,#8,#9,#10));
+    #6=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#11,#14),(#12,#13)),
+        .UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);
+    #7=ORIENTED_EDGE('',*,*,#19,.T.);
+    #8=ORIENTED_EDGE('',*,*,#20,.T.);
+    #9=ORIENTED_EDGE('',*,*,#21,.F.);
+    #10=ORIENTED_EDGE('',*,*,#22,.F.);
+    #11=CARTESIAN_POINT('',(0.,0.,0.));
+    #12=CARTESIAN_POINT('',(3.,0.,0.));
+    #13=CARTESIAN_POINT('',(2.,1.,1.));
+    #14=CARTESIAN_POINT('',(0.,1.,1.));
+    #15=VERTEX_POINT('',#11);
+    #16=VERTEX_POINT('',#12);
+    #17=VERTEX_POINT('',#13);
+    #18=VERTEX_POINT('',#14);
+    #19=EDGE_CURVE('',#15,#16,#23,.T.);
+    #20=EDGE_CURVE('',#16,#17,#24,.T.);
+    #21=EDGE_CURVE('',#18,#17,#25,.T.);
+    #22=EDGE_CURVE('',#15,#18,#26,.T.);
+    #23=SURFACE_CURVE('',#27,(#6),.CURVE_3D.);
+    #24=B_SPLINE_CURVE_WITH_KNOTS('',1,(#12,#13),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);
+    #25=LINE('',#14,#28);
+    #26=B_SPLINE_CURVE_WITH_KNOTS('',1,(#11,#14),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.PIECEWISE_BEZIER_KNOTS.);
+    #27=LINE('',#11,#28);
+    #28=VECTOR('',#29,1.);
+    #29=DIRECTION('',(1.,0.,0.));
+    ENDSEC;"#
+    let faces = step_faces(doc)?
+    let area = 0.0f64
+    for f in faces {
+        assert (f.a.y-f.a.z).abs() < 1e-9
+        area += ((f.b.x-f.a.x)*(f.c.y-f.a.y)-(f.b.y-f.a.y)*(f.c.x-f.a.x))*0.5
+    }
+    assert (area-2.5).abs() < 1e-9
+    for bad in [doc.replace("1,(#12,#13)","2,(#12,#13)"),doc.replace("(2.,1.,1.)","(2.,1.,2.)"),
+        doc.replace("#21,.F.","#21,.T."),doc.replace("(#3)","(#3,#6)"),doc.replace("ENDSEC;","#30=MAPPED_ITEM('',#2,#6);ENDSEC;")] {
+        let result: Option<Vec<bridge_pcb.RayFace>> = try step_faces(bad)
+        assert result.is_none()
+    }
+}

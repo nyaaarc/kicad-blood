@@ -1,0 +1,100 @@
+namespace kicad
+
+const PLOT_LIBRARY: str = r#"(kicad_symbol_lib (version 20241209) (generator "test")
+    (symbol "Pair"
+        (property "Reference" "U" (at -2 5 0) (effects (font (size 1 1)) (justify left)))
+        (property "Value" "A&B" (at 0 -5 0))
+        (property "Note" "secret" (at 2 1 0) (effects (hide yes)))
+        (symbol "Pair_0_0"
+            (rectangle (start -3 3) (end 3 -3) (stroke (width 0.25)) (fill (type background))))
+        (symbol "Pair_1_1"
+            (text "left<1>" (at 0 1 0) (effects (font (size 1 1) (bold yes))))
+            (pin input inverted (at -6 0 0) (length 3) (name "IN") (number "A1")))
+        (symbol "Pair_1_2" (text "alternate" (at 0 0 0)))
+        (symbol "Pair_2_1"
+            (pin output line (at 0 6 270) (length 3) (name "OUT") (number "B2"))
+            (pin input line (at 6 0 180) (length 3) hide (name "supply") (number "3"))))
+    (symbol "Alias" (extends "Pair") (property "Value" "child" (at 0 5 0)))
+    (symbol "Other" (pin_names (hide yes)) (pin_numbers hide)
+        (symbol "Other_1_1" (pin passive line (at 0 -2 90) (length 2) (name "skip") (number "99")))))"#
+
+test "symbol SVG selection plots common, unit-specific and alternate graphics with visible labels" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.write_text("test.kicad_sym", PLOT_LIBRARY)?
+        let args = parse_args(["sym","export","svg","test.kicad_sym","-s","Pair","-o","out/symbols"])?
+        assert execute(args)?.is_empty()
+        assert std.sys.Fs.list("out/symbols")?.len() == 4
+        let first = std.sys.Fs.read_text("out/symbols/Pair_unit1.svg")?
+        assert first.contains(">U?A</text>") && first.contains(">A&amp;B</text>")
+        assert first.contains(">left&lt;1&gt;</text>") && first.contains("font-weight=\"bold\"")
+        assert first.contains(">IN</text>") && first.contains(">A1</text>") && first.contains("<circle ")
+        assert !first.contains("secret") && !first.contains("alternate") && !first.contains(">OUT<")
+        let second = std.sys.Fs.read_text("out/symbols/Pair_unit2.svg")?
+        assert second.contains(">U?B</text>") && second.contains(">OUT</text>") && second.contains(">B2</text>")
+        assert second.contains("rotate(-90") && second.contains("y1=\"-6000000\"") && second.contains("y2=\"-3000000\"")
+        assert !second.contains("supply") && !second.contains(">IN<")
+        let alt = std.sys.Fs.read_text("out/symbols/Pair_unit1_demorgan.svg")?
+        assert alt.contains(">alternate<") && !alt.contains(">IN<")
+        for xml in [first, second, alt, std.sys.Fs.read_text("out/symbols/Pair_unit2_demorgan.svg")?] {
+            assert xml.contains("#ffffc2") && xml.contains("stroke-width=\"250000\"")
+            assert xml.starts_with("<svg ") && xml.ends_with("</svg>\n")
+        }
+    }
+}
+
+test "symbol SVG full library resolves inherited bodies and honors independent visibility controls" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.write_text("test.kicad_sym", PLOT_LIBRARY)?
+        let args = parse_args(["sym","export","svg","--include-hidden-pins","--black-and-white","test.kicad_sym"])?
+        assert execute(args)?.is_empty()
+        let pair = std.sys.Fs.read_text("Pair_unit2.svg")?
+        assert pair.contains(">supply<") && !pair.contains("secret")
+        assert pair.contains("#000000") && !pair.contains("#006464")
+        let alias = std.sys.Fs.read_text("Alias_unit1.svg")?
+        assert alias.contains(">child<") && alias.contains(">IN<") && alias.contains(">?</text>")
+        assert !alias.contains("A&amp;B")
+        let other = std.sys.Fs.read_text("Other_unit1.svg")?
+        assert other.contains("<line ") && !other.contains(">skip<") && !other.contains(">99<")
+        let fields = parse_args(["sym","export","svg","test.kicad_sym","--symbol","Pair","--include-hidden-fields","-t","dark"])?
+        assert execute(fields)?.is_empty()
+        let updated = std.sys.Fs.read_text("Pair_unit2.svg")?
+        assert updated.contains(">secret<") && !updated.contains("supply") && updated.contains("#1d2027")
+    }
+}
+
+test "symbol SVG pin decorations preserve KiCad clock notches, low polarity and no-connect crosses" {
+    let source = sch.parse_library(r#"(kicad_symbol_lib (symbol "Pins" (pin_numbers hide) (pin_names hide)
+        (symbol "Pins_1_1"
+            (pin input edge_clock_high (at -5 0 0) (length 5) (name "CLK") (number "1"))
+            (pin input clock_low (at 4 5 270) (length 5) (name "CLK2") (number "2"))
+            (pin output output_low (at 10 0 180) (length 5) (name "OUT") (number "3"))
+            (pin no_connect line (at 0 -5 90) (length 5) (name "NC") (number "4")))))"#)?
+    let plot = bridge_sch.SymbolPlot { unit: 1, multi_unit_reference: false }
+    let xml = bridge_sch.render_symbol_svg(source.symbols[0], [], plot)?
+    assert xml.contains("x1=\"-5000000\" y1=\"0\" x2=\"-1270000\" y2=\"0\"")
+    assert xml.contains("x1=\"4000000\" y1=\"-1270000\" x2=\"2730000\" y2=\"-1270000\"")
+    assert xml.contains("x1=\"5000000\" y1=\"-1270000\" x2=\"6270000\" y2=\"0\"")
+    assert xml.contains("x1=\"-381000\" y1=\"4619000\" x2=\"381000\" y2=\"5381000\"")
+}
+
+test "symbol SVG refuses missing selections, invalid units, collisions and unsafe geometry" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let args = parse_args(["sym","export","svg","test.kicad_sym","-o","out"])?
+        std.sys.write_text("test.kicad_sym", PLOT_LIBRARY)?
+        args.symbol = "pair"
+        let missing: Option<str> = try execute(args)
+        assert missing.is_none()
+        assert (try std.sys.Fs.list("out")).is_err()
+        args.symbol = ""
+        assert symbol_stem("A/B")? == "A B"
+        for data in [r#"(kicad_symbol_lib (symbol "A/B") (symbol "A B"))"#,
+                     r#"(kicad_symbol_lib (symbol "X" (symbol "X_99999999_1")))"#,
+                     r#"(kicad_symbol_lib (symbol "Y" (extends "Y")))"#,
+                     r#"(kicad_symbol_lib (symbol "Z" (symbol "Z_1_1" (circle (center 0 0) (radius 10000001)))))"#,
+                     "(kicad_sch)"] {
+            std.sys.write_text("test.kicad_sym", data)?
+            let result: Option<str> = try execute(args)
+            assert result.is_none()
+        }
+    }
+}

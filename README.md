@@ -104,6 +104,11 @@ sexpr stats FILE
 bench BOARD
 
 pcb info BOARD
+pcb inspect-footprint BOARD --ref REF [--project PRO] [-o JSON]
+pcb render BOARD [-o PNG] [--width PX] [--height PX] [--side top|bottom|front|back|left|right]
+    [--quality basic|high] [--background transparent|opaque] [--perspective] [--zoom N]
+    [--rotate X,Y,Z] [--pan X,Y,Z] [--pivot X,Y,Z] [--model-dir DIR]
+    [--light-top N] [--light-bottom N] [--light-side N] [--light-camera N] [--light-side-elevation DEGREES]
 pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schematic-parity] [--format report|json] [-o FILE]
 pcb fill-zones BOARD [--project PRO] [-o BOARD]
 pcb route BOARD [--project PRO] [--net NAME] [--allow-partial] [-o BOARD]
@@ -115,6 +120,7 @@ pcb export dsn BOARD [--project PRO] [-o FILE]
 pcb export step BOARD [--board-only] [-o FILE]
 pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
 pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
+    [--mirror] [--mode-single] [--page-size-mode 2] [--exclude-drawing-sheet]
 pcb export png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [--width PX] [--height PX] [-o FILE]
 pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
 
@@ -124,8 +130,11 @@ sch annotate ROOT [-o ROOT]
 sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
 sch export netlist ROOT [--format kicad|xml] [-o FILE]
 sch export spice ROOT [-o FILE]
+sch export pdf ROOT [-o FILE]
 sch export svg SHEET [-o FILE]
 sch export png SHEET [--width PX] [--height PX] [-o FILE]
+sym export svg LIBRARY [-o DIR] [--symbol NAME] [--theme classic|dark|bw]
+    [--black-and-white] [--include-hidden-pins] [--include-hidden-fields]
 
 import eagle FILE -o BOARD
 import easyeda FILE -o BOARD
@@ -135,7 +144,10 @@ mcp serve [--output-root DIR]
 
 - `BOARD` is a `.kicad_pcb`, `ROOT` is the hierarchy's root `.kicad_sch` and `SHEET` is one `.kicad_sch`. `SESSION` is a Specctra `.ses` file.
 - Checks discover same-stem project settings (`.kicad_pro`) and board DRC rules (`.kicad_dru`). Use `--project` and `--dru` to override their paths.
-- Reports go to stdout by default. Exports go beside the input and edits default to new files. Gerbers and drill use directories. Both top-level imports require `-o`.
+- Reports go to stdout by default. Exports go beside the input except for symbol SVGs, which default to the working directory. Edits default to new files. Gerbers and drill use directories. Both top-level imports require `-o`.
+- `pcb inspect-footprint` returns JSON with the placed footprint, library geometry in mm and a comparison status. Check `status` when `matches` is null. The project table takes precedence over the global table. Set `KICAD_BLOOD_FP_LIB_TABLE` to an absolute path to select a global table.
+- `pcb render` raytraces a PNG at the requested dimensions. Set `--model-dir` to the directory containing the KiCad `.3dshapes` folders. Check stderr for skipped models. For a flat plot, use `pcb export png` or `pcb export svg`. SVG page mode 2 crops to the board area.
+- `sch export pdf` follows the hierarchy from the root. `sym export svg` accepts a `.kicad_sym` library and writes one SVG per unit and body style.
 - `pcb export gerbers --subtract-soldermask` clears each side's mask openings from that side's silkscreen, even when exporting just the legend. Without the option, the silkscreen remains untrimmed.
 - `sexpr check` checks syntax only. `sexpr stats` reports bytes, node counts and depth. `bench` times the board pipeline.
 
@@ -173,11 +185,13 @@ After [the connectivity fix](https://github.com/nyaaarc/kicad-blood/commit/eb708
 
 Of the seven extra Blood findings on saved boards, **five were false positives**. Four internal seams used to encode holes in filled polygons had been mistaken for narrow copper. One via touched a keepout boundary without crossing it. Both checks were corrected.
 
-The two remaining [clearance findings](https://github.com/nyaaarc/kicad-blood/issues/5) are measurable. The pad and trace edges are 0.149802 mm apart against a 0.150 mm rule. KiCad 9.0.7 accepts both. Blood still reports them. [Project-local footprint checks](https://github.com/nyaaarc/kicad-blood/commit/b357b82) also restored the four missing ERC warnings. Global libraries remain unverified. The table above retains the original timings.
+The two remaining [clearance findings](https://github.com/nyaaarc/kicad-blood/issues/5) are measurable. The pad and trace edges are 0.149802 mm apart against a 0.150 mm rule. KiCad 9.0.7 accepts both. Blood still reports them. [Project-local footprint checks](https://github.com/nyaaarc/kicad-blood/commit/b357b82) also restored the four missing ERC warnings. The table above retains the original timings.
 
 KiCad 9.0.7 also checked a new [Blood zone fill](https://github.com/nyaaarc/kicad-blood/commit/11cc33f) on Rev 3.0 without refilling it. The previous 24 narrow-connection warnings dropped to zero, with zero opens and zero parity issues.
 
-After correcting DSN routing constraints and Gerber stencil and legend geometry, all [34 export cases](https://github.com/nyaaarc/kicad-blood/issues/10) passed the properties tested. These include routing classes, keepouts, pin membership, placement and drill coordinates, and selected Gerber primitives. The SVG comparison checks layer presence only. Full CAM geometry and downstream routing behavior still need independent review.
+The original [34 export checks](https://github.com/nyaaarc/kicad-blood/issues/10) covered selected properties. Comparing the final manufacturing images across four revisions found zero area difference on 16 copper, eight mask and eight paste layers at the audit precision. All eight silkscreen layers differed. The expanded checks also compare SVG geometry and DSN pad shapes, outlines and route protection. Downstream routing behavior remains untested.
+
+The [differential checks](scripts/differential.md) compare saved and deliberately broken designs against KiCad 9.0.7. The full GazeKVM checker comparison matched 12 of 14 cases. The same two clearance errors on both Rev 1.01 variants block a new timing report. The original estimate excludes the new render, plot and inspection commands.
 
 <details>
 <summary>View all nine operations and how the estimates were calculated</summary>
@@ -192,7 +206,7 @@ The sum treats concurrent jobs as serial. It includes process startup and file I
 
 ### Head-to-head vs. official KiCad 9.0.7
 
-Medians of 3–9 alternating cold-process runs (warm file cache) on one Ryzen 9 9955HX3D (Windows 11) against official C++ KiCad 9.0.7 on a 4.9 MB 4-layer board (100 × 94 mm, 280 footprints, 2,285 tracks, 482 vias, 45 zones, 7 schematic sheets; 0 DRC/ERC/parity findings in both tools). Both zone fillers run multi-threaded (`pcbnew.ZONE_FILLER` vs. Blood `std.tasks.PoolTasks`). `kicad-blood` skips KiCad's external library checks during DRC.
+Medians of 3–9 alternating cold-process runs (warm file cache) on one Ryzen 9 9955HX3D (Windows 11) against official C++ KiCad 9.0.7 on a 4.9 MB 4-layer board (100 × 94 mm, 280 footprints, 2,285 tracks, 482 vias, 45 zones, 7 schematic sheets, 0 DRC/ERC/parity findings in both tools). Both zone fillers run multi-threaded (`pcbnew.ZONE_FILLER` vs. Blood `std.tasks.PoolTasks`). The timed build skipped external library checks during DRC.
 
 | Operation | Workload | KiCad 9.0.7 | kicad-blood | Speedup |
 | --- | --- | ---: | ---: | ---: |
@@ -256,7 +270,9 @@ The [root executable](src/app.blood) supplies host capabilities to `kicad-cli`. 
 
 ## Limits
 
-- ERC and DRC can check project-local KiCad footprint libraries. Global libraries and inaccessible sources can produce verification warnings. DRC compares common pad and drawing geometry, with partial coverage of custom pads, internal layers and zones. Narrow contact checks cover straight traces against pads, vias and other straight traces. Reported chord widths can differ from KiCad's measurements.
+- Board DRC checks project and global KiCad footprint libraries. Inaccessible sources can produce verification warnings. The comparison covers pads, artwork geometry and zones. It omits text, properties, artwork stroke widths and 3D models. Narrow contact checks cover straight traces against pads, vias and other straight traces. Reported chord widths can differ from KiCad's measurements.
+- The 3D renderer accepts common VRML meshes and a subset of STEP faces including planes and cylinders. Unsupported assemblies, complex surfaces and missing models produce warnings. Check the model count before reviewing component placement. PNG dimensions are preserved up to 32,768 pixels per axis and 64 megapixels total. Lighting and materials approximate KiCad's. Board textures are limited to 4,096 pixels per axis.
+- PDF output uses page bookmarks and a simplified frame. The embedded font supports printable ASCII, Ω, µ and °. Other characters appear as `?`. Embedded images support non-interlaced 8-bit PNG and grayscale or RGB JPEG up to 16 megapixels. SVG text uses browser fonts, so lettering and margins can differ from KiCad's stroke plots.
 - The parser rejects non-uniform per-layer padstacks and chamfered pads. Plots draw knockout text as plain strokes.
 - Zone filling uses project netclass clearances. DRC checks custom `.kicad_dru` zone clearances that the filler does not apply.
 - [Input and output limits](ARCHITECTURE.md#input-and-output-boundaries) apply to large designs. The [interactive viewport](packages/gui/HOST.md) requires a host and does not enforce clearances during manual track placement.

@@ -64,10 +64,12 @@ priv fn emit_shape(mut out: str, shape: Shape) {
             }
             out.push("\"/>\n")
         },
-        .Text { at, value, height, rotation, bold } => {
+        .Text { at, value, height, rotation, bold, mirrored, plot_width, .. } => {
+            let width = if plot_width > 0 { plot_width } else { text_width(value, height) }
+            let reflect = if mirrored { " translate($width 0) scale(-1 1)" } else { "" }
             let weight = if bold { " font-weight=\"bold\"" } else { "" }
-            out.push("<text transform=\"translate(${at.x} ${at.y}) rotate($rotation)\" fill=\"currentColor\" ")
-            out.push("font-family=\"monospace\" font-size=\"$height\"$weight dominant-baseline=\"text-before-edge\" textLength=\"${text_width(value, height)}\" lengthAdjust=\"spacingAndGlyphs\" xml:space=\"preserve\">${escape(value)}</text>\n")
+            out.push("<text transform=\"translate(${at.x} ${at.y}) rotate($rotation)$reflect\" fill=\"currentColor\" ")
+            out.push("font-family=\"monospace\" font-size=\"$height\"$weight dominant-baseline=\"text-before-edge\" textLength=\"$width\" lengthAdjust=\"spacingAndGlyphs\" xml:space=\"preserve\">${escape(value)}</text>\n")
         }
     }
 }
@@ -82,9 +84,14 @@ pub fn render_svg_checked(scene: Scene, options: Options) -> str fails { Invalid
     let v = scene.checked_view_box(options)?
     let w = v.width.to_f64() / 1000000.0
     let h = v.height.to_f64() / 1000000.0
-    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}mm\" height=\"${h}mm\" viewBox=\"${v.x} ${v.y} ${v.width} ${v.height}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n"
-    out.push("<rect x=\"${v.x}\" y=\"${v.y}\" width=\"${v.width}\" height=\"${v.height}\" fill=\"${hex(options.theme.background())}\"/>\n")
-    if options.theme.mirrored() { out.push("<g transform=\"translate(${v.x * 2 + v.width} 0) scale(-1 1)\">\n") }
+    let x = if options.board_area { 0i64 } else { v.x }
+    let y = if options.board_area { 0i64 } else { v.y }
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}mm\" height=\"${h}mm\" viewBox=\"$x $y ${v.width} ${v.height}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n"
+    if options.board_area { out.push("<g transform=\"translate(${-v.x} ${-v.y})\">\n") }
+    else if options.theme != .SymbolEditor {
+        out.push("<rect x=\"${v.x}\" y=\"${v.y}\" width=\"${v.width}\" height=\"${v.height}\" fill=\"${hex(options.theme.background())}\"/>\n")
+    }
+    if options.mirror || options.theme.mirrored() { out.push("<g transform=\"translate(${v.x * 2 + v.width} 0) scale(-1 1)\">\n") }
     for layer in layers() {
         if !options.visible(layer) { continue }
         let opened = false
@@ -98,7 +105,8 @@ pub fn render_svg_checked(scene: Scene, options: Options) -> str fails { Invalid
         }
         if opened { out.push("</g>\n") }
     }
-    if options.theme.mirrored() { out.push("</g>\n") }
+    if options.mirror || options.theme.mirrored() { out.push("</g>\n") }
+    if options.board_area { out.push("</g>\n") }
     out.push("</svg>\n")
     out
 }

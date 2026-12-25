@@ -1,0 +1,203 @@
+namespace kicad
+
+fn inspect_point(p: geom.Pt) -> std.json.Value {
+    let o = std.json.object()
+    point(mut o,p,"")
+    o.finish()
+}
+
+fn inspect_points(points: pcb.Points) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    let j = 0u64
+    for i in 0..(points.vertices.len()+1) {
+        while j < points.inserts.len() && points.inserts[j].index == i {
+            if points.inserts[j].arc is .Some(arc) {
+                let o = std.json.object()
+                o.push("start",inspect_point(arc.start))
+                o.push("mid",inspect_point(arc.mid))
+                o.push("end",inspect_point(arc.end))
+                items.push(pair("arc",o.finish()))
+            } else { items.push(pair("raw",.Str(points.inserts[j].raw.clone()))) }
+            j += 1
+        }
+        if i < points.vertices.len() { items.push(inspect_point(points.vertices[i])) }
+    }
+    .List { items }
+}
+
+fn inspect_drawings(graphics: Vec<pcb.Graphic>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for g in graphics {
+        if g.kind == .Text && (g.text_kind == "reference" || g.text_kind == "value") { continue }
+        let o = std.json.object()
+        let kind = match g.kind {
+            .Line => "line", .Rect => "rect", .Circle => "circle", .Arc => "arc",
+            .Curve => "curve", .Poly => "poly", .Text => "text", .TextBox => "text_box", .Dimension => "dimension",
+        }
+        o.push("type",.Str(kind))
+        o.push("layer",.Str(g.layer.clone()))
+        inspect_length(mut o,"width",g.width)
+        if !g.fill.is_empty() { o.push("fill",.Str(g.fill.clone())) }
+        if !g.stroke_type.is_empty() { o.push("stroke",.Str(g.stroke_type.clone())) }
+        if g.kind is .Text | .TextBox {
+            o.push("text",.Str(g.text.clone()))
+            o.push("rotation",std.json.Value.from_f64(g.rotation))
+        }
+        if g.kind == .Text { o.push("at",inspect_point(g.at)) }
+        else if g.kind == .Circle {
+            o.push("center",inspect_point(g.center))
+            o.push("end",inspect_point(g.end))
+        } else if g.kind is .Poly | .Curve | .Dimension || !g.points.vertices.is_empty() {
+            o.push("points",inspect_points(g.points))
+        } else {
+            o.push("start",inspect_point(g.start))
+            if g.kind == .Arc { o.push("mid",inspect_point(g.mid)) }
+            o.push("end",inspect_point(g.end))
+        }
+        items.push(o.finish())
+    }
+    .List { items }
+}
+
+fn inspect_pad(f: pcb.Footprint, p: pcb.Pad) -> std.json.Value
+    fails { std.Overflow, std.Malformed, sexpr.SyntaxError } {
+    let o = std.json.object()
+    let kind = match p.kind {
+        .Smd => "smd", .ThruHole => "thru_hole", .NpThruHole => "np_thru_hole", .Connect => "connect",
+    }
+    let shape = match p.shape {
+        .Circle => "circle", .Rect => "rect", .Oval => "oval", .Trapezoid => "trapezoid",
+        .RoundRect => "roundrect", .Custom => "custom",
+    }
+    o.push("number",.Str(p.number.clone()))
+    o.push("type",.Str(kind))
+    o.push("shape",.Str(shape))
+    o.push("layers",names(p.layers))
+    o.push("at",inspect_point(p.at))
+    o.push("rotation",std.json.Value.from_f64(p.rotation))
+    let world = pcb.pad_world(f,p)?
+    o.push("world_at",inspect_point(world.at))
+    o.push("world_rotation",std.json.Value.from_f64(world.rotation))
+    o.push("size",inspect_point(p.size))
+    if p.drill is .Some(d) {
+        let drill = std.json.object()
+        drill.push("oval",.Bool(d.oval))
+        drill.push("size",inspect_point(d.size))
+        drill.push("offset",inspect_point(d.offset))
+        o.push("drill",drill.finish())
+    }
+    if p.roundrect_rratio is .Some(ratio) { o.push("roundrect_rratio",std.json.Value.from_f64(ratio)) }
+    if p.shape is .Custom | .Trapezoid {
+        let data = pcb.pad_geometry(p)?
+        if p.shape == .Custom {
+            o.push("anchor",.Str(if data.rectangular_anchor { "rect" } else { "circle" }))
+            o.push("primitives",inspect_drawings(data.primitives))
+        } else { o.push("rect_delta",inspect_point(data.delta)) }
+    }
+    o.finish()
+}
+
+fn inspect_length(mut o: std.json.ObjectBuilder, key: str, n: Option<i64>) {
+    if n is .Some(value) { o.push(key,std.json.Value.from_f64(geom.nm_to_mm(value))) }
+}
+
+fn inspect_zone(z: pcb.Zone) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name",.Str(z.name.clone()))
+    o.push("layers",names(z.layers))
+    o.push("priority",std.json.Value.from_i64(z.priority ?? 0))
+    o.push("connect_pads",.Str(z.connect_pads.clone()))
+    inspect_length(mut o,"clearance",z.clearance)
+    inspect_length(mut o,"min_thickness",z.min_thickness)
+    if z.fill is .Some(fill) {
+        let settings = std.json.object()
+        settings.push("mode",.Str(fill.mode.clone()))
+        settings.push("smoothing",.Str(fill.smoothing.clone()))
+        inspect_length(mut settings,"radius",fill.radius)
+        inspect_length(mut settings,"thermal_gap",fill.thermal_gap)
+        inspect_length(mut settings,"thermal_bridge_width",fill.thermal_bridge_width)
+        inspect_length(mut settings,"hatch_gap",fill.hatch_gap)
+        inspect_length(mut settings,"hatch_thickness",fill.hatch_thickness)
+        if fill.island_removal_mode is .Some(mode) { settings.push("island_removal_mode",std.json.Value.from_i64(mode)) }
+        o.push("fill",settings.finish())
+    }
+    let polygons = std.buf.new<std.json.Value>()
+    for p in z.polygons { polygons.push(inspect_points(p.points)) }
+    o.push("polygons",.List { items: polygons })
+    if z.keepout is .Some(k) {
+        let rules = std.json.object()
+        rules.push("tracks",.Str(k.tracks.clone()))
+        rules.push("vias",.Str(k.vias.clone()))
+        rules.push("pads",.Str(k.pads.clone()))
+        rules.push("copperpour",.Str(k.copperpour.clone()))
+        rules.push("footprints",.Str(k.footprints.clone()))
+        o.push("keepout",rules.finish())
+    }
+    o.finish()
+}
+
+fn inspect_copy(f: pcb.Footprint) -> std.json.Value fails { std.Overflow, std.Malformed, sexpr.SyntaxError } {
+    let o = std.json.object()
+    o.push("layer",.Str(f.layer.clone()))
+    o.push("smd",.Bool(f.attr.smd))
+    o.push("through_hole",.Bool(f.attr.through_hole))
+    o.push("at",inspect_point(f.at))
+    o.push("rotation",std.json.Value.from_f64(f.rotation))
+    let pads = std.buf.new<std.json.Value>()
+    for p in f.pads { pads.push(inspect_pad(f,p)?) }
+    let drawings = inspect_drawings(f.graphics)
+    let zones = std.buf.new<std.json.Value>()
+    for z in f.zones { zones.push(inspect_zone(z)) }
+    o.push("pad_count",std.json.Value.from_u64(f.pads.len()))
+    o.push("drawing_count",std.json.Value.from_u64(drawings.len()))
+    o.push("zone_count",std.json.Value.from_u64(f.zones.len()))
+    o.push("pads",.List { items: pads })
+    o.push("drawings",drawings)
+    o.push("zones",.List { items: zones })
+    o.finish()
+}
+
+fn inspect_footprint(b: pcb.Board, a: Args) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, Problem } {
+    let ref = a.reference
+    let .Some(index) = b.footprint_index(ref) else { fail Problem { message: "Unknown footprint reference '$ref'" } }
+    for i in (index+1)..b.footprints.len() {
+        if (b.footprints[i].property("Reference") ?? "") == ref { fail Problem { message: "Ambiguous footprint reference '$ref'" } }
+    }
+    let placed: view pcb.Footprint = b.footprints[index]
+    let link = placed.library_link
+    let o = std.json.object()
+    o.push("ref",.Str(ref.clone()))
+    o.push("library_link",.Str(link.clone()))
+    o.push("units",.Str("mm"))
+    let frames = std.json.object()
+    frames.push("pads",.Str("footprint"))
+    frames.push("drawings",.Str("footprint"))
+    frames.push("primitives",.Str("pad"))
+    frames.push("zones",.Str("world"))
+    o.push("coordinate_frames",frames.finish())
+    o.push("placed",inspect_copy(placed)?)
+    let library: std.json.Value = .Null
+    let matches: std.json.Value = .Null
+    let status = if !link.contains(":") || link.starts_with(":") { "unlinked" } else {
+        let libraries = board_footprint_libraries(a,[link.clone()])?
+        match resolve_footprint(libraries,link) {
+            .Missing => "missing_footprint",
+            .Unknown => "missing_library",
+            .Disabled => "disabled",
+            .Unavailable => "unavailable",
+            .File(path) => {
+                if load_library_footprint(path) is .Some(fp) {
+                    library = inspect_copy(fp)?
+                    let same = bridge_pcb.footprint_matches_on(placed,fp,copper_layers(b))
+                    matches = .Bool(same)
+                    if same { "match" } else { "mismatch" }
+                } else { "unreadable" }
+            },
+        }
+    }
+    o.push("status",.Str(status))
+    o.push("matches",matches)
+    o.push("library",library)
+    "${o.finish()}\n"
+}

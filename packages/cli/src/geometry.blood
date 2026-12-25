@@ -64,14 +64,18 @@ priv fn check_graphics(graphics: [sch.Graphic]) fails { Problem } {
     }
 }
 
+fn check_symbol_geometry(d: sch.SymbolDef) fails { Problem } {
+    check_nm(d.pin_names_offset ?? 0)?
+    for prop in d.properties { if prop.at is .Some(at) { check_point(at.point)? } }
+    for unit in d.units {
+        check_graphics(unit.graphics)?
+        for pin in unit.pins { check_point(pin.at.point)?; check_nm(pin.length)? }
+    }
+}
+
 fn check_sheet_geometry(s: sch.Schematic) fails { Problem } {
     check_graphics(s.graphics)?
-    for d in s.lib_symbols {
-        for unit in d.units {
-            check_graphics(unit.graphics)?
-            for pin in unit.pins { check_point(pin.at.point)?; check_nm(pin.length)? }
-        }
-    }
+    for d in s.lib_symbols { check_symbol_geometry(d)? }
     for sym in s.symbols {
         check_point(sym.at.point)?
         for prop in sym.properties { if prop.at is .Some(at) { check_point(at.point)? } }

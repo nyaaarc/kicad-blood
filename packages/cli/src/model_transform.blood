@@ -1,0 +1,65 @@
+namespace kicad
+
+fn model_point(x: f64, y: f64, z: f64) -> bridge_pcb.RayPoint { bridge_pcb.RayPoint { x, y, z } }
+
+struct ModelTransform {
+    x: bridge_pcb.RayPoint = bridge_pcb.RayPoint { x: 1.0, y: 0.0, z: 0.0 }
+    y: bridge_pcb.RayPoint = bridge_pcb.RayPoint { x: 0.0, y: 1.0, z: 0.0 }
+    z: bridge_pcb.RayPoint = bridge_pcb.RayPoint { x: 0.0, y: 0.0, z: 1.0 }
+    origin: bridge_pcb.RayPoint = bridge_pcb.RayPoint { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+fn ModelTransform.vector(t: ModelTransform, v: bridge_pcb.RayPoint) -> bridge_pcb.RayPoint {
+    model_point(t.x.x*v.x + t.y.x*v.y + t.z.x*v.z,
+                t.x.y*v.x + t.y.y*v.y + t.z.y*v.z,
+                t.x.z*v.x + t.y.z*v.y + t.z.z*v.z)
+}
+
+fn ModelTransform.apply(t: ModelTransform, p: bridge_pcb.RayPoint) -> bridge_pcb.RayPoint {
+    let v = t.vector(p)
+    model_point(v.x+t.origin.x, v.y+t.origin.y, v.z+t.origin.z)
+}
+
+fn ModelTransform.compose(t: ModelTransform, m: ModelTransform) -> ModelTransform {
+    ModelTransform { x: t.vector(m.x), y: t.vector(m.y), z: t.vector(m.z), origin: t.apply(m.origin) }
+}
+
+fn ModelTransform.scaled(t: ModelTransform, x: f64, y: f64, z: f64) -> ModelTransform {
+    t.compose(ModelTransform { x: model_point(x,0.0,0.0), y: model_point(0.0,y,0.0), z: model_point(0.0,0.0,z) })
+}
+
+fn ModelTransform.rotated(t: ModelTransform, axis: bridge_pcb.RayPoint, angle: f64) -> ModelTransform {
+    if angle == 0.0 { return t.clone() }
+    let length = (axis.x*axis.x + axis.y*axis.y + axis.z*axis.z).sqrt()
+    if length == 0.0 { return t.clone() }
+    let x = axis.x/length
+    let y = axis.y/length
+    let z = axis.z/length
+    let c = angle.cos()
+    let s = angle.sin()
+    let d = 1.0-c
+    t.compose(ModelTransform {
+        x: model_point(c+x*x*d, y*x*d+z*s, z*x*d-y*s),
+        y: model_point(x*y*d-z*s, c+y*y*d, z*y*d+x*s),
+        z: model_point(x*z*d+y*s, y*z*d-x*s, c+z*z*d)
+    })
+}
+
+fn model_placement(f: pcb.Footprint, m: pcb.Model, thickness: f64) -> ModelTransform {
+    let back = f.layer == "B.Cu"
+    let mm = 0.000001
+    let rad = std.f64.PI / 180.0
+    let axes = ModelTransform {}
+    let world = ModelTransform { origin: model_point(f.at.x.to_f64()*mm, f.at.y.to_f64()*mm,
+                                                     if back { -thickness } else { 0.0 }) }
+    let fp = world.scaled(1.0,-1.0,1.0).rotated(axes.z, f.rotation*rad)
+    if back { fp = fp.scaled(1.0,-1.0,-1.0) }
+    let o = m.offset
+    fp.origin = fp.apply(model_point(o.x.to_f64()*mm, o.y.to_f64()*mm, o.z.to_f64()*mm))
+    fp.rotated(axes.z, -m.rotate.z*rad).rotated(axes.y, -m.rotate.y*rad).rotated(axes.x, -m.rotate.x*rad)
+        .scaled(m.scale.x, m.scale.y, m.scale.z)
+}
+
+fn valid_model_point(p: bridge_pcb.RayPoint) -> bool {
+    p.x.abs() <= 10000000.0 && p.y.abs() <= 10000000.0 && p.z.abs() <= 10000000.0
+}

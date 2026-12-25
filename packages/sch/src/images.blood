@@ -1,0 +1,25 @@
+namespace sch
+
+pub struct EmbeddedImage {
+    at: geom.Pt
+    scale: i64
+    data: str
+}
+
+pub fn embedded_images(sheet: Schematic) -> Vec<EmbeddedImage> fails { std.Malformed, sexpr.SyntaxError } {
+    let out: Vec<EmbeddedImage> = []
+    if !sheet.extra.contains("image") { return move out }
+    let d = sexpr.parse("(root${sheet.extra})")?
+    for i in items(d, 0, 1) {
+        if head(d, i) != "image" { continue }
+        let at = point(d, sub(d, i, "at"))?
+        let size = sub(d, i, "scale")
+        let scale = if size == 0 { 1000000i64 } else { nm(d, size, 1)? }
+        let data = ""
+        let payload = sub(d, i, "data")
+        if payload == 0 || scale <= 0 { fail std.Malformed { at: d.node(i).start } }
+        for j in items(d, payload, 1) { data.push(d.value(j)?) }
+        out.push(EmbeddedImage { at, scale, data: move data })
+    }
+    move out
+}

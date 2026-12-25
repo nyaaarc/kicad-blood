@@ -1,0 +1,193 @@
+namespace kicad
+
+struct StepItem {
+    kind: str = ""
+    refs: Vec<u64> = []
+    numbers: Vec<f64> = []
+    sense: Option<bool> = .None
+}
+
+struct StepData {
+    items: Vec<StepItem> = []
+    scale: f64 = 0.0
+}
+
+fn step_problem(reason: str) -> Problem { Problem { message: "STEP: $reason" } }
+
+fn step_id(token: str) -> u64 fails { Problem } {
+    let n = std.num.parse_u64(token) ?? 0
+    if n == 0 || n > 500000 { fail step_problem("invalid or oversized entity ID") }
+    n
+}
+
+fn step_statement(s: str, mut at: u64) -> str fails { Problem } {
+    let text = ""
+    while at < s.len() {
+        let b = s.byte(at)
+        at += 1
+        if b == ';' { return move text }
+        if b <= 32 { continue }
+        if b == '/' && at < s.len() && s.byte(at) == '*' {
+            at += 1
+            while at+1 < s.len() && !(s.byte(at) == '*' && s.byte(at+1) == '/') { at += 1 }
+            if at+1 >= s.len() { fail step_problem("unterminated comment") }
+            at += 2
+        } else if b == 39 {
+            while at < s.len() && s.byte(at) != 39 { at += 1 }
+            if at == s.len() { fail step_problem("unterminated string") }
+            at += 1
+        } else {
+            let start = at-1
+            while at < s.len() {
+                let ch = s.byte(at)
+                if ch <= 32 || ch == ';' || ch == '/' || ch == 39 { break }
+                at += 1
+            }
+            text.push(s[start..at])
+        }
+    }
+    if !text.is_empty() { fail step_problem("truncated statement") }
+    move text
+}
+
+fn step_record(mut data: StepData, row: str) fails { Problem } {
+    let eq = row.find("=") ?? 0
+    let open = row.find("(") ?? 0
+    if eq < 2 || open <= eq || !row.ends_with(")") { fail step_problem("malformed entity") }
+    let id = step_id(row[1..eq])?
+    if data.items.len() <= id {
+        data.items.reserve(id+1-data.items.len())
+        while data.items.len() <= id { data.items.push(StepItem {}) }
+    }
+    if !data.items[id].kind.is_empty() { fail step_problem("duplicate #$id") }
+    let kind = if open == eq+1 { "COMPLEX" } else { row[eq+1..open].clone() }
+    match kind {
+        "ITEM_DEFINED_TRANSFORMATION" | "MAPPED_ITEM" | "BREP_WITH_VOIDS" | "FACETED_BREP" |
+        "TESSELLATED_SHAPE_REPRESENTATION" => fail step_problem("unsupported $kind"),
+        _ => {},
+    }
+    if row.contains("LENGTH_UNIT(") || kind == "SI_UNIT" && row.contains(".METRE.") {
+        let scale = if row.contains("SI_UNIT(.MILLI.,.METRE.)") { 1.0 }
+            else if row.contains("SI_UNIT($$,.METRE.)") { 1000.0 }
+            else if row.contains("SI_UNIT(.CENTI.,.METRE.)") { 10.0 }
+            else if row.contains("SI_UNIT(.MICRO.,.METRE.)") { 0.001 }
+            else { fail step_problem("unsupported length unit") }
+        if data.scale != 0.0 && data.scale != scale { fail step_problem("mixed length units") }
+        data.scale = scale
+    }
+    let item = StepItem { kind: move kind }
+    let numeric = match item.kind {
+        "CARTESIAN_POINT" | "DIRECTION" | "CIRCLE" | "CYLINDRICAL_SURFACE" | "COLOUR_RGB" |
+        "B_SPLINE_CURVE_WITH_KNOTS" | "B_SPLINE_SURFACE_WITH_KNOTS" => true,
+        _ => false,
+    }
+    let depth = 0u64
+    let start = open
+    for i in open..row.len() {
+        let b = row.byte(i)
+        if b != '(' && b != ')' && b != ',' { continue }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            if depth == 0 { fail step_problem("unbalanced parentheses") }
+            depth -= 1
+        }
+        if i > start {
+            let token: view str = row[start..i]
+            if token.starts_with("#") { item.refs.push(step_id(token[1..token.len()])?) }
+            else if token == ".T." || token == ".F." { item.sense = .Some(token == ".T.") }
+            else if numeric && !(token.starts_with(".") && token.ends_with(".")) && token != "$$" && token != "*" {
+                let parsed: Option<f64> = try std.num.parse_f64(token)
+                let .Some(v) = parsed else { fail step_problem("invalid number in #$id") }
+                if !v.is_finite() || v.abs() > 1e9 { fail step_problem("number out of range in #$id") }
+                item.numbers.push(v)
+            }
+        }
+        start = i+1
+    }
+    if depth != 0 { fail step_problem("unbalanced parentheses") }
+    data.items[id] = move item
+}
+
+fn step_data(source: str) -> StepData fails { Problem } {
+    if source.len() > 16777216 { fail step_problem("model exceeds 16 MiB") }
+    let data = StepData {}
+    let at = 0u64
+    let in_data = false
+    while at < source.len() {
+        let row = step_statement(source,mut at)?
+        if row == "DATA" { in_data = true }
+        else if row == "ENDSEC" { in_data = false }
+        else if row.starts_with("#") { step_record(mut data,row)? }
+        else if in_data && !row.is_empty() { fail step_problem("malformed DATA section") }
+    }
+    if in_data { fail step_problem("unterminated DATA section") }
+    for item in data.items {
+        for id in item.refs {
+            if id >= data.items.len() || data.items[id].kind.is_empty() { fail step_problem("missing #$id") }
+        }
+        if item.kind == "MANIFOLD_SOLID_BREP" {
+            item.expect("MANIFOLD_SOLID_BREP",1)?
+            if data.items[item.refs[0]].kind != "CLOSED_SHELL" { fail step_problem("expected CLOSED_SHELL") }
+        }
+        if item.kind == "OPEN_SHELL" || item.kind == "CLOSED_SHELL" {
+            if item.refs.is_empty() { fail step_problem("empty shell") }
+            for id in item.refs {
+                let face: view StepItem = data.items[id]
+                if face.kind != "ADVANCED_FACE" && face.kind != "FACE_SURFACE" {
+                    fail step_problem("unsupported shell face ${face.kind} at #$id")
+                }
+            }
+        }
+    }
+    if data.scale == 0.0 { data.scale = 1.0 }
+    move data
+}
+
+fn StepItem.forward(item: StepItem) -> bool fails { Problem } {
+    let .Some(value) = item.sense else { fail step_problem("missing orientation in ${item.kind}") }
+    value
+}
+
+fn StepItem.expect(item: StepItem, kind: str, count: u64) fails { Problem } {
+    if item.kind != kind || item.refs.len() != count { fail step_problem("expected $kind with $count references") }
+}
+
+fn step_colors(data: StepData) -> Vec<u32> fails { Problem } {
+    let colors = [0u32 for _ in data.items]
+    for i in 0..data.items.len() {
+        let item: view StepItem = data.items[i]
+        if item.kind != "COLOUR_RGB" { continue }
+        if item.numbers.len() != 3 { fail step_problem("invalid RGB color") }
+        let rgb = 0u32
+        for value in item.numbers {
+            if value < 0.0 || value > 1.0 { fail step_problem("invalid RGB channel") }
+            rgb = (rgb << 8) | (value*255.0).round().to_u32()
+        }
+        colors[i] = (rgb << 8) | 255
+    }
+    for kind in ["FILL_AREA_STYLE_COLOUR","FILL_AREA_STYLE","SURFACE_STYLE_FILL_AREA",
+        "SURFACE_STYLE_RENDERING","SURFACE_SIDE_STYLE","SURFACE_STYLE_USAGE","PRESENTATION_STYLE_ASSIGNMENT","STYLED_ITEM"] {
+        for i in 0..data.items.len() {
+            let item: view StepItem = data.items[i]
+            if item.kind != kind { continue }
+            let n = item.refs.len()
+            if kind == "STYLED_ITEM" && n < 2 { fail step_problem("invalid STYLED_ITEM") }
+            for id in item.refs {
+                if colors[id] != 0 {
+                    if kind == "STYLED_ITEM" { colors[item.refs[n-1]] = colors[id] }
+                    else { colors[i] = colors[id] }
+                    break
+                }
+            }
+        }
+    }
+    for kind in ["ADVANCED_BREP_SHAPE_REPRESENTATION","MANIFOLD_SOLID_BREP","CLOSED_SHELL","OPEN_SHELL"] {
+        for i in 0..data.items.len() {
+            if colors[i] == 0 || data.items[i].kind != kind { continue }
+            for id in data.items[i].refs {
+                if colors[id] == 0 { colors[id] = colors[i] }
+            }
+        }
+    }
+    move colors
+}

@@ -1,0 +1,64 @@
+namespace kicad
+
+fn symbol_stem(name: str) -> str fails { Problem } {
+    let stem = name.clone()
+    for ch in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] {
+        stem = stem.replace(ch, " ")
+    }
+    if stem.trim().is_empty() || !safe_component("${stem}_unit1.svg") {
+        fail Problem { message: "Unsafe symbol filename for '$name'" }
+    }
+    move stem
+}
+
+fn export_definition(def: sch.SymbolDef, source: sch.SymbolDef, dir: str, a: Args) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, svg.InvalidSize, Problem } {
+    check_symbol_geometry(def)?
+    let units = 1i64
+    let styles = 1i64
+    for u in def.units {
+        if u.unit < 0 || u.unit > 256 || u.convert < 0 || u.convert > 2 {
+            fail Problem { message: "Unsupported unit or body style in ${u.name}" }
+        }
+        units = std.num.max(units, u.unit)
+        styles = std.num.max(styles, u.convert)
+    }
+    let theme: svg.Theme = if a.black_and_white || a.theme == "bw" { .Print }
+        else if a.theme == "dark" { .DefaultDark } else { .SymbolEditor }
+    let base = symbol_stem(def.name)?
+    for unit in 1i64..=units {
+        for convert in 1i64..=styles {
+            let plot = bridge_sch.SymbolPlot { unit, convert, theme,
+                multi_unit_reference: units > 1 && !source.units.is_empty(),
+                hidden_fields: a.include_hidden_fields, hidden_pins: a.include_hidden_pins }
+            let suffix = if convert == 2 { "_demorgan" } else { "" }
+            let path = std.path.join(dir, "${base}_unit${unit}${suffix}.svg")
+            let xml = bridge_sch.render_symbol_svg(def, source.properties, plot)?
+            std.sys.Fs.write_atomic(path, xml)?
+        }
+    }
+}
+
+fn export_symbols(a: Args) -> str needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, svg.InvalidSize, Problem } {
+    let lib = sch.parse_library(std.sys.Fs.read_text(a.input)?)?
+    let stems = Set.new<str>()
+    let selected = Vec.new<u64>()
+    for i in 0..lib.symbols.len() {
+        let name = lib.symbols[i].name
+        if !a.symbol.is_empty() && a.symbol != name { continue }
+        if !stems.insert(std.text.ascii_lower_str(symbol_stem(name)?)) {
+            fail Problem { message: "Conflicting output names for symbol '$name'" }
+        }
+        selected.push(i)
+    }
+    if selected.is_empty() { fail Problem { message: "No symbol selected to save: '${a.symbol}'" } }
+    let dir = if a.output.is_empty() { "." } else { a.output.clone() }
+    std.sys.Fs.make_dir_all(dir)?
+    for i in selected {
+        let def = lib.symbols[i]
+        if def.extends.is_empty() { export_definition(def, def, dir, a)? }
+        else { export_definition(sch.resolve_definition(lib.symbols, def.name)?, def, dir, a)? }
+    }
+    ""
+}

@@ -1,0 +1,21 @@
+namespace kicad
+
+test "raytrace CLI accepts quoted rotations and validates camera, light and raster bounds" {
+    for rotation in ["'-45,0,20'","-45,0,20"] {
+        let a = parse_args(["pcb","render","board","--side","bottom","--rotate",rotation.clone(),
+            "--light-camera","0.3","--light-top","1,0.5,0","--light-side-elevation","30","--perspective"])?
+        let o = render_camera(a)?
+        assert o.rotate.x == -45.0 && o.rotate.y == 0.0 && o.rotate.z == 20.0
+        assert o.side is .Bottom && o.perspective && o.transparent
+        assert o.light_camera.x == 0.3 && o.light_camera.z == 0.3 && o.light_top.y == 0.5 && o.elevation == 30.0
+    }
+    let bad:Vec<Vec<str>> = [
+        ["--rotate","-45,0"], ["--zoom","0"], ["--pan","1,2,3,4"], ["--quality","unknown"],
+        ["--side","unknown"], ["--light-top","1.5"], ["--light-side-elevation","91"], ["--width","100000"],
+    ]
+    for pair in bad {
+        let a = parse_args(["pcb","render","board",pair[0].clone(),pair[1].clone()])?
+        let camera:Option<bridge_pcb.RayCamera> = try render_camera(a)
+        assert camera.is_none()
+    }
+}

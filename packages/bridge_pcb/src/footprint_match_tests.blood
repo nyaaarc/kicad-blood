@@ -41,3 +41,63 @@ test "board library DRC matches reordered and repeated pads and artwork once eac
     placed.graphics[2] = source.graphics[1].clone()
     assert !footprint_matches(placed,source)
 }
+
+test "board library DRC compares active copper, paste and mask independently" {
+    let source = pcb.parse_footprint(r#"(footprint Part (layer F.Cu)
+        (pad 1 thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers *.Cu *.Mask F.Paste)))"#)?
+    let placed = source.clone()
+    placed.layer = "B.Cu"
+    placed.pads[0].layers = ["B.Paste","F&B.Cu","B.Mask","F.Mask"]
+    assert footprint_matches_on(placed,source,["F.Cu","B.Cu"])
+    let layers: Vec<str> = ["F.Cu","In1.Cu","In2.Cu","B.Cu"]
+    assert !footprint_matches_on(placed,source,layers)
+    placed.pads[0].layers.push("In2.Cu")
+    assert !footprint_matches_on(placed,source,layers)
+    placed.pads[0].layers.push("In1.Cu")
+    assert footprint_matches_on(placed,source,layers)
+    placed.pads[0].layers[0] = "F.Paste"
+    assert !footprint_matches_on(placed,source,layers)
+    placed.pads[0].layers = ["*.Cu","B.Paste","F.Mask"]
+    assert !footprint_matches_on(placed,source,layers)
+}
+
+test "board library DRC checks mirrored custom pad primitives and trapezoid deltas" {
+    let part = r#"(footprint Part (layer F.Cu)
+        (pad 1 smd custom (at 0 1) (size 1 1) (layers F.Cu)
+          (options (anchor circle)) (primitives (gr_line (start 0 0) (end 1 0.5) (width 0.3))))
+        (pad 2 smd trapezoid (at 1 0) (size 1 1) (layers F.Cu) (rect_delta 0 0.1)))"#
+    let placed = pcb.parse_footprint(part.replace("F.Cu","B.Cu").replace("at 0 1","at 0 -1")
+        .replace("end 1 0.5","end 1 -0.5").replace("delta 0 0.1","delta 0 -0.1"))?
+    assert footprint_matches(placed,pcb.parse_footprint(part)?)
+    for changed in [part.replace("end 1 0.5","end 1 0.4"),part.replace("width 0.3","width 0.4"),
+        part.replace("delta 0 0.1","delta 0 0.2")] {
+        assert !footprint_matches(placed,pcb.parse_footprint(changed)?)
+    }
+}
+
+test "board library DRC compares transformed rule area geometry, layers and rules without fill cache" {
+    let part = r#"(footprint Part (layer F.Cu)
+        (zone (layers F.Cu In1.Cu) (keepout (tracks not_allowed) (pads allowed))
+          (fill (thermal_gap 0.5))
+          (polygon (pts (xy 2 1) (xy 2 2) (xy 3 2) (xy 3 1)))))"#
+    let placed = pcb.parse_footprint(r#"(footprint Demo:Part (layer B.Cu) (at 20 11 90)
+        (zone (layers In1.Cu B.Cu) (keepout (tracks not_allowed) (pads allowed))
+          (fill (thermal_gap 0.5))
+          (polygon (pts (xy 19 9) (xy 18 9) (xy 18 8) (xy 19 8)))
+          (filled_polygon (pts (xy 19 9) (xy 18 9) (xy 18 8)))))"#)?
+    assert footprint_matches(placed,pcb.parse_footprint(part)?)
+    for changed in [part.replace("xy 2 1","xy 2 1.1"),part.replace("In1.Cu","In2.Cu"),
+        part.replace("tracks not_allowed","tracks allowed"),part.replace("thermal_gap 0.5","thermal_gap 0.6")] {
+        assert !footprint_matches(placed,pcb.parse_footprint(changed)?)
+    }
+}
+
+test "board library DRC recognizes implicit filled polygons on custom paste pads" {
+    let part = r#"(footprint QFN (layer F.Cu)
+        (pad "" smd custom (at 0 0) (size 1 1) (layers F.Paste)
+          (primitives (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (width 0.2)))))"#
+    let source = pcb.parse_footprint(part)?
+    assert footprint_matches(pcb.parse_footprint(part.replace("(width","(fill yes) (width"))?,source)
+    assert !footprint_matches(pcb.parse_footprint(part.replace("(width","(fill no) (width"))?,source)
+    assert !footprint_matches(pcb.parse_footprint(part.replace("xy 1 1","xy 1 2"))?,source)
+}

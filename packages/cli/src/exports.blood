@@ -8,6 +8,8 @@ fn step_options(b: pcb.Board, only: bool) -> step.StepOptions {
 
 fn render_options(a: Args) -> bridge_pcb.RenderOptions fails { Problem } {
     let opts = bridge_pcb.RenderOptions {}
+    opts.style.mirror = a.mirror
+    opts.style.board_area = a.page_size_mode == "2"
     if a.width > 0 { opts.width = a.width }
     if a.height > 0 { opts.height = a.height }
     opts.style.theme = match a.theme {
@@ -19,6 +21,7 @@ fn render_options(a: Args) -> bridge_pcb.RenderOptions fails { Problem } {
     if !a.layers.is_empty() {
         let only: Vec<svg.Layer> = []
         for layer in a.layers {
+            if svg.user_layer(layer) is .Some(l) { only.push(l); continue }
             match layer {
                 "F.Cu" => { only.push(.FCu); only.push(.FZone); only.push(.FPad); only.push(.Through); only.push(.Drill) },
                 "B.Cu" => { only.push(.BCu); only.push(.BZone); only.push(.BPad); only.push(.Through); only.push(.Drill) },
@@ -34,12 +37,12 @@ fn render_options(a: Args) -> bridge_pcb.RenderOptions fails { Problem } {
                 "B.CrtYd" => only.push(.BCourtyard),
                 "Edge.Cuts" => only.push(.EdgeCuts),
                 _ => {
-                    if !layer.starts_with("In") || !layer.ends_with(".Cu") { fail Problem { message: "Cannot render $layer" } }
                     let (cu, zn) = match layer {
                         "In1.Cu" => (svg.Layer.In1Cu, svg.Layer.In1Zone),
                         "In2.Cu" => (svg.Layer.In2Cu, svg.Layer.In2Zone),
                         "In3.Cu" => (svg.Layer.In3Cu, svg.Layer.In3Zone),
-                        _ => (svg.Layer.In4Cu, svg.Layer.In4Zone),
+                        "In4.Cu" => (svg.Layer.In4Cu, svg.Layer.In4Zone),
+                        _ => fail Problem { message: "Cannot render $layer" },
                     }
                     only.push(cu); only.push(zn); only.push(.Through); only.push(.Drill)
                 },
@@ -136,6 +139,11 @@ fn export_board(b: pcb.Board, a: Args, s: Live) needs { std.sys.Fs }
 
 fn export_sheet(p: sch.Project, a: Args) needs { std.sys.Fs }
     fails { std.sys.IoError, sch.ResolveError, std.Overflow, Problem } {
+    if a.action == "sch export pdf" {
+        for page in p.pages { check_sheet_geometry(page.schematic)? }
+        std.sys.Fs.write_atomic(a.output, bridge_sch.export_pdf(p)?)?
+        return
+    }
     let text = match a.action {
         "sch export spice" => bridge_sch.export_spice(p) ?? fail Problem { message: "Invalid SPICE deck" },
         "sch export netlist" => if a.format == "xml" { bridge_sch.export_xml_netlist(p)? } else { bridge_sch.export_kicad_netlist(p)? },

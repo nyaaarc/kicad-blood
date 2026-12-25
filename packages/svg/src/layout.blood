@@ -99,13 +99,15 @@ priv fn Bounds.add(mut b: Bounds, shape: Shape) fails { InvalidSize } {
                 }
             }
         },
-        .Text { at, value, height, rotation, .. } => {
-            let width = text_width(value, height)
-            if !valid_point(at) || !valid_nm(height) || !valid_nm(width) || !rotation.is_finite() { fail InvalidSize {} }
+        .Text { at, value, height, rotation, plot_width, plot_height, .. } => {
+            let width = if plot_width > 0 { plot_width } else { text_width(value, height) }
+            if !valid_point(at) || !valid_nm(height) || !valid_nm(width) || !valid_nm(plot_height) ||
+                !rotation.is_finite() { fail InvalidSize {} }
+            let pad = std.num.max(0, plot_height - height).to_f64() / 2.0
             let (sn, cs) = trig(rotation)
             let w = width.to_f64()
             for x in [0.0f64, w] {
-                for y in [0.0f64, height.to_f64()] {
+                for y in [-pad, height.to_f64() + pad] {
                     let dx = x * cs - y * sn
                     let dy = x * sn + y * cs
                     b.include(point(at.x + dx.floor().to_i64(), at.y + dy.floor().to_i64()), 0, 0)
@@ -125,7 +127,12 @@ pub fn Scene.checked_view_box(s: Scene, options: Options) -> ViewBox fails { Inv
     if s.invalid || !valid_nm(options.margin) { fail InvalidSize {} }
     let b = Bounds {}
     for item in s.items {
-        if options.visible(item.layer) { b.add(item.shape)? }
+        if options.board_area || options.visible(item.layer) { b.add(item.shape)? }
+    }
+    if options.board_area {
+        let mil = 25400i64
+        return ViewBox { x: b.left, y: b.top, width: std.num.max(1, (b.right - b.left) / mil) * mil,
+                         height: std.num.max(1, (b.bottom - b.top) / mil) * mil }
     }
     let m = std.num.max(0, options.margin)
     ViewBox { x: b.left - m, y: b.top - m, width: std.num.max(1, b.right - b.left) + m * 2,
