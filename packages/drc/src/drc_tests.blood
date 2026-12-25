@@ -124,8 +124,8 @@ test "PTH NPTH via drills and slotted hole to copper" {
         assert check(b,r).summary.errors == 0
         b.items[1].shape = .Point(pt(19,0))
         let fail_report = check(b,r)
+        assert count(fail_report,"hole_to_hole") == 1
         assert count(fail_report,"hole_clearance") == 1
-        assert count(fail_report,"hole_to_copper") == 1
         b.items[0].layers = 2
         assert check(b,r).summary.errors == 0
     }
@@ -218,11 +218,11 @@ test "keepout flags catch contained pads vias footprints and crossing tracks" {
         trace(-50,10,150,1), disk(.Pad,40,40,1,8),disk(.Via,60,60,1,4),
         Item { uuid: "U1", kind: .Footprint, shape: .Area(square(45,45,10)) },
     ] }
-    assert count(check(b,DrcRules {}),"zone_keepout") == 4
+    assert count(check(b,DrcRules {}),"items_not_allowed") == 4
     b.items[0].bans = BAN_PADS | BAN_TRACKS
-    assert count(check(b,DrcRules {}),"zone_keepout") == 2
+    assert count(check(b,DrcRules {}),"items_not_allowed") == 2
     b.items[0].layers = 2
-    assert count(check(b,DrcRules {}),"zone_keepout") == 0
+    assert count(check(b,DrcRules {}),"items_not_allowed") == 0
 }
 
 test "rotated courtyards reject AABB false positives and missing outlines" {
@@ -300,13 +300,15 @@ test "KiCad JSON parses with escaped metadata and precise mm positions and text 
     assert doc.field("source")?.as_str()? == info.source
     assert doc.field("coordinate_units")?.as_str()? == "mm"
     assert doc.field("kicad_version")?.as_str()? == "kicad-blood 0.1.0"
-    assert json.contains("\"schematic_parity\":[]")
+    assert !json.contains("\"schematic_parity\"")
+    result.parity_checked = true
+    assert json_report(b,result,info).contains("\"schematic_parity\":[]")
     assert json.contains("\"unconnected_items\":[{\"type\":\"unconnected_items\"")
     assert json.contains("\"x\":-0.000001,\"y\":1.234567")
     assert json.contains("\"excluded\":true") && json.contains("Track \\\"A\\\"\\nF.Cu")
     let rpt = text_report(b,result,info)
     assert rpt.starts_with("** Drc report for A\\B.kicad_pcb **")
-    assert rpt.contains("** Found 1 DRC violations **") && rpt.contains("** Found 1 unconnected pads **")
+    assert rpt.contains("** Found 2 DRC violations **") && rpt.contains("** Found 1 unconnected pads **")
     assert rpt.contains("error (excluded)") && rpt.ends_with("** End of Report **\n")
 }
 
@@ -388,7 +390,7 @@ test "optional annuli keep barrel clearance and restore copper at routed layers"
     let r = DrcRules { clearance: 13, hole_to_copper: 20 }
     assert check(b,r).summary.errors == 0
     b.items[1].shape = .Area(square(34,-40,80))
-    assert count(check(b,r),"hole_to_copper") == 1
+    assert count(check(b,r),"hole_clearance") == 1
     b.items[1].shape = .Area(square(27,-40,80))
     assert count(check(b,r),"clearance") == 1
     b.items[1].shape = .Area(square(35,-40,80))
@@ -426,7 +428,7 @@ test "compound artwork and keepout exemptions do not cross footprint boundaries"
     b.items[1].owner = 2
     b.items[3].owner = 2
     let report = check(b,DrcRules {})
-    assert count(report,"silk_overlap") == 1 && count(report,"zone_keepout") == 1
+    assert count(report,"silk_overlap") == 1 && count(report,"items_not_allowed") == 1
 }
 
 test "mask bridge exceptions require a shared net or explicitly allowed footprint" {

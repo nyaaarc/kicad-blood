@@ -45,7 +45,7 @@ test "same-net branches share a drill or respect drill spacing after optimizatio
                 assert router.distance(rp(b.vias[i].at,0),rp(b.vias[j].at,0)) >= 550000.0
             }
         }
-        assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_clearance")
+        assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_to_hole")
     }
 }
 
@@ -63,7 +63,7 @@ test "round and slotted plated pads reach back SMDs without drilling a via" {
             route_around(mut b,.Some(project.clone()))?
             assert b.vias.is_empty()
             for s in b.segments { assert s.layer == "B.Cu" }
-            assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_clearance")
+            assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_to_hole")
         }
     }
 }
@@ -82,7 +82,7 @@ test "mixed headers and dense plated slots keep drill spacing across branches" {
         b.footprints.push(move header)
         route_around(mut b,.Some(project.clone()))?
         assert b.vias.is_empty()
-        assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_clearance")
+        assert !reported(run_drc(b,.Some(project.clone()),.None)?,"hole_to_hole")
     }
 }
 
@@ -108,7 +108,7 @@ test "new thin ring via keeps its drill clear of foreign copper" {
         let .Some(result) = autoroute_board_with_project(mut b,rules,.Some(project.clone()))? else { assert false; return }
         assert result.audit.clean() && b.vias.len() == 1
         let report = run_drc(b,.Some(project.clone()),.None)?
-        assert !reported(report,"hole_to_copper") && report.summary.errors == 0 && report.summary.unconnected == 0
+        assert !reported(report,"hole_clearance") && report.summary.errors == 0 && report.summary.unconnected == 0
     }
 }
 
@@ -121,7 +121,7 @@ test "thin plated ring reserves drill clearance beyond copper clearance" {
     let .Some(result) = autoroute_board_with_project(mut b,rules,.Some(project.clone()))? else { assert false; return }
     assert result.audit.clean() && b.segments.len() > 1
     let report = run_drc(b,.Some(move project),.None)?
-    assert !reported(report,"hole_to_copper") && report.summary.errors == 0 && report.summary.unconnected == 0
+    assert !reported(report,"hole_clearance") && report.summary.errors == 0 && report.summary.unconnected == 0
 }
 
 test "bridge zone refill preserves drilled clearance and connectivity" {
@@ -185,7 +185,7 @@ test "bridge embedded keepouts stay in board space and a single silk rectangle h
     b.graphics.push(pcb.Graphic { kind: .Rect, layer: "F.SilkS", uuid: "one", start: pt(1000000,1000000), end: pt(2000000,2000000) })
     b.segments.push(pcb.Segment { net: 7, width: 150000, layer: "F.Cu", start: pt(2000000,4000000), end: pt(8000000,4000000) })
     let r = run_drc(b,.None,.None)?
-    assert r.violations.len() == 1 && r.violations[0].code == "zone_keepout"
+    assert r.violations.len() == 1 && r.violations[0].code == "items_not_allowed"
     assert r.summary.errors == 1 && r.summary.warnings == 0
 }
 

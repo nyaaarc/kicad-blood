@@ -75,7 +75,7 @@ test "labels attach to wires and pins, loose labels remain dangling" {
     s.labels = [label("TEST", .Global, 1, 0), label("GND", .Local, 3, 0)]
     let r = run_sheet(move s)
     assert count(r, "label_dangling") == 1
-    assert count(r, "label_single_pin") == 1
+    assert count(r, "isolated_pin_label") == 1
     assert count(r, "unconnected_wire_endpoint") == 0
     assert count(r, "wire_dangling") == 0
 }

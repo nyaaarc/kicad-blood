@@ -75,8 +75,14 @@ pub struct PhysicalRule { other: u64, layers: u64, clearance: i64, severity: Sev
 pub struct DrcBoard {
     items: Vec<Item> = []
     outlines: Vec<geom.Poly> = []
+    net_names: Map<i64,str> = Map.new<i64,str>()
     open_outline: bool = false
     rings_resolved: bool = false
+}
+
+pub fn DrcBoard.net_label(b: DrcBoard, id: i64) -> str {
+    if b.net_names.lookup(id) is .Some(name) && !name.is_empty() { return name.clone() }
+    "net $id"
 }
 
 pub struct NetClass { name: str, clearance: i64 }
@@ -121,6 +127,7 @@ pub struct DrcRules {
     hole_clearance: i64 = 0
     hole_to_copper: i64 = 0
     copper_edge_clearance: i64 = 0
+    min_connection: i64 = 0
     silk_clearance: i64 = 0
     solder_mask_bridge: i64 = 0
     lengths: Vec<LengthRule> = []
@@ -138,6 +145,21 @@ pub struct Violation {
     key: str
     first: u64
     second: Option<u64>
+    pos: Option<geom.Pt> = .None
+}
+
+pub struct ParityItem {
+    pub uuid: str
+    pub description: str
+    pub pos: geom.Pt
+}
+
+pub struct ParityViolation {
+    pub code: str
+    pub description: str
+    pub severity: Severity = .Error
+    pub excluded: bool = false
+    pub items: Vec<ParityItem> = []
 }
 
 @derive(Copy)
@@ -151,6 +173,8 @@ pub struct Summary {
 pub struct Report {
     violations: Vec<Violation> = []
     unconnected_items: Vec<Violation> = []
+    schematic_parity: Vec<ParityViolation> = []
+    parity_checked: bool = false
     summary: Summary = Summary {}
     candidates: u64 = 0
 }

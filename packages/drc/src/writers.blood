@@ -4,8 +4,8 @@ pub const REPORT_VERSION: str = "kicad-blood 0.1.0"
 /// Retain the input version field for callers targeting a KiCad schema.
 pub struct ReportInfo { source: str, date: str, kicad_version: str = REPORT_VERSION }
 
-fn severity_name(v: Violation) -> str {
-    if v.severity is .Warning { "warning" } else { "error" }
+fn severity_name(s: Severity) -> str {
+    if s is .Warning { "warning" } else { "error" }
 }
 
 fn describe(a: Item) -> str {
@@ -24,8 +24,13 @@ fn describe(a: Item) -> str {
     }
 }
 
-fn json_item(mut out: str, a: Item) {
-    let p = a.shape.anchor()
+fn item_pos(a: Item, override_pos: Option<geom.Pt>, single: bool) -> geom.Pt {
+    if override_pos is .Some(p) && (single || a.kind is .Zone | .Keepout) { return p }
+    a.shape.anchor()
+}
+
+fn json_item(mut out: str, a: Item, override_pos: Option<geom.Pt>, single: bool) {
+    let p = item_pos(a, override_pos, single)
     out.push("{\"uuid\":")
     out.push(std.json.encode(a.uuid))
     out.push(",\"description\":")
@@ -42,11 +47,36 @@ fn json_section(mut out: str, b: DrcBoard, violations: Vec<Violation>) {
         out.push(std.json.encode(v.code))
         out.push(",\"description\":")
         out.push(std.json.encode(v.description))
-        out.push(",\"severity\":\"${severity_name(v)}\",\"excluded\":${v.excluded},\"items\":[")
-        json_item(mut out,b.items[v.first])
+        out.push(",\"severity\":\"${severity_name(v.severity)}\",\"excluded\":${v.excluded},\"items\":[")
+        let single = v.second.is_none()
+        json_item(mut out, b.items[v.first], v.pos, single)
         if v.second is .Some(j) {
             out.push(",")
-            json_item(mut out,b.items[j])
+            json_item(mut out, b.items[j], v.pos, false)
+        }
+        out.push("]}")
+    }
+    out.push("]")
+}
+
+fn json_parity(mut out: str, violations: Vec<ParityViolation>) {
+    out.push("[")
+    for i in 0..violations.len() {
+        let v: view ParityViolation = violations[i]
+        if i != 0 { out.push(",") }
+        out.push("{\"type\":")
+        out.push(std.json.encode(v.code))
+        out.push(",\"description\":")
+        out.push(std.json.encode(v.description))
+        out.push(",\"severity\":\"${severity_name(v.severity)}\",\"excluded\":${v.excluded},\"items\":[")
+        for k in 0..v.items.len() {
+            if k != 0 { out.push(",") }
+            let it: view ParityItem = v.items[k]
+            out.push("{\"uuid\":")
+            out.push(std.json.encode(it.uuid))
+            out.push(",\"description\":")
+            out.push(std.json.encode(it.description))
+            out.push(",\"pos\":{\"x\":${geom.format_mm(it.pos.x)},\"y\":${geom.format_mm(it.pos.y)}}}")
         }
         out.push("]}")
     }
@@ -54,6 +84,7 @@ fn json_section(mut out: str, b: DrcBoard, violations: Vec<Violation>) {
 }
 
 /// DRC v1 JSON. Item UUIDs are preserved verbatim from the board adapter.
+/// Only emit schematic_parity when a schematic was actually compared.
 pub fn json_report(b: DrcBoard, result: Report, info: ReportInfo) -> str {
     let out = "{\"$$schema\":\"https://schemas.kicad.org/drc.v1.json\",\"source\":"
     out.push(std.json.encode(info.source))
@@ -65,22 +96,38 @@ pub fn json_report(b: DrcBoard, result: Report, info: ReportInfo) -> str {
     json_section(mut out,b,result.violations)
     out.push(",\"unconnected_items\":")
     json_section(mut out,b,result.unconnected_items)
-    out.push(",\"schematic_parity\":[]}\n")
+    if result.parity_checked {
+        out.push(",\"schematic_parity\":")
+        json_parity(mut out,result.schematic_parity)
+    }
+    out.push("}\n")
     out
 }
 
-fn text_item(mut out: str, item: Item) {
-    let p = item.shape.anchor()
+fn text_item(mut out: str, item: Item, override_pos: Option<geom.Pt>, single: bool) {
+    let p = item_pos(item, override_pos, single)
     out.push("    @(${geom.format_mm(p.x)} mm, ${geom.format_mm(p.y)} mm): ${describe(item)}\n")
 }
 
 fn text_section(mut out: str, b: DrcBoard, violations: Vec<Violation>) {
     for v in violations {
-        out.push("[${v.code}]: ${v.description}\n    Rule: ${v.code}; ${severity_name(v)}")
+        out.push("[${v.code}]: ${v.description}\n    Rule: ${v.code}; ${severity_name(v.severity)}")
         if v.excluded { out.push(" (excluded)") }
         out.push("\n")
-        text_item(mut out,b.items[v.first])
-        if v.second is .Some(j) { text_item(mut out,b.items[j]) }
+        let single = v.second.is_none()
+        text_item(mut out,b.items[v.first],v.pos,single)
+        if v.second is .Some(j) { text_item(mut out,b.items[j],v.pos,false) }
+    }
+}
+
+fn text_parity(mut out: str, violations: Vec<ParityViolation>) {
+    for v in violations {
+        out.push("[${v.code}]: ${v.description}\n    Rule: ${v.code}; ${severity_name(v.severity)}")
+        if v.excluded { out.push(" (excluded)") }
+        out.push("\n")
+        for it in v.items {
+            out.push("    @(${geom.format_mm(it.pos.x)} mm, ${geom.format_mm(it.pos.y)} mm): ${it.description}\n")
+        }
     }
 }
 
@@ -91,6 +138,12 @@ pub fn text_report(b: DrcBoard, result: Report, info: ReportInfo) -> str {
     text_section(mut out,b,result.violations)
     out.push("\n** Found ${result.unconnected_items.len()} unconnected pads **\n")
     text_section(mut out,b,result.unconnected_items)
-    out.push("\n** Found 0 Footprint errors **\n\n** End of Report **\n")
+    if result.parity_checked {
+        out.push("\n** Found ${result.schematic_parity.len()} Footprint errors **\n")
+        text_parity(mut out,result.schematic_parity)
+    } else {
+        out.push("\n** Schematic parity not checked (no schematic loaded) **\n")
+    }
+    out.push("\n** End of Report **\n")
     out
 }

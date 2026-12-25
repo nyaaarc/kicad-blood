@@ -6,7 +6,7 @@ Usage: kicad-blood <command> [options]
   --version | version | --help
   sexpr check|stats FILE
   pcb info BOARD
-  pcb drc BOARD [--project PRO] [--dru DRU] [--format report|json] [-o FILE]
+  pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--format report|json] [-o FILE]
   pcb export gerbers BOARD [-o DIR] [--layers F.Cu,B.Cu,...]
   pcb export drill BOARD [-o DIR]
   pcb export ipc356|dsn BOARD [-o FILE]
@@ -17,7 +17,7 @@ Usage: kicad-blood <command> [options]
   pcb import ses BOARD SESSION [-o BOARD]
   pcb fill-zones|route BOARD [--project PRO] [-o BOARD]
   sch info ROOT
-  sch erc ROOT [--project PRO] [--format report|json] [-o FILE]
+  sch erc ROOT [--project PRO] [--severity-all] [--format report|json] [-o FILE]
   sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
   sch export netlist ROOT [--format kicad|xml] [-o FILE]
   sch export spice ROOT [-o FILE]
@@ -52,6 +52,7 @@ struct Args {
     height: u64 = 0
     board_only: bool = false
     json: bool = false
+    severity_all: bool = false
 }
 
 fn stem(path: str) -> str {
@@ -92,7 +93,7 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         if key == "--help" || key == "-h" { return Args { action: "help" } }
         if key == "--version" { words.push("version"); continue }
         if flags.contains(key) { fail Usage { message: "Duplicate option $key" } }
-        if key == "--board-only" || key == "--json" { flags.insert(key.clone(),"yes"); continue }
+        if key == "--board-only" || key == "--json" || key == "--severity-all" { flags.insert(key.clone(),"yes"); continue }
         if i == args.len() || args[i].starts_with("-") || args[i].is_empty() {
             fail Usage { message: "Unknown option or missing value for $key" }
         }
@@ -109,8 +110,8 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         "mcp serve" => "--output-root",
         "pcb fill-zones" | "pcb route" => "-o --project",
         "ipc serve" => "--json --project",
-        "pcb drc" => "-o --project --dru --format",
-        "sch erc" => "-o --project --format",
+        "pcb drc" => "-o --project --dru --sch --format --severity-all",
+        "sch erc" => "-o --project --format --severity-all",
         "pcb export gerbers" => "-o --layers",
         "pcb export step" => "-o --board-only",
         "pcb export pos" | "sch export bom" | "sch export netlist" => "-o --format",
@@ -144,6 +145,7 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
             "-o" => a.output = v, "--project" => a.project = v, "--dru" => a.dru = v,
             "--sch" => a.schematic = v, "--format" => a.format = v, "--theme" => a.theme = v,
             "--json" => a.json = true, "--board-only" => a.board_only = true,
+            "--severity-all" => a.severity_all = true,
             "--layers" => {
                 for layer in v.split(",") {
                     if layer.trim().is_empty() { fail Usage { message: "Empty layer name" } }

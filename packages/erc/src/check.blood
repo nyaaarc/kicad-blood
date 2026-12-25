@@ -14,6 +14,9 @@ struct Net {
     power: bool = false
     terminals: u64 = 0
     wire_reported: bool = false
+    label_names: Vec<str> = []
+    label_items: Vec<Item> = []
+    label_sheets: Vec<u64> = []
 }
 
 fn Net.add_pin(mut net: Net, kind: PinType, id: Index) {
@@ -40,7 +43,15 @@ fn collect_nets(g: Graph, sch: ErcSchematic) -> Vec<Net> {
             let id = g.net(i, pin.item.pos)
             nets[id].add_pin(pin.kind_of(), Index { sheet: i, index: j })
         }
-        for label in sheet.labels { nets[g.net(i, label.item.pos)].terminals += 1 }
+        for label in sheet.labels {
+            let id = g.net(i, label.item.pos)
+            nets[id].terminals += 1
+            if !label.name.is_empty() && !nets[id].label_names.contains(label.name) {
+                nets[id].label_names.push(label.name.clone())
+                nets[id].label_items.push(label.item.clone())
+                nets[id].label_sheets.push(i)
+            }
+        }
         for port in sheet.sheet_pins { nets[g.net(i, port.item.pos)].terminals += 1 }
     }
     move nets
@@ -49,6 +60,15 @@ fn collect_nets(g: Graph, sch: ErcSchematic) -> Vec<Net> {
 // Compare type groups before enumerating pairs, keeping large compatible
 // power rails linear. One undriven diagnostic per net and input class.
 fn check_net(net: Net, sch: ErcSchematic, g: Graph, opts: ErcOptions, mut r: ErcReport) {
+    if net.label_names.len() >= 2 {
+        let first_name = net.label_names[0]
+        let first_item = net.label_items[0]
+        for k in 1..net.label_names.len() {
+            r.emit(opts, net.label_sheets[k], "multiple_net_names", .Warning,
+                "Net has multiple names ('${first_name}' and '${net.label_names[k]}')",
+                [first_item.clone(), net.label_items[k].clone()])
+        }
+    }
     for i in 0..net.groups.len() {
         let a = net.groups[i]
         let first = a.pins[0]
@@ -133,7 +153,7 @@ fn check_contacts(s: Sheet, i: u64, g: Graph, mut nets: Vec<Net>, opts: ErcOptio
             r.emit(opts, i, "label_dangling", .Error,
                 "Label not connected to anything", [label.item.clone()])
         } else if net.pin_count == 1 {
-            r.emit(opts, i, "label_single_pin", .Warning,
+            r.emit(opts, i, "isolated_pin_label", .Warning,
                 "Label '${label.name}' connects to only one pin", [label.item.clone()])
         }
     }

@@ -2,7 +2,8 @@ namespace drc
 
 fn level(r: DrcRules, code: str) -> Severity {
     let result = if code == "silk_overlap" || code == "silk_over_copper" ||
-        code == "missing_courtyard" { Severity.Warning } else { Severity.Error }
+        code == "missing_courtyard" || code == "via_dangling" ||
+        code == "track_dangling" || code == "isolated_copper" { Severity.Warning } else { Severity.Error }
     for entry in r.levels { if entry.code == code { result = entry.severity } }
     result
 }
@@ -36,10 +37,18 @@ fn excluded(board: DrcBoard, r: DrcRules, key: str, code: str, i: u64, j: Option
 }
 
 fn Report.add(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u64>, code: str, description: str) {
-    out_level(mut report,b,r,i,j,code,description,level(r,code))
+    out_level_at(mut report,b,r,i,j,code,description,level(r,code),.None)
+}
+
+fn Report.add_at(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u64>, code: str, description: str, pos: Option<geom.Pt>) {
+    out_level_at(mut report,b,r,i,j,code,description,level(r,code),pos)
 }
 
 fn out_level(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u64>, code: str, description: str, severity: Severity) {
+    out_level_at(mut report,b,r,i,j,code,description,severity,.None)
+}
+
+fn out_level_at(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u64>, code: str, description: str, severity: Severity, pos: Option<geom.Pt>) {
     if severity is .Ignore { return }
     let key = exclusion_key(b,code,i,j)
     let skip = severity is .Exclusion || excluded(b,r,key,code,i,j)
@@ -47,7 +56,7 @@ fn out_level(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, j: Option<u64
     else if severity is .Warning { report.summary.warnings += 1 }
     else { report.summary.errors += 1 }
     let v = Violation { code: code.clone(), description: description.clone(), severity, excluded: skip,
-                        key: move key, first: i, second: j }
+                        key: move key, first: i, second: j, pos }
     if code == "unconnected_items" {
         if !skip { report.summary.unconnected += 1 }
         report.unconnected_items.push(move v)
@@ -85,7 +94,8 @@ fn single(mut out: Report, b: DrcBoard, r: DrcRules, i: u64) {
     let minimum = item.width_min ?? r.track_width
     let maximum = item.width_max ?? std.i64.MAX
     if item.kind is .Track && (item.width < minimum || item.width > maximum) {
-        out_level(mut out,b,r,i,.None,"track_width","Track width outside allowed range (${item.width} nm)",
+        out_level(mut out,b,r,i,.None,"track_width",
+            "Track width ${geom.format_mm(item.width)} mm outside allowed range (minimum ${geom.format_mm(minimum)} mm)",
             item.width_level ?? level(r,"track_width"))
     }
     if item.kind == .Pad && (item.plated || item.drill > 0) {
@@ -111,16 +121,16 @@ fn single(mut out: Report, b: DrcBoard, r: DrcRules, i: u64) {
     let drill = if item.microvia { r.microvia_drill } else { r.via_drill }
     if item.width < diameter {
         let code = if item.microvia { "microvia_diameter" } else { "via_diameter" }
-        out.add(b,r,i,.None,code,"Via diameter below minimum (${item.width} nm < $diameter nm)")
+        out.add(b,r,i,.None,code,"Via diameter below minimum (${geom.format_mm(item.width)} mm < ${geom.format_mm(diameter)} mm)")
     }
     if item.drill < drill {
         let code = if item.microvia { "microvia_drill_out_of_range" } else { "drill_out_of_range" }
-        out.add(b,r,i,.None,code,"Via drill below minimum (${item.drill} nm < $drill nm)")
+        out.add(b,r,i,.None,code,"Via drill below minimum (${geom.format_mm(item.drill)} mm < ${geom.format_mm(drill)} mm)")
     }
     if item.drill > item.width {
         out.add(b,r,i,.None,"via_hole_larger_than_pad","Via hole larger than copper diameter")
     } else if (item.width-item.drill)/2 < r.annular_width {
-        out.add(b,r,i,.None,"annular_width","Annular width below ${r.annular_width} nm")
+        out.add(b,r,i,.None,"annular_width","Annular width ${geom.format_mm((item.width-item.drill)/2)} mm below minimum ${geom.format_mm(r.annular_width)} mm")
     }
 }
 
@@ -231,6 +241,41 @@ fn prohibited(zone: Item, a: Item) -> bool {
     (zone.bans & flag) != 0 && too_close(zone,a,0,true)
 }
 
+fn pair_pos(a: Item, b: Item) -> Option<geom.Pt> {
+    if a.kind is .Zone | .Keepout && !(b.kind is .Zone | .Keepout) { return .Some(b.shape.anchor()) }
+    if b.kind is .Zone | .Keepout && !(a.kind is .Zone | .Keepout) { return .Some(a.shape.anchor()) }
+    .None
+}
+
+fn approx_gap(a: Item, b: Item, wa: i64, wb: i64) -> Option<i64> {
+    if a.shape is .Area(_) || b.shape is .Area(_) || a.shape is .Bend(_) || b.shape is .Bend(_) { return .None }
+    let sa = simple_line(a.shape)
+    let sb = simple_line(b.shape)
+    let dx = sa.b.x.to_f64() - sa.a.x.to_f64()
+    let dy = sa.b.y.to_f64() - sa.a.y.to_f64()
+    let ex = sb.b.x.to_f64() - sb.a.x.to_f64()
+    let ey = sb.b.y.to_f64() - sb.a.y.to_f64()
+    let best = seg_seg_dist_f64(sa.a.x.to_f64(), sa.a.y.to_f64(), dx, dy, sb.a.x.to_f64(), sb.a.y.to_f64(), ex, ey)
+    let gap = (best - (wa.to_f64() + wb.to_f64()) * 0.5).round().to_i64()
+    .Some(std.num.max(0i64, gap))
+}
+
+fn pt_seg_closest(px: f64, py: f64, ax: f64, ay: f64, dx: f64, dy: f64) -> (f64, f64, f64) {
+    let l2 = dx * dx + dy * dy
+    let t = if l2 > 0.0 { std.f64.clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0.0, 1.0) } else { 0.0 }
+    let qx = ax + t * dx
+    let qy = ay + t * dy
+    (qx, qy, (px - qx).hypot(py - qy))
+}
+
+fn seg_seg_dist_f64(ax: f64, ay: f64, adx: f64, ady: f64, bx: f64, by: f64, bdx: f64, bdy: f64) -> f64 {
+    let d1 = pt_seg_closest(ax, ay, bx, by, bdx, bdy).2
+    let d2 = pt_seg_closest(ax + adx, ay + ady, bx, by, bdx, bdy).2
+    let d3 = pt_seg_closest(bx, by, ax, ay, adx, ady).2
+    let d4 = pt_seg_closest(bx + bdx, by + bdy, ax, ay, adx, ady).2
+    std.f64.min(std.f64.min(d1, d2), std.f64.min(d3, d4))
+}
+
 fn surface(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, rings: Vec<u64>, i: u64, j: u64) {
     let a: view Item = b.items[i]
     let c: view Item = b.items[j]
@@ -239,7 +284,7 @@ fn surface(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, ring
         out.add(b,r,i,.Some(j),"silk_over_copper","Silkscreen on exposed pad")
     }
     if a.kind is .Keepout && (a.layers & c.layers) != 0 && prohibited(a,c) {
-        out.add(b,r,i,.Some(j),"zone_keepout","Item in keepout area")
+        out.add_at(b,r,i,.Some(j),"items_not_allowed","Item in keepout area",pair_pos(a,c))
     }
     // Board edges apply through the entire stack, even with no layer mask.
     let width = copper_width(c,rings[j],if a.kind == .Edge { c.layers } else { a.layers })
@@ -247,21 +292,49 @@ fn surface(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, ring
         let gap = c.edge_min ?? r.copper_edge_clearance
         if gap >= 0 && copper(c.kind) && c.layers != 0 && indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],
            separation(a.width,width,gap),gap == 0) {
-            out_level(mut out,b,r,i,.Some(j),"copper_edge_clearance","Copper too close to board edge",
-                c.edge_level ?? level(r,"copper_edge_clearance"))
+            out_level_at(mut out,b,r,i,.Some(j),"copper_edge_clearance",
+                "Copper too close to board edge (minimum ${geom.format_mm(gap)} mm)",
+                c.edge_level ?? level(r,"copper_edge_clearance"),pair_pos(a,c))
         }
         if gap >= 0 && c.kind == .Npth && indexed_near(a.shape,a.holes,trees[i],.Line(drill_path(c)),[],EdgeTree {},
            separation(a.width,c.drill,gap),gap == 0) {
-            out_level(mut out,b,r,i,.Some(j),"hole_edge_clearance","Non-plated hole too close to board edge",
-                c.edge_level ?? level(r,"hole_edge_clearance"))
+            out_level_at(mut out,b,r,i,.Some(j),"hole_edge_clearance",
+                "Non-plated hole too close to board edge (minimum ${geom.format_mm(gap)} mm)",
+                c.edge_level ?? level(r,"hole_edge_clearance"),pair_pos(a,c))
         }
     }
     if (a.layers & c.layers) != 0 && drill_copper(a,c,trees[j],width,r.hole_to_copper) {
-        out.add(b,r,i,.Some(j),"hole_to_copper","Hole too close to copper")
+        out.add_at(b,r,i,.Some(j),"hole_clearance",
+            "Hole clearance violation (minimum ${geom.format_mm(r.hole_to_copper)} mm)",pair_pos(a,c))
     }
 }
 
-fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, rings: Vec<u64>, pair: Pair) {
+struct TrackState {
+    touch_layers: Vec<u64>
+    zone_anchored: Vec<bool>
+    end_a: Vec<bool>
+    end_b: Vec<bool>
+}
+
+fn check_track_ends(mut st: TrackState, b: DrcBoard, trees: Vec<EdgeTree>, rings: Vec<u64>, ti: u64, oi: u64, layers: u64) {
+    let t: view Item = b.items[ti]
+    let o: view Item = b.items[oi]
+    if t.kind != .Track { return }
+    let (pa, pb) = match t.shape {
+        .Line(l) => (l.a, l.b),
+        .Bend(a) => (a.start, a.end),
+        _ => return,
+    }
+    let gap = separation(t.width, copper_width(o, rings[oi], layers), 0)
+    if !st.end_a[ti] && indexed_near(.Point(pa),[],EdgeTree {},o.shape,o.holes,trees[oi],gap,true) {
+        st.end_a[ti] = true
+    }
+    if !st.end_b[ti] && indexed_near(.Point(pb),[],EdgeTree {},o.shape,o.holes,trees[oi],gap,true) {
+        st.end_b[ti] = true
+    }
+}
+
+fn inspect(mut out: Report, mut sets: Forest, mut st: TrackState, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, rings: Vec<u64>, pair: Pair) {
     let i = pair.a
     let j = pair.b
     let a: view Item = b.items[i]
@@ -280,16 +353,26 @@ fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: V
         if rule.other != j { continue }
         let gap = separation(copper_width(a,rings[i],rule.layers),copper_width(c,rings[j],rule.layers),rule.clearance)
         if indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],gap,false) {
-            out_level(mut out,b,r,i,.Some(j),"physical_clearance","Physical clearance violation",rule.severity)
+            out_level_at(mut out,b,r,i,.Some(j),"physical_clearance",
+                "Physical clearance violation (minimum ${geom.format_mm(rule.clearance)} mm)",rule.severity,pair_pos(a,c))
             break
         }
     }
     if a.drill > 0 && c.drill > 0 &&
        lines_near(drill_path(a),drill_path(c),separation(a.drill,c.drill,r.hole_clearance),false) {
-        out.add(b,r,i,.Some(j),"hole_clearance","Drilled holes too close")
+        out.add(b,r,i,.Some(j),"hole_to_hole",
+            "Hole to hole clearance violation (minimum ${geom.format_mm(r.hole_clearance)} mm)")
     }
     if copper(a.kind) && copper(c.kind) && a.net > 0 && a.net == c.net {
-        join_touching(mut sets,b,trees,rings,pair)
+        if join_touching(mut sets,b,trees,rings,pair) {
+            let common = a.layers & c.layers
+            st.touch_layers[i] |= common
+            st.touch_layers[j] |= common
+            if a.kind == .Zone && c.kind != .Zone { st.zone_anchored[i] = true }
+            if c.kind == .Zone && a.kind != .Zone { st.zone_anchored[j] = true }
+            check_track_ends(mut st,b,trees,rings,i,j,common)
+            check_track_ends(mut st,b,trees,rings,j,i,common)
+        }
     } else if copper(a.kind) && copper(c.kind) && !local_contact(a,c) && !local_contact(c,a) {
         let remaining = a.layers & c.layers
         // Group shared layers by the two effective copper diameters. Apply
@@ -300,9 +383,16 @@ fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: V
                 if (group & flashed) != 0 { group &= flashed }
             }
             let limit = spacing(r,a,c,group)
-            let gap = separation(copper_width(a,rings[i],group),copper_width(c,rings[j],group),limit)
+            let wa = copper_width(a,rings[i],group)
+            let wb = copper_width(c,rings[j],group)
+            let gap = separation(wa,wb,limit)
             if indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],gap,limit == 0) {
-                out.add(b,r,i,.Some(j),"clearance","Copper clearance violation (minimum $limit nm)")
+                let msg = if approx_gap(a,c,wa,wb) is .Some(actual) {
+                    "Copper clearance violation (minimum ${geom.format_mm(limit)} mm; actual ${geom.format_mm(actual)} mm)"
+                } else {
+                    "Copper clearance violation (minimum ${geom.format_mm(limit)} mm)"
+                }
+                out.add_at(b,r,i,.Some(j),"clearance",msg,pair_pos(a,c))
                 break
             }
             remaining ^= group
@@ -318,24 +408,234 @@ fn inspect(mut out: Report, mut sets: Forest, b: DrcBoard, r: DrcRules, trees: V
     }
 }
 
+fn splits_into_two_copper_lobes(ring: geom.Poly, u: u64, v: u64, mid: geom.Pt) -> bool {
+    let n = ring.vertices.len()
+    let mx = mid.x.to_f64()
+    let my = mid.y.to_f64()
+    // Compute signed 2x area of both sub-loops formed by cutting across mid between edges u and v.
+    let area1 = 0.0f64
+    let prev_x = mx
+    let prev_y = my
+    let k = (u + 1) % n
+    while k != (v + 1) % n {
+        let px = ring.vertices[k].x.to_f64()
+        let py = ring.vertices[k].y.to_f64()
+        area1 += (prev_x - mx) * (py - my) - (prev_y - my) * (px - mx)
+        prev_x = px
+        prev_y = py
+        k = (k + 1) % n
+    }
+    let area2 = 0.0f64
+    prev_x = mx
+    prev_y = my
+    k = (v + 1) % n
+    while k != (u + 1) % n {
+        let px = ring.vertices[k].x.to_f64()
+        let py = ring.vertices[k].y.to_f64()
+        area2 += (prev_x - mx) * (py - my) - (prev_y - my) * (px - mx)
+        prev_x = px
+        prev_y = py
+        k = (k + 1) % n
+    }
+    // Both lobes must have the same winding sign (same sign as outer copper) and nontrivial area (> 0.01 mm^2 = 1e10 nm^2).
+    let min_area2 = 2.0e10f64
+    (area1 > min_area2 && area2 > min_area2) || (area1 < -min_area2 && area2 < -min_area2)
+}
+
+fn covered_by_same_net(b: DrcBoard, trees: Vec<EdgeTree>, rings: Vec<u64>, zone_idx: u64, mid: geom.Pt) -> bool {
+    let z: view Item = b.items[zone_idx]
+    for j in 0..b.items.len() {
+        if j == zone_idx { continue }
+        let o: view Item = b.items[j]
+        if o.net != z.net || (o.layers & z.layers) == 0 { continue }
+        if !(o.kind is .Pad | .Track | .Via | .Graphic) { continue }
+        let w = copper_width(o, rings[j], o.layers & z.layers)
+        if indexed_near(.Point(mid), [], EdgeTree {}, o.shape, o.holes, trees[j], separation(0, w, 0), true) {
+            return true
+        }
+    }
+    false
+}
+
+fn void_extends_past(tree: EdgeTree, item: Item, mid: geom.Pt, nx: f64, ny: f64, w: f64, dir: f64) -> bool {
+    let mx = mid.x.to_f64()
+    let my = mid.y.to_f64()
+    // Walk perpendicular to the narrow neck out of copper; if copper reappears
+    // within a small local cutout (~2.5 mm), it's a web beside a local hole, not a plane split.
+    let left_copper = false
+    for k in 1u64..35 {
+        let dist = w * 1.5 * k.to_f64() * dir
+        let p = geom.Pt { x: (mx + nx * dist).round().to_i64(), y: (my + ny * dist).round().to_i64() }
+        let inside = filled(tree, item.shape, item.holes, p)
+        if !inside { left_copper = true }
+        else if left_copper { return false }
+    }
+    left_copper
+}
+
+fn neck_reaches_bulk(tree: EdgeTree, item: Item, mid: geom.Pt, tx: f64, ty: f64, nx: f64, ny: f64, w: f64, dir: f64) -> bool {
+    let mx = mid.x.to_f64()
+    let my = mid.y.to_f64()
+    let step = w * 0.5
+    for k in 1u64..40 {
+        let dist = step * k.to_f64() * dir
+        let px = mx + tx * dist
+        let py = my + ty * dist
+        let p = geom.Pt { x: px.round().to_i64(), y: py.round().to_i64() }
+        if !filled(tree, item.shape, item.holes, p) { return false }
+        let p_plus = geom.Pt { x: (px + nx * w).round().to_i64(), y: (py + ny * w).round().to_i64() }
+        let p_minus = geom.Pt { x: (px - nx * w).round().to_i64(), y: (py - ny * w).round().to_i64() }
+        if filled(tree, item.shape, item.holes, p_plus) && filled(tree, item.shape, item.holes, p_minus) {
+            return true
+        }
+    }
+    false
+}
+
+fn check_zone_necks(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, vrings: Vec<u64>) {
+    if r.min_connection <= 5000 { return }
+    let limit = r.min_connection - 5000
+    let limit_f = limit.to_f64()
+    let w_f = r.min_connection.to_f64()
+    let reach = r.min_connection * 4
+    for i in 0..b.items.len() {
+        let item: view Item = b.items[i]
+        if item.kind != .Zone { continue }
+        let .Area(outer) = item.shape else { continue }
+        let rings: Vec<geom.Poly> = [outer.clone()]
+        for h in item.holes { rings.push(h.clone()) }
+        let e_ring: Vec<u64> = []
+        let e_idx: Vec<u64> = []
+        let e_seg: Vec<geom.Seg> = []
+        let e_len: Vec<u64> = []
+        for ri in 0..rings.len() {
+            let n = rings[ri].vertices.len()
+            if n < 3 { continue }
+            for ei in 0..n {
+                e_ring.push(ri)
+                e_idx.push(ei)
+                e_seg.push(edge(rings[ri], ei))
+                e_len.push(n)
+            }
+        }
+        let total = e_seg.len()
+        if total < 4 { continue }
+        let cell = std.num.max(r.min_connection * 4, 500000)
+        let buckets = Map.new<i64, Vec<u64>>()
+        for k in 0..total {
+            let bb = e_seg[k].bounds()
+            let x0 = (bb.min.x - r.min_connection) / cell
+            let x1 = (bb.max.x + r.min_connection) / cell
+            let y0 = (bb.min.y - r.min_connection) / cell
+            let y1 = (bb.max.y + r.min_connection) / cell
+            if (x1 - x0) * (y1 - y0) > 400 { continue }
+            for gx in x0..=x1 {
+                for gy in y0..=y1 {
+                    let key = (gx * 1000003) ^ (gy * 9176)
+                    let list = buckets.remove(key) ?? []
+                    list.push(k)
+                    buckets.insert(key, move list)
+                }
+            }
+        }
+        let found = false
+        for key in buckets.keys_view() {
+            if found { break }
+            let .Some(list) = buckets.lookup(key) else { continue }
+            if list.len() < 2 { continue }
+            for a_i in 0..list.len() {
+                if found { break }
+                let u = list[a_i]
+                let su = e_seg[u]
+                let bu = su.bounds()
+                for b_i in (a_i + 1)..list.len() {
+                    let v = list[b_i]
+                    if u == v { continue }
+                    if e_ring[u] == e_ring[v] {
+                        let n = e_len[u]
+                        let diff = if e_idx[u] > e_idx[v] { e_idx[u] - e_idx[v] } else { e_idx[v] - e_idx[u] }
+                        let cyc = std.num.min(diff, n - diff)
+                        if cyc <= 2 { continue }
+                    }
+                    let sv = e_seg[v]
+                    if su.a == sv.a || su.a == sv.b || su.b == sv.a || su.b == sv.b { continue }
+                    let bv = sv.bounds()
+                    if bu.max.x + limit < bv.min.x || bv.max.x + limit < bu.min.x ||
+                       bu.max.y + limit < bv.min.y || bv.max.y + limit < bu.min.y { continue }
+                    let udx = su.b.x.to_f64() - su.a.x.to_f64()
+                    let udy = su.b.y.to_f64() - su.a.y.to_f64()
+                    let vdx = sv.b.x.to_f64() - sv.a.x.to_f64()
+                    let vdy = sv.b.y.to_f64() - sv.a.y.to_f64()
+                    let ulen = udx.hypot(udy)
+                    let vlen = vdx.hypot(vdy)
+                    if ulen <= 0.0 || vlen <= 0.0 { continue }
+                    let dot = (udx * vdx + udy * vdy) / (ulen * vlen)
+                    if dot >= -0.85 { continue }
+                    let tx = udx / ulen
+                    let ty = udy / ulen
+                    let nx = -ty
+                    let ny = tx
+                    // Project both segments onto tangent axis t to find overlap midpoint
+                    let su_a = su.a.x.to_f64() * tx + su.a.y.to_f64() * ty
+                    let su_b = su.b.x.to_f64() * tx + su.b.y.to_f64() * ty
+                    let sv_a = sv.a.x.to_f64() * tx + sv.a.y.to_f64() * ty
+                    let sv_b = sv.b.x.to_f64() * tx + sv.b.y.to_f64() * ty
+                    let lo = std.f64.max(std.f64.min(su_a, su_b), std.f64.min(sv_a, sv_b))
+                    let hi = std.f64.min(std.f64.max(su_a, su_b), std.f64.max(sv_a, sv_b))
+                    if hi - lo < w_f { continue }
+                    let tmid = (lo + hi) * 0.5
+                    let tu = std.f64.clamp((tmid - su_a) / (su_b - su_a), 0.0, 1.0)
+                    let p1x = su.a.x.to_f64() + tu * udx
+                    let p1y = su.a.y.to_f64() + tu * udy
+                    let c = pt_seg_closest(p1x, p1y, sv.a.x.to_f64(), sv.a.y.to_f64(), vdx, vdy)
+                    let best_d = c.2
+                    if best_d <= 1000.0 || best_d >= limit_f { continue }
+                    let mid = geom.Pt { x: ((p1x + c.0) * 0.5).round().to_i64(), y: ((p1y + c.1) * 0.5).round().to_i64() }
+                    if !filled(trees[i], item.shape, item.holes, mid) { continue }
+                    if e_ring[u] == e_ring[v] && !splits_into_two_copper_lobes(rings[e_ring[u]], e_idx[u], e_idx[v], mid) { continue }
+                    if !void_extends_past(trees[i], item, mid, nx, ny, w_f, 1.0) { continue }
+                    if !void_extends_past(trees[i], item, mid, nx, ny, w_f, -1.0) { continue }
+                    if !neck_reaches_bulk(trees[i], item, mid, tx, ty, nx, ny, w_f, 1.0) { continue }
+                    if !neck_reaches_bulk(trees[i], item, mid, tx, ty, nx, ny, w_f, -1.0) { continue }
+                    if covered_by_same_net(b, trees, vrings, i, mid) { continue }
+                    let gap_nm = best_d.round().to_i64()
+                    out.add_at(b, r, i, .None, "connection_width",
+                        "Copper connection width ${geom.format_mm(gap_nm)} mm below minimum ${geom.format_mm(r.min_connection)} mm",
+                        .Some(mid))
+                    found = true
+                    break
+                }
+            }
+        }
+    }
+}
+
 /// Reports borrow no geometry. Keep the board in the same order for writers.
 pub fn check(board: DrcBoard, rules: DrcRules) -> Report {
     let result = Report {}
-    let sets = forest(board.items.len())
+    let n = board.items.len()
+    let sets = forest(n)
+    let st = TrackState {
+        touch_layers: Vec.filled(n, 0u64),
+        zone_anchored: Vec.filled(n, false),
+        end_a: Vec.filled(n, false),
+        end_b: Vec.filled(n, false),
+    }
     if board.open_outline {
-        for i in 0..board.items.len() {
+        for i in 0..n {
             if board.items[i].kind == .Edge {
                 result.add(board,rules,i,.None,"invalid_outline","Open Edge.Cuts contour")
                 break
             }
         }
     }
-    for i in 0..board.items.len() { single(mut result,board,rules,i) }
+    for i in 0..n { single(mut result,board,rules,i) }
     let trees = edge_trees(board)
     let pairs = candidates(board,rules)
     let rings = via_rings(board,pairs)
     result.candidates = pairs.len()
-    for p in pairs { inspect(mut result,mut sets,board,rules,trees,rings,p) }
-    nets(mut result,mut sets,board,rules)
+    for p in pairs { inspect(mut result,mut sets,mut st,board,rules,trees,rings,p) }
+    check_zone_necks(mut result,board,rules,trees,rings)
+    nets(mut result,mut sets,st,board,rules)
     result
 }

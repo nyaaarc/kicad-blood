@@ -51,7 +51,7 @@ test "antenna joins plated stitching hole and feed without blocking the routed f
             (width 0) (fill solid) (layer "F.Cu")))"#)?
     let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_clearance":0.15,"min_hole_clearance":0.25}}}}"#)?
     let report = run_drc(b,.Some(project.clone()),.None)?
-    assert !reported(report,"clearance") && !reported(report,"hole_to_copper")
+    assert !reported(report,"clearance") && !reported(report,"hole_clearance")
     route_around(mut b,.Some(project.clone()))?
     b.segments.push(pcb.Segment { start: pt(8500000,3000000), end: pt(9500000,3000000), width: 150000, layer: "F.Cu", net: 99 })
     assert reported(run_drc(b,.Some(move project),.None)?,"clearance")
@@ -218,5 +218,5 @@ test "pad ownership stops at disconnected artwork and never exempts a foreign dr
     route_around(mut b,.None)?
     b.footprints.push(pcb.parse_footprint(r#"(footprint "Hole" (at 5 3.5) (layer "F.Cu")
         (pad "" np_thru_hole circle (at 0 0) (size 0.4 0.4) (drill 0.4) (layers "*.Cu")))"#)?)
-    assert reported(run_drc(b,.None,.None)?,"hole_to_copper")
+    assert reported(run_drc(b,.None,.None)?,"hole_clearance")
 }

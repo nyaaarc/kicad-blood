@@ -53,15 +53,124 @@ fn rules(a: Args) -> Option<kicad_pro.RuleSet> needs { std.sys.Fs }
     .Some(kicad_pro.parse_dru(std.sys.Fs.read_text(path)?)?)
 }
 
+fn leaf_net(name: str) -> str {
+    if name.is_empty() || name.starts_with("unconnected-") { return "" }
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '/' {
+            let tail = name[i + 1..name.len()].clone()
+            if tail.starts_with("unconnected-") { return "" }
+            return move tail
+        }
+    }
+    name.clone()
+}
+
+fn fp_leaf(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == ':' { return name[i + 1..name.len()].clone() }
+    }
+    name.clone()
+}
+
+fn check_schematic_parity(b: pcb.Board, project: sch.Project, mut r: drc.Report) fails { sch.ResolveError, std.Overflow } {
+    let netlist = sch.extract_netlist(project)?
+    let sch_parts = Map.new<str, sch.Component>()
+    for c in netlist.components {
+        if !c.on_board || c.dnp || c.reference.is_empty() || c.reference.starts_with("#") { continue }
+        if !sch_parts.contains(c.reference) { sch_parts.insert(c.reference.clone(), c.clone()) }
+    }
+    let sch_pins = Map.new<str, str>()
+    for net in netlist.nets {
+        let norm = leaf_net(net.qualified_name)
+        for node in net.nodes {
+            if node.reference.is_empty() || node.pin_number.is_empty() { continue }
+            let pin_net = if node.no_connect { "" } else { norm.clone() }
+            sch_pins.insert("${node.reference}:${node.pin_number}", move pin_net)
+        }
+    }
+    let net_names = Map.new<i64, str>()
+    for n in b.nets { net_names.insert(n.id, leaf_net(n.name)) }
+    let board_refs = Set.new<str>()
+    for f in b.footprints {
+        let ref = (f.property("Reference") ?? "").to_owned()
+        if ref.is_empty() { continue }
+        let _ = board_refs.insert(ref.clone())
+        if sch_parts.lookup(ref) is .Some(comp) {
+            let bval = (f.property("Value") ?? "").to_owned()
+            let bfp = fp_leaf(f.library_link)
+            let sfp = fp_leaf(comp.footprint)
+            if bval != comp.value || (!sfp.is_empty() && !bfp.is_empty() && bfp != sfp) {
+                r.summary.errors += 1
+                r.schematic_parity.push(drc.ParityViolation {
+                    code: "footprint_symbol_mismatch",
+                    description: "Footprint '$ref' ($bval / $bfp) does not match schematic symbol (${comp.value} / $sfp)",
+                    items: [drc.ParityItem { uuid: f.uuid.clone(), description: "Footprint $ref", pos: f.at }],
+                })
+            }
+            let reported = Set.new<str>()
+            for p in f.pads {
+                if p.number.is_empty() || !reported.insert(p.number.clone()) { continue }
+                let bnet = net_names.lookup(p.net) ?? ""
+                let snet = sch_pins.lookup("${ref}:${p.number}") ?? ""
+                if bnet != snet {
+                    r.summary.errors += 1
+                    let p_opt: Option<pcb.Placement> = try pcb.pad_world(f, p)
+                    let pos = p_opt ?? pcb.Placement { at: f.at, rotation: 0.0 }
+                    r.schematic_parity.push(drc.ParityViolation {
+                        code: "net_conflict",
+                        description: "Pad ${ref}.${p.number} has net '$bnet' on board but '$snet' in schematic",
+                        items: [drc.ParityItem { uuid: p.uuid.clone(), description: "Pad ${ref}.${p.number}", pos: pos.at }],
+                    })
+                }
+            }
+        } else if !f.attr.board_only && !f.attr.exclude_from_bom {
+            r.summary.errors += 1
+            r.schematic_parity.push(drc.ParityViolation {
+                code: "extra_footprint",
+                description: "Footprint '$ref' on board has no matching symbol in schematic",
+                items: [drc.ParityItem { uuid: f.uuid.clone(), description: "Footprint $ref", pos: f.at }],
+            })
+        }
+    }
+    for ref in sch_parts.keys_view() {
+        if board_refs.contains(ref) { continue }
+        let .Some(comp) = sch_parts.lookup(ref) else { continue }
+        r.summary.errors += 1
+        r.schematic_parity.push(drc.ParityViolation {
+            code: "missing_footprint",
+            description: "Schematic symbol '$ref' (${comp.value}) is missing from the board",
+            items: [drc.ParityItem { uuid: comp.uuid.clone(), description: "Symbol $ref", pos: geom.Pt { x: 0, y: 0 } }],
+        })
+    }
+    r.parity_checked = true
+}
+
 fn board_report(b: pcb.Board, a: Args, severity: str) -> str needs { std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, kicad_pro.RuleError, std.Overflow } {
     let pro = settings(a)?
     let dru = rules(a)?
     let input = bridge_pcb.to_drc(b,pro,dru)?
     let r = drc.check(input.board,input.rules)
+    let sch_path = a.schematic.clone()
+    if sch_path.is_empty() && !a.input.is_empty() {
+        let candidate = "${stem(a.input)}.kicad_sch"
+        let ex: Option<bool> = try std.sys.Fs.exists(candidate)
+        if ex ?? false { sch_path = move candidate }
+    }
+    if !sch_path.is_empty() {
+        let loaded: Option<sch.Project> = try sch.load_project(sch_path)
+        if loaded is .Some(project) {
+            let _: Option<()> = try check_schematic_parity(b, project, mut r)
+        }
+    }
     if severity == "error" || severity == "warning" {
         r.violations.retain { v => (v.severity is .Warning) == (severity == "warning") }
         r.unconnected_items.retain { v => (v.severity is .Warning) == (severity == "warning") }
+        r.schematic_parity.retain { v => (v.severity is .Warning) == (severity == "warning") }
     }
     let info = drc.ReportInfo { source: a.input.clone(), date: std.time.format_rfc3339(std.sys.Clock.wall()), kicad_version: "10.0.0" }
     if a.format == "json" { drc.json_report(input.board,r,info) } else { drc.text_report(input.board,r,info) }

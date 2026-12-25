@@ -29,6 +29,7 @@ fn project_rules(b: pcb.Board, project: Option<kicad_pro.Project>, mut classes: 
     rules.hole_clearance = r.min_hole_to_hole ?? 0
     rules.hole_to_copper = r.min_hole_clearance ?? 0
     rules.copper_edge_clearance = r.min_copper_edge_clearance ?? 0
+    rules.min_connection = r.min_connection ?? 0
     rules.silk_clearance = r.min_silk_clearance ?? 0
     rules.solder_mask_bridge = r.min_solder_mask_bridge ?? r.solder_mask_min_width ?? ds.solder_mask_min_width ?? rules.solder_mask_bridge
     for x in ds.drc_exclusions { rules.exclusions.push(x.marker.clone()) }
@@ -281,6 +282,7 @@ fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kic
     let classes = Map.new<i64,str>()
     let rules = project_rules(b,project,mut classes)
     let out = drc.DrcBoard {}
+    for n in b.nets { out.net_names.insert(n.id,n.name.clone()) }
     let bridges = flag(b.setup.extra,"allow_soldermask_bridges_in_footprints")
     let owner = 0u64
     for f in b.footprints {
