@@ -1,0 +1,89 @@
+namespace drc
+
+fn wide_track(x: i64, y: i64, u: i64, v: i64) -> Item {
+    Item { uuid: "track-$x-$y", kind: .Track, shape: line(x,y,u,v), net: 1, width: 300000 }
+}
+
+test "connection width detects tangent diagonal ends independently of connectivity" {
+    let b = DrcBoard { items: [wide_track(-700000,-700000,0,0),wide_track(300000,0,800000,500000)] }
+    let rules = DrcRules { min_connection: 100000 }
+    let report = check(b,rules)
+    assert count(report,"connection_width") == 1
+    assert report.violations[0].severity == .Warning
+    assert report.violations[0].second == .Some(1)
+    rules.levels.push(Level { code: "connection_width", severity: .Error })
+    assert check(b,rules).violations[0].severity == .Error
+    rules.levels[0].severity = .Ignore
+    assert count(check(b,rules),"connection_width") == 0
+    rules.levels = []
+    b.items[1].shape = line(300001,0,800000,500000)
+    assert count(check(b,rules),"connection_width") == 0
+    b.items[1].shape = line(299999,0,800000,500000)
+    assert count(check(b,rules),"connection_width") == 1
+    b.items.push(wide_track(0,0,300000,0))
+    assert count(check(b,rules),"connection_width") == 0
+    b.items[2].layers = 2
+    assert count(check(b,rules),"connection_width") == 1
+    b.items[2].layers = 1
+    b.items[2].net = 2
+    assert count(check(b,rules),"connection_width") == 1
+    b.items[2].net = 1
+    b.items[2].width = 50000
+    assert count(check(b,rules),"connection_width") == 1
+    b.items[2] = Item { uuid: "sliver", kind: .Zone, net: 1,
+        shape: .Area(geom.Poly { vertices: [pt(0,-10000),pt(300000,-10000),pt(300000,10000),pt(0,10000)] }) }
+    assert count(check(b,rules),"connection_width") == 1
+}
+
+test "connection width counts a nearby bend supplying both sides of a via contact" {
+    let track = wide_track(-200000,300000,-500000,600000)
+    track.width = 150000
+    let bend = wide_track(-200000,200000,-200000,300000)
+    bend.width = 150000
+    let b = DrcBoard { items: [move track,disk(.Via,0,0,1,600000),move bend] }
+    let rules = DrcRules { min_connection: 100000 }
+    assert count(check(b,rules),"connection_width") == 0
+    b.items[2].layers = 2
+    assert count(check(b,rules),"connection_width") == 1
+}
+
+test "connection width includes a flat pad edge and a via" {
+    let b = DrcBoard { items: [wide_track(-500000,-500000,0,0),
+        Item { uuid: "pad", kind: .Pad, net: 1, width: 100000,
+               shape: .Area(geom.Poly { vertices: [pt(-50000,200000),pt(50000,200000),
+                                               pt(50000,900000),pt(-50000,900000)] }) }] }
+    let rules = DrcRules { min_connection: 100000 }
+    assert count(check(b,rules),"connection_width") == 1
+    b.items[0].shape = line(-500000,-500000,0,50000)
+    assert count(check(b,rules),"connection_width") == 0
+    b.items[0] = wide_track(0,0,3300000,0)
+    b.items[1] = disk(.Via,-400000,200000,1,600000)
+    assert count(check(b,rules),"connection_width") == 1
+}
+
+test "connection width preserves a broad parallel contact and exact chord boundary" {
+    let b = DrcBoard { items: [wide_track(-1000000,0,0,0),wide_track(-500000,300000,500000,300000)] }
+    let rules = DrcRules { min_connection: 180000 }
+    assert count(check(b,rules),"connection_width") == 0
+    b.items[1].shape = line(240000,0,500000,0)
+    assert count(check(b,rules),"connection_width") == 0
+    rules.min_connection = 180001
+    assert count(check(b,rules),"connection_width") == 1
+}
+
+test "connection width excludes doubled fracture edges but preserves real necks" {
+    let ring = geom.Poly { vertices: [
+        pt(-1200000,-1000000),pt(-200000,-1000000),pt(-200000,0),pt(200000,0),
+        pt(200000,-1000000),pt(1200000,-1000000),pt(1200000,60000),
+        pt(-600000,60000),pt(-600000,-200000),pt(-900000,-200000),pt(-900000,60000),
+        pt(-600000,60000),pt(1200000,60000),pt(1200000,1000000),pt(200000,1000000),
+        pt(200000,120000),pt(-200000,120000),pt(-200000,1000000),pt(-1200000,1000000)] }
+    assert fracture_seam(ring,edge(ring,6)) && fracture_seam(ring,edge(ring,11))
+    let rules = DrcRules { min_connection: 100000 }
+    let b = DrcBoard { items: [Item { uuid: "plane", kind: .Zone, net: 1, shape: .Area(ring.clone()) }] }
+    assert count(check(b,rules),"connection_width") == 0
+    ring.vertices[15].y = 80000
+    ring.vertices[16].y = 80000
+    b.items[0].shape = .Area(move ring)
+    assert count(check(b,rules),"connection_width") == 1
+}

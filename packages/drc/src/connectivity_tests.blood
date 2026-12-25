@@ -1,0 +1,125 @@
+namespace drc
+
+fn signal_track(id: str, a: geom.Pt, b: geom.Pt) -> Item {
+    Item { uuid: id.clone(), kind: .Track, net: 1, width: 300000,
+           shape: .Line(geom.Seg { a, b }) }
+}
+
+test "tangent tracks and roundrect pad expose separate missing connections at the affected items" {
+    let b = DrcBoard { items: [
+        disk(.Pad,0,0,1,200000),
+        signal_track("a",pt(0,0),pt(200000,200000)),
+        signal_track("b",pt(200000,500000),pt(900000,1200000)),
+        signal_track("c",pt(1200000,1200000),pt(1700000,1700000)),
+        Item { uuid: "pad", kind: .Pad, net: 1, width: 100000, shape: .Area(geom.Poly {
+            vertices: [pt(1650000,1900000),pt(1750000,1900000),pt(1750000,2600000),pt(1650000,2600000)]
+        }) }
+    ] }
+    let r = check(b,DrcRules {})
+    assert r.summary.unconnected == 3
+    assert count(r,"track_dangling") == 3
+    let ids = components(b)
+    for i in 1..4 {
+        assert ids[i] != ids[i+1]
+        let found = false
+        for v in r.unconnected_items {
+            if v.second is .Some(j) {
+                if (v.first == i && j == i+1) || (j == i && v.first == i+1) { found = true }
+            }
+        }
+        assert found
+    }
+    b.items[1].shape = line(0,0,200000,200001)
+    b.items[2].shape = line(200000,500000,900001,1200000)
+    b.items[3].shape = line(1200000,1200000,1700000,1700001)
+    let joined = check(b,DrcRules {})
+    assert joined.summary.unconnected == 0 && count(joined,"track_dangling") == 0
+}
+
+test "true copper overlap and T junctions conduct but tangent and separated ends stay open" {
+    let b = DrcBoard { items: [
+        disk(.Pad,0,0,1,400000), signal_track("A",pt(0,0),pt(1000000,0)),
+        signal_track("B",pt(1200000,0),pt(2000000,0)), disk(.Pad,2000000,0,1,400000)
+    ] }
+    for gap in [200000i64,299999,300000,300001] {
+        b.items[2].shape = line(1000000+gap,0,2000000,0)
+        let r = check(b,DrcRules {})
+        if gap < 300000 {
+            assert r.summary.unconnected == 0 && count(r,"track_dangling") == 0
+        } else {
+            assert r.summary.unconnected == 1 && count(r,"track_dangling") == 2
+        }
+    }
+    b.items[2].shape = line(1000000,-1000000,1000000,1000000)
+    b.items[3].shape = .Point(pt(1000000,1000000))
+    b.items.push(disk(.Pad,1000000,-1000000,1,400000))
+    let junction = check(b,DrcRules {})
+    assert junction.summary.unconnected == 0 && count(junction,"track_dangling") == 0
+}
+
+test "a single neighbouring trace cannot terminate both ends of a short stub" {
+    let b = DrcBoard { items: [
+        disk(.Pad,0,0,1,400000), signal_track("parent",pt(0,0),pt(1000000,0)),
+        signal_track("stub",pt(1000000,0),pt(1100000,100000))
+    ] }
+    let r = check(b,DrcRules {})
+    assert r.summary.unconnected == 0 && count(r,"track_dangling") == 1
+    assert r.violations[0].first == 2
+    b.items.push(disk(.Pad,1100000,100000,1,400000))
+    let joined = check(b,DrcRules {})
+    assert joined.summary.unconnected == 0 && count(joined,"track_dangling") == 0
+}
+
+test "disconnected routes on a net without pads still have dangling ends" {
+    let b = DrcBoard { items: [
+        signal_track("left",pt(0,0),pt(1000000,0)),
+        signal_track("right",pt(1300000,0),pt(2500000,0))
+    ] }
+    let r = check(b,DrcRules {})
+    assert r.summary.unconnected == 1 && count(r,"track_dangling") == 2
+    b.items[1].shape = line(1000000,0,2500000,0)
+    let joined = check(b,DrcRules {})
+    assert joined.summary.unconnected == 0 && count(joined,"track_dangling") == 2
+}
+
+test "round pads and vias must overlap while rectangular pads can share an edge" {
+    for kind in [Kind.Pad,Kind.Via] {
+        let b = DrcBoard { items: [disk(kind,0,0,1,300000),disk(kind,300000,0,1,300000)] }
+        assert check(b,DrcRules {}).summary.unconnected == 1
+        b.items[1].shape = .Point(pt(299999,0))
+        assert check(b,DrcRules {}).summary.unconnected == 0
+    }
+    let b = DrcBoard { items: [
+        Item { uuid: "A", kind: .Pad, net: 1, shape: .Area(square(0,0,300000)) },
+        Item { uuid: "B", kind: .Pad, net: 1, shape: .Area(square(300000,0,300000)) }
+    ] }
+    assert check(b,DrcRules {}).summary.unconnected == 0
+    b.items[1].shape = .Area(square(300001,0,300000))
+    assert check(b,DrcRules {}).summary.unconnected == 1
+}
+
+test "padless vias require two layer contacts and a stacked via contributes one" {
+    let a = disk(.Via,0,0,1,600000)
+    a.layers = 15
+    a.drill = 300000
+    let b = DrcBoard { items: [a.clone()] }
+    let isolated = check(b,DrcRules {})
+    assert count(isolated,"via_dangling") == 1 && isolated.violations[0].severity is .Warning
+    b.items.push(signal_track("top",pt(-1000000,0),pt(0,0)))
+    assert count(check(b,DrcRules {}),"via_dangling") == 1
+    b.items.push(signal_track("bottom",pt(0,0),pt(1000000,0)))
+    b.items[2].layers = 8
+    assert count(check(b,DrcRules {}),"via_dangling") == 0
+    b.items[0].layers = 3
+    a.layers = 14
+    a.uuid = "stacked"
+    b.items.push(move a)
+    assert count(check(b,DrcRules {}),"via_dangling") == 0
+    b.items[2].layers = 0
+    let half = check(b,DrcRules {})
+    assert count(half,"via_dangling") == 1
+    for v in half.violations { if v.code == "via_dangling" { assert v.first == 3 } }
+    b.items[0].layers = 15
+    b.items[3].layers = 15
+    assert count(check(b,DrcRules {}),"via_dangling") == 2
+}

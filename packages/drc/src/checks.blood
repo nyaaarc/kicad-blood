@@ -3,7 +3,8 @@ namespace drc
 fn level(r: DrcRules, code: str) -> Severity {
     let result = if code == "silk_overlap" || code == "silk_over_copper" ||
         code == "missing_courtyard" || code == "via_dangling" ||
-        code == "track_dangling" || code == "isolated_copper" { Severity.Warning } else { Severity.Error }
+        code == "track_dangling" || code == "isolated_copper" ||
+        code == "connection_width" { Severity.Warning } else { Severity.Error }
     for entry in r.levels { if entry.code == code { result = entry.severity } }
     result
 }
@@ -238,7 +239,7 @@ fn prohibited(zone: Item, a: Item) -> bool {
         .Footprint => BAN_FOOTPRINTS,
         _ => 0u64,
     }
-    (zone.bans & flag) != 0 && too_close(zone,a,0,true)
+    (zone.bans & flag) != 0 && too_close(zone,a,0,a.kind != .Via)
 }
 
 fn pair_pos(a: Item, b: Item) -> Option<geom.Pt> {
@@ -314,6 +315,8 @@ struct TrackState {
     zone_anchored: Vec<bool>
     end_a: Vec<bool>
     end_b: Vec<bool>
+    single_neighbor: Vec<bool>
+    tangencies: Vec<Pair> = []
 }
 
 fn check_track_ends(mut st: TrackState, b: DrcBoard, trees: Vec<EdgeTree>, rings: Vec<u64>, ti: u64, oi: u64, layers: u64) {
@@ -325,13 +328,14 @@ fn check_track_ends(mut st: TrackState, b: DrcBoard, trees: Vec<EdgeTree>, rings
         .Bend(a) => (a.start, a.end),
         _ => return,
     }
+    if st.end_a[ti] && st.end_b[ti] && !st.single_neighbor[ti] { return }
     let gap = separation(t.width, copper_width(o, rings[oi], layers), 0)
-    if !st.end_a[ti] && indexed_near(.Point(pa),[],EdgeTree {},o.shape,o.holes,trees[oi],gap,true) {
-        st.end_a[ti] = true
-    }
-    if !st.end_b[ti] && indexed_near(.Point(pb),[],EdgeTree {},o.shape,o.holes,trees[oi],gap,true) {
-        st.end_b[ti] = true
-    }
+    let hit_a = indexed_near(.Point(pa),[],EdgeTree {},o.shape,o.holes,trees[oi],gap,gap == 0)
+    let hit_b = indexed_near(.Point(pb),[],EdgeTree {},o.shape,o.holes,trees[oi],gap,gap == 0)
+    if !hit_a && !hit_b { return }
+    st.single_neighbor[ti] = o.kind == .Track && hit_a && hit_b && !st.end_a[ti] && !st.end_b[ti]
+    st.end_a[ti] = st.end_a[ti] || hit_a
+    st.end_b[ti] = st.end_b[ti] || hit_b
 }
 
 fn inspect(mut out: Report, mut sets: Forest, mut st: TrackState, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, rings: Vec<u64>, pair: Pair) {
@@ -364,14 +368,18 @@ fn inspect(mut out: Report, mut sets: Forest, mut st: TrackState, b: DrcBoard, r
             "Hole to hole clearance violation (minimum ${geom.format_mm(r.hole_clearance)} mm)")
     }
     if copper(a.kind) && copper(c.kind) && a.net > 0 && a.net == c.net {
-        if join_touching(mut sets,b,trees,rings,pair) {
+        let contact = join_touching(mut sets,b,trees,rings,pair)
+        if contact is .Joined {
             let common = a.layers & c.layers
-            st.touch_layers[i] |= common
-            st.touch_layers[j] |= common
+            let contact_layers = if a.kind == .Via && c.kind == .Via { common ^ (common & (common - 1)) } else { common }
+            st.touch_layers[i] |= contact_layers
+            st.touch_layers[j] |= contact_layers
             if a.kind == .Zone && c.kind != .Zone { st.zone_anchored[i] = true }
             if c.kind == .Zone && a.kind != .Zone { st.zone_anchored[j] = true }
             check_track_ends(mut st,b,trees,rings,i,j,common)
             check_track_ends(mut st,b,trees,rings,j,i,common)
+        } else if contact is .Tangent {
+            st.tangencies.push(pair)
         }
     } else if copper(a.kind) && copper(c.kind) && !local_contact(a,c) && !local_contact(c,a) {
         let remaining = a.layers & c.layers
@@ -492,6 +500,13 @@ fn neck_reaches_bulk(tree: EdgeTree, item: Item, mid: geom.Pt, tx: f64, ty: f64,
     false
 }
 
+fn fracture_seam(poly: geom.Poly, e: geom.Seg) -> bool {
+    for k in 0..poly.vertices.len() {
+        if poly.vertices[k] == e.b && poly.vertices[(k+1)%poly.vertices.len()] == e.a { return true }
+    }
+    false
+}
+
 fn check_zone_necks(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, vrings: Vec<u64>) {
     if r.min_connection <= 5000 { return }
     let limit = r.min_connection - 5000
@@ -597,6 +612,7 @@ fn check_zone_necks(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTr
                     if !neck_reaches_bulk(trees[i], item, mid, tx, ty, nx, ny, w_f, 1.0) { continue }
                     if !neck_reaches_bulk(trees[i], item, mid, tx, ty, nx, ny, w_f, -1.0) { continue }
                     if covered_by_same_net(b, trees, vrings, i, mid) { continue }
+                    if fracture_seam(rings[e_ring[u]], su) || fracture_seam(rings[e_ring[v]], sv) { continue }
                     let gap_nm = best_d.round().to_i64()
                     out.add_at(b, r, i, .None, "connection_width",
                         "Copper connection width ${geom.format_mm(gap_nm)} mm below minimum ${geom.format_mm(r.min_connection)} mm",
@@ -619,6 +635,7 @@ pub fn check(board: DrcBoard, rules: DrcRules) -> Report {
         zone_anchored: Vec.filled(n, false),
         end_a: Vec.filled(n, false),
         end_b: Vec.filled(n, false),
+        single_neighbor: Vec.filled(n, false),
     }
     if board.open_outline {
         for i in 0..n {
@@ -634,6 +651,7 @@ pub fn check(board: DrcBoard, rules: DrcRules) -> Report {
     let rings = via_rings(board,pairs)
     result.candidates = pairs.len()
     for p in pairs { inspect(mut result,mut sets,mut st,board,rules,trees,rings,p) }
+    check_contact_widths(mut result,board,rules,trees,rings,pairs)
     check_zone_necks(mut result,board,rules,trees,rings)
     nets(mut result,mut sets,st,board,rules)
     result

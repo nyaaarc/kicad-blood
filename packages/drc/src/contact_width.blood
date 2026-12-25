@@ -1,0 +1,151 @@
+namespace drc
+
+@derive(Copy)
+struct ContactSection {
+    tip: geom.Pt
+    face: geom.Seg
+    tip_width: i64
+    face_width: i64
+}
+
+fn ContactSection.distance(c: ContactSection) -> geom.Dist2 {
+    geom.point_segment_distance2(c.tip,c.face)
+}
+
+fn ContactSection.nearest(mut best: ContactSection, other: ContactSection) {
+    if other.distance().compare_to(best.distance()) < 0 { best = other }
+}
+
+fn nearest_contact(a: geom.Seg, b: geom.Seg, wa: i64, wb: i64) -> ContactSection {
+    let best = ContactSection { tip: a.a, face: b, tip_width: wa, face_width: wb }
+    best.nearest(ContactSection { tip: a.b, face: b, tip_width: wa, face_width: wb })
+    for tip in [b.a,b.b] {
+        best.nearest(ContactSection { tip, face: a, tip_width: wb, face_width: wa })
+    }
+    best
+}
+
+fn parallel_web(a: geom.Seg, b: geom.Seg, width: i64) -> bool {
+    if a.a == a.b || b.a == b.b { return false }
+    let u = vec(a.b).minus(vec(a.a))
+    if !u.cross(vec(b.b).minus(vec(b.a))).is_zero() { return false }
+    let left = vec(b.a).minus(vec(a.a)).dot(u)
+    let right = vec(b.b).minus(vec(a.a)).dot(u)
+    if left > right { let tmp = left; left = right; right = tmp }
+    if left.is_neg() { left = big(0) }
+    if right > u.norm() { right = u.norm() }
+    right > left && sq(right.sub(left)) >= sq(big(width)).mul(u.norm())
+}
+
+fn track_contact(track: geom.Seg, other: Shape, wa: i64, wb: i64, width: i64) -> Option<ContactSection> {
+    if other is .Area(poly) {
+        if poly.vertices.is_empty() { return .None }
+        let best = nearest_contact(track,edge(poly,0),wa,wb)
+        for k in 0..poly.vertices.len() {
+            let side = edge(poly,k)
+            if lines_near(track,side,separation(wa,wb,0),true) && parallel_web(track,side,width) { return .None }
+            best.nearest(nearest_contact(track,side,wa,wb))
+        }
+        return .Some(best)
+    }
+    let axis = simple_line(other)
+    if parallel_web(track,axis,width) { return .None }
+    .Some(nearest_contact(track,axis,wa,wb))
+}
+
+fn narrow_contact(c: ContactSection, width: i64) -> Option<(geom.Pt,i64)> {
+    let v = vec(c.face.b).minus(vec(c.face.a))
+    let u = vec(c.tip).minus(vec(c.face.a))
+    let t = u.dot(v)
+    let flat = t.is_pos() && t < v.norm()
+    let axis = if t.is_pos() { c.face.b } else { c.face.a }
+    let n = if flat { sq(u.cross(v)) } else { vec(c.tip).minus(vec(axis)).norm() }
+    let d = if flat { v.norm() } else { big(1) }
+    let w = sq(big(width))
+    let a = sq(big(c.tip_width)).sub(w)
+    let b = if flat { sq(big(c.face_width)) } else { sq(big(c.face_width)).sub(w) }
+    if a.is_neg() || b.is_neg() { return .None }
+    // A chord of length w fits iff 2*distance <= sqrt(a) + sqrt(b).
+    let gap = n.mul(big(4)).sub(a.add(b).mul(d))
+    if !gap.is_pos() || sq(gap) <= big(4).mul(sq(d)).mul(a).mul(b) { return .None }
+    let x = c.tip.x.to_f64()
+    let y = c.tip.y.to_f64()
+    let ax = c.face.a.x.to_f64()
+    let ay = c.face.a.y.to_f64()
+    let p = pt_seg_closest(x,y,ax,ay,c.face.b.x.to_f64()-ax,c.face.b.y.to_f64()-ay)
+    let radius = c.tip_width.to_f64()*0.5
+    let other = c.face_width.to_f64()*0.5
+    let separation_nm = p.2
+    if separation_nm <= 0.0 { return .None }
+    let offset = if flat { separation_nm-other }
+                 else { (radius*radius-other*other+separation_nm*separation_nm)/(2.0*separation_nm) }
+    let mid = geom.Pt { x: (x+(p.0-x)*offset/separation_nm).round().to_i64(),
+                        y: (y+(p.1-y)*offset/separation_nm).round().to_i64() }
+    let chord = 2.0*std.f64.sqrt(std.f64.max(0.0,radius*radius-offset*offset))
+    .Some((mid,chord.round().to_i64()))
+}
+
+fn supported_contact(b: DrcBoard, trees: Vec<EdgeTree>, rings: Vec<u64>, i: u64, j: u64, mid: geom.Pt, width: i64) -> bool {
+    let layers = b.items[i].layers & b.items[j].layers
+    let reach = std.num.min(b.items[i].width,copper_width(b.items[j],rings[j],layers))
+    for k in 0..b.items.len() {
+        let o: view Item = b.items[k]
+        if k == i || k == j || (o.layers & layers) == 0 || o.net != b.items[i].net || !copper(o.kind) { continue }
+        let size = copper_width(o,rings[k],layers)
+        if size < width {
+            if !(o.shape is .Area(_)) { continue }
+            let bounds = if trees[k].nodes.is_empty() { shape_box(o.shape) } else { trees[k].nodes[0].box }
+            let needed = width-size
+            if (bounds.max.x.checked_sub(bounds.min.x) ?? std.i64.MAX) < needed ||
+                (bounds.max.y.checked_sub(bounds.min.y) ?? std.i64.MAX) < needed { continue }
+        }
+        if indexed_near(.Point(mid),[],EdgeTree {},o.shape,o.holes,trees[k],add_size(size,reach),true) {
+            let bridge = for n in [i,j] {
+                let target: view Item = b.items[n]
+                let thickness = copper_width(target,rings[n],layers)
+                let span = add_size(size,thickness)
+                if indexed_near(o.shape,o.holes,trees[k],target.shape,target.holes,trees[n],span-width,true) { continue }
+                if target.kind == .Track && o.kind == .Pad && size >= width &&
+                    indexed_near(o.shape,o.holes,trees[k],target.shape,target.holes,trees[n],span,true) &&
+                    track_contact(simple_line(target.shape),o.shape,thickness,size,width) is .Some(c) &&
+                    narrow_contact(c,width).is_none() { continue }
+                break false
+            } else { true }
+            if bridge { return true }
+        }
+        if size >= width {
+            if indexed_near(.Point(mid),[],EdgeTree {},o.shape,o.holes,trees[k],size-width,true) { return true }
+        } else if o.shape is .Area(poly) && filled(trees[k],o.shape,o.holes,mid) {
+            if boundary_near(poly,trees[k],.Point(mid),width-size,false) { continue }
+            let clear = for hole in o.holes {
+                if ring_near(hole,.Point(mid),width-size,false) { break false }
+            } else { true }
+            if clear { return true }
+        }
+    }
+    false
+}
+
+fn check_contact_widths(mut out: Report, b: DrcBoard, r: DrcRules, trees: Vec<EdgeTree>, rings: Vec<u64>, pairs: Vec<Pair>) {
+    let width = r.min_connection
+    if width <= 0 || level(r,"connection_width") == .Ignore { return }
+    for pair in pairs {
+        let i = if b.items[pair.a].kind == .Track { pair.a } else { pair.b }
+        let j = if i == pair.a { pair.b } else { pair.a }
+        let a: view Item = b.items[i]
+        let c: view Item = b.items[j]
+        if a.kind != .Track || !(c.kind is .Track | .Pad | .Via) || a.net <= 0 || a.net != c.net { continue }
+        let layers = a.layers & c.layers
+        if layers == 0 || c.shape is .Bend(_) { continue }
+        let .Line(track) = a.shape else { continue }
+        let wb = copper_width(c,rings[j],layers)
+        let span = separation(a.width,wb,0)
+        if !indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],span,true) { continue }
+        if indexed_near(a.shape,a.holes,trees[i],c.shape,c.holes,trees[j],span-width,true) { continue }
+        let .Some(contact) = track_contact(track,c.shape,a.width,wb,width) else { continue }
+        let .Some((mid,chord)) = narrow_contact(contact,width) else { continue }
+        if supported_contact(b,trees,rings,i,j,mid,width) { continue }
+        out.add_at(b,r,i,.Some(j),"connection_width",
+            "Copper contact chord ${geom.format_mm(chord)} mm below minimum ${geom.format_mm(width)} mm",.Some(mid))
+    }
+}

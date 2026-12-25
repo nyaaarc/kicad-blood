@@ -72,7 +72,6 @@ fn nets(mut out: Report, mut sets: Forest, st: TrackState, b: DrcBoard, r: DrcRu
             let _ = has_pad_net.insert(item.net)
         }
     }
-    // Emit one missing connection per additional component on each net.
     for i in 0..b.items.len() {
         let item: view Item = b.items[i]
         if !copper(item.kind) || item.layers == 0 || item.net <= 0 { continue }
@@ -80,14 +79,14 @@ fn nets(mut out: Report, mut sets: Forest, st: TrackState, b: DrcBoard, r: DrcRu
             let current = totals.get(item.net) ?? 0
             totals.insert(item.net,current.checked_add(route_length(item)) ?? std.i64.MAX)
         }
-        if item.kind == .Via && popcount(st.touch_layers[i]) < 2 && has_pad_net.contains(item.net) {
+        if item.kind == .Via && popcount(st.touch_layers[i]) < 2 {
             out.add(b,r,i,.None,"via_dangling","Via is not connected on at least two layers (${b.net_label(item.net)})")
         }
-        if item.kind == .Track && has_pad_net.contains(item.net) {
+        if item.kind == .Track {
             if !st.end_a[i] {
                 let p = match item.shape { .Line(l) => l.a, .Bend(a) => a.start, _ => item.shape.anchor() }
                 out.add_at(b,r,i,.None,"track_dangling","Track has unconnected end (${b.net_label(item.net)})",.Some(p))
-            } else if !st.end_b[i] {
+            } else if !st.end_b[i] || st.single_neighbor[i] {
                 let p = match item.shape { .Line(l) => l.b, .Bend(a) => a.end, _ => item.shape.anchor() }
                 out.add_at(b,r,i,.None,"track_dangling","Track has unconnected end (${b.net_label(item.net)})",.Some(p))
             }
@@ -95,7 +94,16 @@ fn nets(mut out: Report, mut sets: Forest, st: TrackState, b: DrcBoard, r: DrcRu
         if item.kind == .Zone && (!st.zone_anchored[i] || (has_pad_net.contains(item.net) && !has_pad_comp.contains(sets.root(i)))) {
             out.add(b,r,i,.None,"isolated_copper","Isolated copper fill (${b.net_label(item.net)})")
         }
-        if sets.root(i) != i { continue }
+    }
+    for pair in st.tangencies {
+        if sets.root(pair.a) == sets.root(pair.b) { continue }
+        let net = b.items[pair.a].net
+        out.add(b,r,pair.a,.Some(pair.b),"unconnected_items","Missing connection on ${b.net_label(net)}")
+        sets.join(pair.a,pair.b)
+    }
+    for i in 0..b.items.len() {
+        let item: view Item = b.items[i]
+        if !copper(item.kind) || item.layers == 0 || item.net <= 0 || sets.root(i) != i { continue }
         if first.lookup(item.net) is .Some(j) {
             out.add(b,r,j,.Some(i),"unconnected_items","Missing connection on ${b.net_label(item.net)}")
         } else { first.insert(item.net,i) }
@@ -121,15 +129,24 @@ fn nets(mut out: Report, mut sets: Forest, st: TrackState, b: DrcBoard, r: DrcRu
     }
 }
 
-fn join_touching(mut sets: Forest, board: DrcBoard, trees: Vec<EdgeTree>, rings: Vec<u64>, pair: Pair) -> bool {
+@derive(Copy)
+enum Contact { Separate, Tangent, Joined }
+
+fn join_touching(mut sets: Forest, board: DrcBoard, trees: Vec<EdgeTree>, rings: Vec<u64>, pair: Pair) -> Contact {
     let i = pair.a
     let j = pair.b
     let a: view Item = board.items[i]
     let b: view Item = board.items[j]
     let layers = a.layers & b.layers
     let gap = separation(copper_width(a,rings[i],layers),copper_width(b,rings[j],layers),0)
-    if indexed_near(a.shape,a.holes,trees[i],b.shape,b.holes,trees[j],gap,true) { sets.join(i,j); return true }
-    false
+    if indexed_near(a.shape,a.holes,trees[i],b.shape,b.holes,trees[j],gap,gap == 0) {
+        sets.join(i,j)
+        return .Joined
+    }
+    if gap > 0 && indexed_near(a.shape,a.holes,trees[i],b.shape,b.holes,trees[j],gap,true) {
+        return .Tangent
+    }
+    .Separate
 }
 
 // Only unassigned graphics participate in the flood. A pad can give

@@ -20,11 +20,12 @@ fn count(report: Report, code: str) -> u64 {
     n
 }
 
-test "clean board and exact minimum across negative grid cells" {
+test "exact minimum across negative grid cells" {
     let rules = DrcRules { clearance: 7, cell_size: 4, track_width: 10 }
     let b = DrcBoard { items: [trace(-30,-8,30,1),trace(-12,9,14,2)] }
     let clean = check(b,rules)
-    assert clean.violations.is_empty() && clean.unconnected_items.is_empty()
+    assert clean.violations.len() == 2 && count(clean,"track_dangling") == 2
+    assert clean.unconnected_items.is_empty()
     b.items[1].shape = line(-12,8,14,8)
     let bad = check(b,rules)
     assert bad.candidates == 1 && count(bad,"clearance") == 1
@@ -32,7 +33,7 @@ test "clean board and exact minimum across negative grid cells" {
     assert check(b,rules).summary.errors == 0
 }
 
-test "via joins touching pads across two layers" {
+test "via joins overlapping pads across two layers but tangent contacts stay open" {
     let b = DrcBoard { items: [disk(.Pad,0,0,1,10),disk(.Pad,20,0,1,10)] }
     b.items[1].layers = 2
     assert check(b,DrcRules {}).summary.unconnected == 1
@@ -40,6 +41,8 @@ test "via joins touching pads across two layers" {
     via.layers = 3
     via.drill = 4
     b.items.push(move via)
+    assert check(b,DrcRules {}).summary.unconnected == 2
+    b.items[2].width = 12
     assert check(b,DrcRules {}).summary.errors == 0
     b.items[2].layers = 1
     assert check(b,DrcRules {}).summary.unconnected == 1
@@ -225,6 +228,28 @@ test "keepout flags catch contained pads vias footprints and crossing tracks" {
     assert count(check(b,DrcRules {}),"items_not_allowed") == 0
 }
 
+test "a via must intrude into the keepout, not just graze its boundary" {
+    let b = DrcBoard { items: [
+        Item { uuid: "K", kind: .Keepout, shape: .Area(square(0,0,3000000)), bans: BAN_VIAS },
+        disk(.Via,-300000,1000000,1,600000),
+    ] }
+    assert count(check(b,DrcRules {}),"items_not_allowed") == 0
+    b.items[1].shape = .Point(pt(-299999,1000000))
+    assert count(check(b,DrcRules {}),"items_not_allowed") == 1
+    b.items[1].shape = .Point(pt(-300001,1000000))
+    assert count(check(b,DrcRules {}),"items_not_allowed") == 0
+}
+
+test "a diagonal trace below pad clearance by less than a micron still reports the measured gap" {
+    let b = DrcBoard { items: [
+        disk(.Pad,33620000,66200000,1,1700000),
+        Item { uuid: "T", kind: .Track, shape: line(32500000,66600000,35900000,70000000), net: 2, width: 150000 },
+    ] }
+    assert count(check(b,DrcRules { clearance: 150000 }),"clearance") == 1
+    assert count(check(b,DrcRules { clearance: 149802 }),"clearance") == 0
+    assert count(check(b,DrcRules { clearance: 149803 }),"clearance") == 1
+}
+
 test "rotated courtyards reject AABB false positives and missing outlines" {
     let diamond = geom.Poly { vertices: [pt(0,10),pt(10,0),pt(0,-10),pt(-10,0)] }
     let b = DrcBoard { items: [
@@ -273,7 +298,8 @@ test "length and pair skew include exact adapter and rounded arc lengths" {
 test "severity override ignore explicit exclusion and legacy reversed UUID keys" {
     let b = DrcBoard { items: [trace(0,0,20,1),trace(0,10,20,2)] }
     let r = DrcRules { clearance: 1, track_width: 11,
-        levels: [Level { code: "track_width", severity: .Ignore },Level { code: "clearance", severity: .Warning }] }
+        levels: [Level { code: "track_width", severity: .Ignore },Level { code: "clearance", severity: .Warning },
+                 Level { code: "track_dangling", severity: .Ignore }] }
     let warning = check(b,r)
     assert warning.summary.errors == 0 && warning.summary.warnings == 1
     assert warning.violations[0].key == "clearance|0|0|track-1-0|track-2-0"

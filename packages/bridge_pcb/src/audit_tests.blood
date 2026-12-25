@@ -132,7 +132,9 @@ test "conditional track width, disallow, physical and edge constraints" {
         assert reported(errors,code)
     }
     for track in mut b.segments { track.net = 2 }
-    assert run_drc(b,.None,.Some(move set))?.violations.is_empty()
+    let unrestricted = run_drc(b,.None,.Some(move set))?
+    assert unrestricted.violations.len() == 2
+    for v in unrestricted.violations { assert v.code == "track_dangling" }
 }
 
 test "plated hole minima, slot annulus and NPTH edge distance" {
