@@ -40,13 +40,13 @@ priv fn shift(p: ZPt, v: V) -> ZPt {
 
 
 // Tangent chords enclose the curved clearance. Endpoints stay on the
-// exact axis extents. Maximum angular step is 7.5 degrees.
+// exact axis extents. Maximum angular step is 15 degrees (24 segments/circle).
 priv fn arc(mut ring: ZRing, origin: ZPt, center: V, radius: f64, start: f64, sweep: f64) {
     if radius <= 0.0 {
         ring.points.push(shift(origin, center))
         return
     }
-    let count = std.num.max(1u64, (sweep.abs() * 24.0 / std.f64.PI).ceil().to_u64())
+    let count = std.num.max(1u64, (sweep.abs() * 12.0 / std.f64.PI).ceil().to_u64())
     let step = sweep / count.to_f64()
     let r = radius / (step * 0.5).cos()
     ring.points.push(shift(origin, plus(center, scale(polar(start), radius))))
@@ -125,7 +125,11 @@ priv fn parallel_ring(mut edges: Vec<Edge>, ring: ZRing, amount: i64, join: Join
             result.points.push(shift(b, last))
         } else if join == .Round {
             let sweep = (u.x * v.y - u.y * v.x).atan2(dot)
-            arc(mut result, b, vec(0.0, 0.0), distance.abs(), first.y.atan2(first.x), sweep)
+            if sweep.abs() < 0.27 && 1.0 + dot >= 0.03125 {
+                result.points.push(shift(b, scale(plus(u, v), distance / (1.0 + dot))))
+            } else {
+                arc(mut result, b, vec(0.0, 0.0), distance.abs(), first.y.atan2(first.x), sweep)
+            }
         } else if join == .Miter && 1.0 + dot >= 0.03125 {
             // Miter limit of eight radii, then fall back to bevel.
             result.points.push(shift(b, scale(plus(u, v), distance / (1.0 + dot))))

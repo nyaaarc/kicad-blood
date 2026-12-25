@@ -16,11 +16,22 @@ pub struct ZMultiPoly { pub polys: Vec<ZPolyWithHoles> = [] }
 @derive(Copy, Eq)
 pub enum Location { Outside, Boundary, Inside }
 
+priv fn small_zpt(p: ZPt) -> bool {
+    p.x >= -700000000 && p.x <= 700000000 && p.y >= -700000000 && p.y <= 700000000
+}
+
+priv fn sign_i64(v: i64) -> i64 { if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+
 priv fn determinant(a: ZPt, b: ZPt, c: ZPt) -> Wide {
     sub(mul(delta(b.x, a.x), delta(c.y, a.y)), mul(delta(b.y, a.y), delta(c.x, a.x)))
 }
 
-pub fn orientation(a: ZPt, b: ZPt, c: ZPt) -> i64 { determinant(a, b, c).sign() }
+pub fn orientation(a: ZPt, b: ZPt, c: ZPt) -> i64 {
+    if small_zpt(a) && small_zpt(b) && small_zpt(c) {
+        return sign_i64((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x))
+    }
+    determinant(a, b, c).sign()
+}
 
 /// Twice the signed area in square nanometers, preserving half-unit triangles.
 pub fn ZRing.area2(r: ZRing) -> Wide {

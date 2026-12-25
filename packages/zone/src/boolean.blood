@@ -172,12 +172,60 @@ priv fn sides(e: Edge, t: Fraction, box: ZBox, edges: Vec<Edge>, index: EdgeTree
     if left == right { 0 } else if left { 1 } else { -1 }
 }
 
+priv fn small_mid(p: ZPt) -> bool {
+    p.x >= -400000000 && p.x <= 400000000 && p.y >= -400000000 && p.y <= 400000000
+}
+
+priv fn sides_mid(e: Edge, box: ZBox, edges: Vec<Edge>, index: EdgeTree, op: Clip) -> i64 {
+    let l = [0i64, 0i64]
+    let r = [0i64, 0i64]
+    let x2 = e.a.x + e.b.x
+    let y2 = e.a.y + e.b.y
+    let dy = sign_i64(e.a.x - e.b.x)
+    let ray = ZBox { lo: box.lo, hi: pt(std.i64.MAX, box.hi.y) }
+    let cursor = EdgeCursor {}
+    while next_edge(index, box, ray, mut cursor) is .Some(i) {
+        let f = edges[i]
+        if f.a.y == f.b.y { continue }
+        if !small_mid(f.a) || !small_mid(f.b) {
+            return sides(e, fraction(wide(1), wide(2)), box, edges, index, op)
+        }
+        let ay = sign_i64(2 * f.a.y - y2)
+        let by = sign_i64(2 * f.b.y - y2)
+        if ay * by > 0 { continue }
+        let s = if f.a.x > box.hi.x && f.b.x > box.hi.x {
+            if f.b.y > f.a.y { 1 } else { -1 }
+        } else {
+            sign_i64((f.b.x - f.a.x) * (y2 - 2 * f.a.y) - (f.b.y - f.a.y) * (x2 - 2 * f.a.x))
+        }
+        let dot = if s == 0 {
+            sign_i64((f.b.x - f.a.x) * (e.b.x - e.a.x) + (f.b.y - f.a.y) * (e.b.y - e.a.y))
+        } else { 0 }
+        let j = if f.second { 1u64 } else { 0u64 }
+        l[j] += crossing(infinitesimal(ay, dy), infinitesimal(by, dy), infinitesimal(s, dot))
+        r[j] += crossing(infinitesimal(ay, -dy), infinitesimal(by, -dy), infinitesimal(s, -dot))
+    }
+    let left = selected(op, l[0], l[1])
+    let right = selected(op, r[0], r[1])
+    if left == right { 0 } else if left { 1 } else { -1 }
+}
+
 priv fn boundary(edges: Vec<Edge>, op: Clip) -> Vec<Edge> {
     let out: Vec<Edge> = []
     let seen = Set.new<Edge>()
     let index = edge_tree(edges)
     for e in edges {
         let cuts = split(e, edges, index)
+        if cuts.len() == 2 && small_mid(e.a) && small_mid(e.b) {
+            if e.a != e.b {
+                let side = sides_mid(e, bounds(e.a, e.b), edges, index, op)
+                if side != 0 {
+                    let seg = if side > 0 { Edge { a: e.a, b: e.b } } else { Edge { a: e.b, b: e.a } }
+                    if seen.insert(seg) { out.push(seg) }
+                }
+            }
+            continue
+        }
         let a = e.a
         for i in 1..cuts.len() {
             let x = cuts[i - 1]
