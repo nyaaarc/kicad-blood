@@ -88,10 +88,19 @@ fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke], drills
     let pad_run = (barrel_layers(board,wire.net,wire.a) & (1u64 << wire.b.layer)) != 0 ||
                   (barrel_layers(board,wire.net,wire.b) & (1u64 << wire.a.layer)) != 0
     enqueue(mut heap,Entry { cell: start, cost: 0, score: estimate(board,wire.a,wire.b,layer_cost) })
+    let expansions = 0u64
+    let pad_win = std.num.max(board.pitch * 40, 15000000)
+    let use_win = board.cols * board.rows > 50000
+    let win_x0 = std.num.min(wire.a.x, wire.b.x) - pad_win
+    let win_x1 = std.num.max(wire.a.x, wire.b.x) + pad_win
+    let win_y0 = std.num.min(wire.a.y, wire.b.y) - pad_win
+    let win_y1 = std.num.max(wire.a.y, wire.b.y) + pad_win
     while !heap.is_empty() {
+        if board.max_expansions > 0 && expansions >= board.max_expansions { break }
         let current = dequeue(mut heap)
         let .Some(visit) = seen.lookup(current.cell) else { continue }
         if current.cost != visit.cost { continue }
+        expansions += 1
         if current.cell == finish {
             let path = Vec.new<Point>()
             let cell = finish
@@ -117,6 +126,7 @@ fn search(board: Board, wire: Airwire, rules: Rules, obstacles: [Stroke], drills
                 b.x = a.x + dx * board.pitch
                 b.y = a.y + dy * board.pitch
                 if !inside(board,b) { continue }
+                if use_win && (b.x < win_x0 || b.x > win_x1 || b.y < win_y0 || b.y > win_y1) { continue }
                 step = if dx != 0 && dy != 0 { 1414 } else { 1000 }
                 if !pad_run && ((a.layer % 2 == 0 && dx == 0) || (a.layer % 2 == 1 && dy == 0)) {
                     step = step + board.wrong_way

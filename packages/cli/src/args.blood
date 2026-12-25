@@ -6,7 +6,7 @@ Usage: kicad-blood <command> [options]
   --version | version | --help
   sexpr check|stats FILE
   pcb info BOARD
-  pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--format report|json] [-o FILE]
+  pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schematic-parity] [--format report|json] [-o FILE]
   pcb export gerbers BOARD [-o DIR] [--layers F.Cu,B.Cu,...]
   pcb export drill BOARD [-o DIR]
   pcb export ipc356|dsn BOARD [-o FILE]
@@ -15,7 +15,8 @@ Usage: kicad-blood <command> [options]
   pcb export svg|png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
   pcb export fab-zip BOARD [--sch ROOT] [-o FILE]
   pcb import ses BOARD SESSION [-o BOARD]
-  pcb fill-zones|route BOARD [--project PRO] [-o BOARD]
+  pcb fill-zones BOARD [--project PRO] [-o BOARD]
+  pcb route BOARD [--project PRO] [--net NAME] [--allow-partial] [-o BOARD]
   sch info ROOT
   sch erc ROOT [--project PRO] [--severity-all] [--format report|json] [-o FILE]
   sch export bom ROOT [--format csv|jlcpcb|json|md|html] [-o FILE]
@@ -48,11 +49,13 @@ struct Args {
     format: str = ""
     theme: str = "dark"
     layers: Vec<str> = []
+    net: str = ""
     width: u64 = 0
     height: u64 = 0
     board_only: bool = false
     json: bool = false
     severity_all: bool = false
+    allow_partial: bool = false
 }
 
 fn stem(path: str) -> str {
@@ -93,7 +96,7 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         if key == "--help" || key == "-h" { return Args { action: "help" } }
         if key == "--version" { words.push("version"); continue }
         if flags.contains(key) { fail Usage { message: "Duplicate option $key" } }
-        if key == "--board-only" || key == "--json" || key == "--severity-all" { flags.insert(key.clone(),"yes"); continue }
+        if key == "--board-only" || key == "--json" || key == "--severity-all" || key == "--schematic-parity" || key == "--allow-partial" { flags.insert(key.clone(),"yes"); continue }
         if i == args.len() || args[i].starts_with("-") || args[i].is_empty() {
             fail Usage { message: "Unknown option or missing value for $key" }
         }
@@ -108,9 +111,10 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
     let options = match action {
         "version" | "sexpr check" | "sexpr stats" | "bench" | "pcb info" | "sch info" => "",
         "mcp serve" => "--output-root",
-        "pcb fill-zones" | "pcb route" => "-o --project",
+        "pcb fill-zones" => "-o --project",
+        "pcb route" => "-o --project --net --allow-partial",
         "ipc serve" => "--json --project",
-        "pcb drc" => "-o --project --dru --sch --format --severity-all",
+        "pcb drc" => "-o --project --dru --sch --format --severity-all --schematic-parity",
         "sch erc" => "-o --project --format --severity-all",
         "pcb export gerbers" => "-o --layers",
         "pcb export step" => "-o --board-only",
@@ -145,7 +149,9 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
             "-o" => a.output = v, "--project" => a.project = v, "--dru" => a.dru = v,
             "--sch" => a.schematic = v, "--format" => a.format = v, "--theme" => a.theme = v,
             "--json" => a.json = true, "--board-only" => a.board_only = true,
-            "--severity-all" => a.severity_all = true,
+            "--severity-all" | "--schematic-parity" => a.severity_all = true,
+            "--allow-partial" => a.allow_partial = true,
+            "--net" => a.net = v,
             "--layers" => {
                 for layer in v.split(",") {
                     if layer.trim().is_empty() { fail Usage { message: "Empty layer name" } }

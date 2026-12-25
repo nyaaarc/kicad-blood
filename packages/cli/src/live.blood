@@ -69,7 +69,13 @@ fn autoroute(mut b: pcb.Board, args: std.json.Value, project: Option<kicad_pro.P
     if !filter.is_empty() && net.is_none() { fail Problem { message: "Unknown net $filter" } }
     let nt = b.segments.len()
     let nv = b.vias.len()
-    let _ = route(mut b,rules,project)?
+    let allow_partial = (args.get("allow_partial") ?? .Null).as_bool() ?? false
+    let .Some(solution) = bridge_pcb.autoroute_board_filtered(mut b,rules,project,net,allow_partial)? else {
+        fail Problem { message: "Invalid routing grid or outline" }
+    }
+    if !solution.audit.clean() && !allow_partial {
+        fail Problem { message: "Incomplete route (${solution.audit.missing} unrouted, ${solution.audit.clearance} clearance conflicts)" }
+    }
     let i = 0u64
     b.segments.retain { t => i += 1; i <= nt || filter.is_empty() || net == .Some(t.net) }
     i = 0
@@ -81,7 +87,12 @@ fn autoroute(mut b: pcb.Board, args: std.json.Value, project: Option<kicad_pro.P
         b.segments[j].uuid = uid()?
     }
     for j in nv..b.vias.len() { b.vias[j].uuid = uid()? }
-    pair("added",std.json.Value.from_u64(b.segments.len()-nt+b.vias.len()-nv))
+    let o = std.json.object()
+    o.push("added",std.json.Value.from_u64(b.segments.len()-nt+b.vias.len()-nv))
+    o.push("routed",std.json.Value.from_u64(solution.routes.len() - solution.audit.missing))
+    o.push("unrouted",std.json.Value.from_u64(solution.audit.missing))
+    o.push("complete",.Bool(solution.audit.clean()))
+    o.finish()
 }
 
 fn publish(mut s: Live, move update: Snapshot) {

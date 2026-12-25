@@ -390,13 +390,43 @@ fn route_shared(grid: router.Board, shared: Vec<SharedCopper>) -> Option<router.
     .Some(move result)
 }
 
+fn on_grid_aligned(a: router.Point, b: router.Point, ox: i64, oy: i64, pitch: i64) -> bool {
+    if a == b { return false }
+    if (a.x - ox) % pitch != 0 || (a.y - oy) % pitch != 0 ||
+       (b.x - ox) % pitch != 0 || (b.y - oy) % pitch != 0 { return false }
+    let dx = (b.x - a.x).abs()
+    let dy = (b.y - a.y).abs()
+    if a.layer != b.layer { return dx == 0 && dy == 0 }
+    dx == 0 || dy == 0 || dx == dy
+}
+
+fn snap_coord(v: i64, origin: i64, max_v: i64, pitch: i64) -> i64 {
+    let steps = ((v - origin + pitch / 2) / pitch)
+    let clamped = std.num.clamp(steps, 0, (max_v - origin) / pitch)
+    origin + clamped * pitch
+}
+
+fn snap_pt(p: router.Point, box: geom.BBox, pitch: i64) -> router.Point {
+    router.Point {
+        x: snap_coord(p.x, box.min.x, box.max.x, pitch),
+        y: snap_coord(p.y, box.min.y, box.max.y, pitch),
+        layer: p.layer,
+    }
+}
+
 /// Return None for invalid grids. Incomplete PathFinder results are returned
-/// for inspection. Only an audited, complete solution mutates the board.
+/// for inspection. Only an audited, complete solution mutates the board unless
+/// allow_partial is true, in which case clean routed branches are committed.
 pub fn autoroute_board(mut b: pcb.Board, rules: router.Rules) -> Option<router.Solution> fails { std.Overflow } {
-    autoroute_board_with_project(mut b,rules,.None)?
+    autoroute_board_filtered(mut b,rules,.None,.None,false)?
 }
 
 pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, project: Option<kicad_pro.Project>) -> Option<router.Solution> fails { std.Overflow } {
+    autoroute_board_filtered(mut b,rules,project,.None,false)?
+}
+
+pub fn autoroute_board_filtered(mut b: pcb.Board, rules: router.Rules, project: Option<kicad_pro.Project>,
+                                target_net: Option<i64>, allow_partial: bool) -> Option<router.Solution> fails { std.Overflow } {
     let .Some(box) = pcb.outline_bounds(b)? else { return .None }
     let names = stack(b)
     let profile = rules
@@ -409,6 +439,9 @@ pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, proje
         drill_gap = limits.min_hole_to_hole ?? 0
     }
     let connections = nets(b,names,profile)?
+    if target_net is .Some(tid) {
+        connections.retain { n => n.id.to_i64() == tid }
+    }
     let pitch = 250000i64
     for n in connections {
         for p in n.pads { pitch = gcd(gcd(pitch,p.at.x-box.min.x),p.at.y-box.min.y) }
@@ -416,9 +449,49 @@ pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, proje
             for q in [edge.a,edge.b] { pitch = gcd(gcd(pitch,q.x-box.min.x),q.y-box.min.y) }
         }
     }
+    let bw = box.max.x - box.min.x
+    let bh = box.max.y - box.min.y
+    let snapped = false
+    let cols = if pitch > 0 { (bw / pitch + 1).to_u64() } else { 0u64 }
+    let rows = if pitch > 0 { (bh / pitch + 1).to_u64() } else { 0u64 }
+    if pitch <= 0 || cols == 0 || rows == 0 || cols > 2000 || rows > 2000 || cols * rows > 2000000 {
+        snapped = true
+        pitch = std.num.max(125000, std.num.min(250000, (profile.width + profile.clearance) / 2))
+        while ((bw / pitch + 1) * (bh / pitch + 1)) > 500000 { pitch += 50000 }
+        cols = (bw / pitch + 1).to_u64()
+        rows = (bh / pitch + 1).to_u64()
+    }
+    // Map snapped terminal coordinates back to exact off-grid pad centers for escape stubs.
+    let escapes = Map.new<str, geom.Pt>()
+    let extra_blocks: Vec<router.Block> = []
+    for n in mut connections {
+        let kept_copper: Vec<router.Copper> = []
+        for edge in n.copper {
+            if !snapped && on_grid_aligned(edge.a, edge.b, box.min.x, box.min.y, pitch) {
+                kept_copper.push(edge)
+            } else {
+                // Keep arbitrary-angle or off-grid existing tracks as same-net obstacle blocks
+                // instead of failing router.valid().
+                let radius = (profile.width + 1) / 2
+                let lo = pt(std.num.min(edge.a.x, edge.b.x) - radius, std.num.min(edge.a.y, edge.b.y) - radius)
+                let hi = pt(std.num.max(edge.a.x, edge.b.x) + radius, std.num.max(edge.a.y, edge.b.y) + radius)
+                extra_blocks.push(router.Block { lo: rp(lo, edge.a.layer), hi: rp(hi, edge.a.layer),
+                    owner: .Some(n.id), clearance: 0 })
+            }
+        }
+        n.copper = move kept_copper
+        if snapped {
+            for p in mut n.pads {
+                let sp = snap_pt(p.at, box, pitch)
+                let skey = "${sp.x},${sp.y},${sp.layer}"
+                if sp != p.at && !escapes.contains(skey) { escapes.insert(move skey, xy(p.at)) }
+                p.at = sp
+            }
+        }
+    }
     let grid = router.Board { origin_x: box.min.x, origin_y: box.min.y, pitch, layers: names.len(),
-        cols: ((box.max.x-box.min.x)/pitch+1).to_u64(), rows: ((box.max.y-box.min.y)/pitch+1).to_u64(),
-        nets: move connections, hole_clearance: drill_gap }
+        cols, rows, nets: move connections, hole_clearance: drill_gap }
+    for blk in move extra_blocks { grid.blocks.push(move blk) }
     for via in b.vias {
         grid.drills.push(router.ViaDrill { at: rp(via.at,0), diameter: via.drill,
             owner: if via.net > 0 && via.kind == .Through { .Some(via.net.to_u64()) } else { .None } })
@@ -427,10 +500,24 @@ pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, proje
     if !edge_blocks(mut grid,b,box,edge_gap)? { return .None }
     let shared: Vec<SharedCopper> = []
     board_blocks(mut grid,mut shared,b,names,profile)?
+    // When routing a single net, also add all other nets' segments as obstacle blocks.
+    if target_net is .Some(tid) {
+        for s in b.segments {
+            if s.net > 0 && s.net != tid && s.width <= profile.width {
+                block_stroke(mut grid, s.start, s.end, s.width, index(names, s.layer), s.net, 0)
+            }
+        }
+    }
     let .Some(solution) = route_shared(grid,shared) else { return .None }
-    if solution.audit.clean() {
+    let commit = solution.audit.clean() || (allow_partial && solution.audit.invalid == 0 && solution.audit.blocked == 0 && solution.audit.shorts == 0 && solution.audit.clearance == 0)
+    if commit {
         for route in solution.routes {
+            if route.points.len() < 2 { continue }
             let net = route.wire.net.to_i64()
+            let first = route.points[0]
+            if escapes.lookup("${first.x},${first.y},${first.layer}") is .Some(orig) && orig != xy(first) {
+                pcb.add_segment(mut b, pcb.Segment { start: orig, end: xy(first), width: rules.width, layer: names[first.layer].clone(), net })
+            }
             for i in 1..route.points.len() {
                 let a = route.points[i-1]
                 let q = route.points[i]
@@ -438,13 +525,16 @@ pub fn autoroute_board_with_project(mut b: pcb.Board, rules: router.Rules, proje
                     pcb.add_segment(mut b,pcb.Segment { start: xy(a), end: xy(q), width: rules.width, layer: names[a.layer].clone(), net })
                 } else {
                     if grid.reuses(route.wire.net,a,q) { continue }
-                    // Multiple logical branches can traverse one physical via.
                     let reused = for via in b.vias {
                         if via.net == net && via.at == xy(a) && via.kind == .Through { break true }
                     } else { false }
                     if reused { continue }
                     pcb.add_via(mut b,pcb.Via { at: xy(a), size: rules.via_diameter, drill: rules.drill, net })
                 }
+            }
+            let last = route.points[route.points.len() - 1]
+            if escapes.lookup("${last.x},${last.y},${last.layer}") is .Some(orig) && orig != xy(last) {
+                pcb.add_segment(mut b, pcb.Segment { start: xy(last), end: orig, width: rules.width, layer: names[last.layer].clone(), net })
             }
         }
     }

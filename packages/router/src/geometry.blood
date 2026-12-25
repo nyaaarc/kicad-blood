@@ -39,6 +39,7 @@ pub struct Board {
     origin_x: i64 = 0, origin_y: i64 = 0,
     via_cost: i64 = 8000, wrong_way: i64 = 150,
     present: i64 = 1200, history: i64 = 2000, max_iterations: u64 = 24,
+    max_expansions: u64 = 150000,
     nets: Vec<Net> = [], blocks: Vec<Block> = [],
     drills: Vec<ViaDrill> = [], hole_clearance: i64 = 0,
 }

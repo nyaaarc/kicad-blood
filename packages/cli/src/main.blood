@@ -96,7 +96,16 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock }
                     "pcb route" => {
                         let project = settings(a)?
                         let opts = routing_rules(b,project,.Null)?
-                        let _ = route(mut b,opts,project)?
+                        let target: Option<i64> = if a.net.is_empty() { .None } else {
+                            let .Some(id) = b.net_id(a.net) else { fail Problem { message: "Unknown net ${a.net}" } }
+                            .Some(id)
+                        }
+                        let .Some(sol) = bridge_pcb.autoroute_board_filtered(mut b,opts,project,target,a.allow_partial)? else {
+                            fail Problem { message: "Invalid routing grid or outline" }
+                        }
+                        if !sol.audit.clean() && !a.allow_partial {
+                            fail Problem { message: "Incomplete route (${sol.audit.missing} unrouted, ${sol.audit.clearance} clearance conflicts), board unchanged (use --allow-partial to keep routed nets)" }
+                        }
                     },
                     _ => { export_board(b,a,Live { board_path: a.input.clone() })?; return "" },
                 }
