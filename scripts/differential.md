@@ -30,6 +30,9 @@ The project-specific replay needs the separate hardware-projects history and its
 ```powershell
 $scripts = 'custom-kvm/hardware/scripts'
 uv run "$scripts/check_replay_reports.py" --kicad $cli --json checks.json
+uv run "$scripts/test_compare_replay_exports.py"
+uv run "$scripts/check_replay_exports.py"
+uv run "$scripts/check_replay_exports.py" a22a184-mirror c388341-mirror e57086e-mirror f9c982f-mirror
 uv run "$scripts/replay_session_benchmark.py" --measure --out new.json --csv new.csv
 ```
 
@@ -38,3 +41,9 @@ For offline diagnosis, replace `--kicad $cli` with `--reports DIR` containing th
 A fresh measurement builds committed HEAD and writes `new.checks.json` before timing. Any checker discrepancy stops the replay before generating timing JSON or CSV. Each successful timed pair must also pass its checker or export comparator before the next round. The export scope covers 34 jobs with limits recorded per format. The four fill jobs check nonempty output only. KiCad-only work, rejected commands and the historical crash remain outside the comparison. Reconstructed call weights and representative inputs do not recreate every intermediate edit.
 
 Omit `--measure` and `--out` to verify and replot the original e3ead69 archive. Only that pinned dataset can use the historical chart and captions. Current measurements require fresh output paths and include the measured commit and binary hashes. The historical 41.5× estimate predates this gate.
+
+### Export audit
+
+Set `BLOOD` to the executable under test for the standalone export checks. The [ca5eaa0](https://github.com/nyaaarc/kicad-blood/commit/ca5eaa0) build passed 13 of 34 comparisons against KiCad 9.0.7. The checks cover netlist membership, placements, plated and unplated drill hits and slots, and DSN routing data. The DSN audit includes 1,777 pad shapes, 4,444 outlines, 3,228 segments and 1,018 vias. It records which vertices match only at KiCad's output precision. It does not run a downstream router.
+
+Gerbonara and Clipper compose dark and clear exposures before comparing geometry on a 1 nm grid with a 100 nm curve approximation target. All 16 copper, eight mask and eight paste images had zero symmetric difference. All four Gerber sets failed because [the eight finished legends differ](https://github.com/nyaaarc/kicad-blood/issues/27). All 17 standard SVG pairs and four additional mirrored pairs still have [coverage differences](https://github.com/nyaaarc/kicad-blood/issues/28) when rasterized at 20 pixels/mm. This test can detect missing artwork but cannot distinguish every geometric difference from font rendering or antialiasing.
