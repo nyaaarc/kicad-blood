@@ -5,6 +5,8 @@
 
 Check KiCad boards and schematics, edit copper, render previews and export fabrication files without opening a GUI. One executable provides a CLI, a 25-tool MCP server and KiCad IPC.
 
+[GazeKVM session replay](#gazekvm-session-replay) · [350 matched calls and retries](assets/session-replay.csv) · [Checker differences](https://github.com/nyaaarc/kicad-blood/issues/1)
+
 <p align="center">
   <img src="assets/benchmarks-per-job.png" alt="KiCad's CLI, rewritten in Blood — per-job linear speed comparison against KiCad 9.0.7" width="49%" />
   <img src="assets/benchmarks-linear.png" alt="33.5 s in KiCad, 0.8 s in Blood — global linear time scale comparison" width="49%" />
@@ -149,6 +151,31 @@ kicad-blood ipc serve --json --project example.kicad_pcb
 - **KiCad IPC** — The server implements a subset of the API using varint-framed protobuf over standard I/O. `--json` accepts one command per line. `SaveDocument` persists changes.
 
 ## Measured benchmarks
+
+### GazeKVM session replay
+
+How much time went into repeated checks while building one board? The original GazeKVM 1.0–2.1 session included 51 routing runs, four extra repair cycles and seven pour-width trials. Of 485 reconstructed EDA launches, 350 had counterparts in both tools.
+
+| Estimated serial runtime | Calls | KiCad 9.0.7 | kicad-blood [e3ead69](https://github.com/nyaaarc/kicad-blood/commit/e3ead69) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| DRC with schematic parity | 66 | 2,206.74 s | 16.21 s | 136.1× |
+| Other matched operations | 284 | 355.94 s | 45.58 s | 7.8× |
+| **All matched operations** | **350** | **2,562.68 s** | **61.79 s** | **41.5×** |
+
+**The measured build missed four real opens.** On an altered Rev 2.0 board, three track pairs and one track-to-pad contact touched at a single point. KiCad reported 23 opens and Blood reported 19. Adding 1 µm of overlap at any one contact reduced KiCad's count to 22. Overlapping all four reduced it to 19. Both tools reported zero on the saved board. [Investigation and regression tests](https://github.com/nyaaarc/kicad-blood/issues/1).
+
+Other differences included [extra zone findings](https://github.com/nyaaarc/kicad-blood/issues/4), [missing footprint warnings](https://github.com/nyaaarc/kicad-blood/issues/7) and [lower severity for dangling labels](https://github.com/nyaaarc/kicad-blood/issues/8). [Export contents can differ](https://github.com/nyaaarc/kicad-blood/issues/10). The ratio measures runtime for those versions and inputs.
+
+<details>
+<summary>View all nine operations and how the estimates were calculated</summary>
+
+![Breakdown of the 350 calls, including 63 fills and 113 netlist exports](assets/session-replay.png)
+
+The [timing CSV](assets/session-replay.csv) contains 52 revision and operation combinations. For each row, multiply the median of each tool's three samples by the call count, then sum those products by tool. Each sample used a fresh process on Windows 11 with a Ryzen 9 9955HX3D. The order alternated between tools. Four saved revisions and seeded faults stand in for intermediate edits. Two partial DRC logs were assigned to the saved-board group.
+
+The sum treats concurrent jobs as serial. It includes process startup and file I/O, including KiCad's bundled Python interpreter for `pcbnew` fill and DSN export. It excludes surrounding scripts and agent time. Another 126 KiCad-only operations, including 104 3D renders, took an estimated 18.5 minutes. Eight probes or rejected arguments and one untimed ERC crash are also outside the ratio.
+
+</details>
 
 ### Head-to-head vs. official KiCad 9.0.7
 
