@@ -45,6 +45,10 @@ fn write_zone(mut out: str, z: Zone) {
         finish(mut out, z.connect_extra)
     }
     length(mut out, "min_thickness", z.min_thickness)
+    if z.filled_areas_thickness is .Some(v) {
+        let fat = if v { "yes" } else { "no" }
+        out.push(" (filled_areas_thickness $fat)")
+    }
     if z.keepout is .Some(k) {
         out.push(" (keepout")
         atom_field(mut out, "tracks", k.tracks)

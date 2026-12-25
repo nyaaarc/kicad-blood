@@ -202,7 +202,7 @@ pub fn to_sexpr(b: Board) -> sexpr.Document fails { sexpr.SyntaxError } {
 }
 
 pub fn write_pcb(b: Board) -> str fails { sexpr.SyntaxError, std.Malformed } {
-    to_sexpr(b)?.canonical()?
+    to_sexpr(b)?.pretty()?
 }
 
 pub fn footprint_to_sexpr(f: Footprint) -> sexpr.Document fails { sexpr.SyntaxError } {
@@ -212,5 +212,5 @@ pub fn footprint_to_sexpr(f: Footprint) -> sexpr.Document fails { sexpr.SyntaxEr
 }
 
 pub fn write_footprint(f: Footprint) -> str fails { sexpr.SyntaxError, std.Malformed } {
-    footprint_to_sexpr(f)?.canonical()?
+    footprint_to_sexpr(f)?.pretty()?
 }

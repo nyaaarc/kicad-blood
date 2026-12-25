@@ -74,6 +74,7 @@ fn read_zone(d: sexpr.Document, id: u64) -> Zone fails { std.Malformed, std.Over
                 }
             },
             "min_thickness" => z.min_thickness = .Some(nm(d, i, 1)?),
+            "filled_areas_thickness" => z.filled_areas_thickness = .Some(flag(d, i)?),
             "keepout" => z.keepout = .Some(read_keepout(d, i)?),
             "fill" => z.fill = .Some(read_fill(d, i)?),
             "polygon" => z.polygons.push(read_polygon(d, i)?),

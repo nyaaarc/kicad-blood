@@ -82,3 +82,42 @@ pub fn Document.canonical(d: Document) -> str fails { std.Malformed } {
     out.push_byte(10)
     out.into_str()?
 }
+
+/// Multi-line KiCad-compatible formatting with bounded line lengths.
+/// Keeps every line short enough for KiCad's line reader while preserving
+/// exact canonical tokens and deterministic round-trip output.
+pub fn Document.pretty(d: Document) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(d.lossless().len() + d.len() / 2)
+    let ends = Vec.new<u64>()
+    let separator = false
+    let col = 0u64
+    for i in 0..d.len() {
+        let n = d.node(i)
+        let depth = ends.len()
+        let wrap = n.kind == Kind.List && (depth == 1 || (depth == 2 && col >= 40) || (depth >= 3 && col >= 100))
+        if wrap {
+            out.push_byte(10)
+            let tabs = std.num.min(depth, 4)
+            for _ in 0..tabs { out.push_byte(9) }
+            col = tabs * 2
+            separator = false
+        } else if separator {
+            out.push_byte(32)
+            col += 1
+        }
+        separator = n.kind != Kind.List
+        match n.kind {
+            .List => { out.push_byte('('); col += 1; ends.push(n.after) },
+            .Atom => { let raw = d.raw(i); out.push_str(raw); col += raw.len() },
+            .Quoted => { let before = out.len(); write_quoted(mut out, d.value(i)?); col += out.len() - before },
+        }
+        while !ends.is_empty() && ends[ends.len() - 1] == i + 1 {
+            let _ = ends.pop() ?? 0
+            out.push_byte(')')
+            col += 1
+            separator = true
+        }
+    }
+    out.push_byte(10)
+    out.into_str()?
+}

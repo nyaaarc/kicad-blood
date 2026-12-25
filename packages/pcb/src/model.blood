@@ -327,6 +327,7 @@ pub struct Zone {
     clearance: Option<i64> = .None
     connect_extra: Vec<str> = []
     min_thickness: Option<i64> = .None
+    filled_areas_thickness: Option<bool> = .None
     keepout: Option<Keepout> = .None
     fill: Option<Fill> = .None
     polygons: Vec<Polygon> = []

@@ -96,7 +96,7 @@ test "board metadata and nested rule extensions survive typed edits" {
     assert z.polygons[0].points.inserts[0].index == 1 && z.polygons[0].points.vertices[1].x == 1234567
     assert r.zones[1].keepout is .Some(k) && k.tracks == "not_allowed" && k.vias == "allowed"
     assert output.contains("(unrecognized \"λ\" (nested data))") && output.contains("(future allowed)")
-    assert output.contains("(addsublayer) (thickness 0.5)") && write_pcb(r)? == output
+    assert output.contains("(addsublayer)") && output.contains("(thickness 0.5)") && write_pcb(r)? == output
 }
 
 fn rejects_board(s: str) -> bool {

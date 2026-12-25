@@ -2,7 +2,8 @@ namespace svg
 
 /// Painter's order is independent of the file order. Preserve order inside each layer.
 priv fn layers() -> Vec<Layer> {
-    [.Substrate, .BZone, .BCu, .FZone, .FCu, .BPad, .FPad, .Through, .Drill,
+    [.Substrate, .BZone, .BCu, .In4Zone, .In4Cu, .In3Zone, .In3Cu, .In2Zone, .In2Cu, .In1Zone, .In1Cu,
+     .FZone, .FCu, .BPad, .FPad, .Through, .Drill,
      .BMask, .FMask, .BPaste, .FPaste, .BSilk, .FSilk, .BFab, .FFab,
      .EdgeCuts, .BCourtyard, .FCourtyard, .Ratsnest, .Drc,
      .Border, .Body, .Symbol, .Wire, .Bus, .Junction, .Pin, .PinText, .NoConnect,
@@ -12,6 +13,8 @@ priv fn layers() -> Vec<Layer> {
 pub fn Layer.name(l: Layer) -> str {
     match l {
         .Substrate => "Substrate", .BZone => "B.Zone", .BCu => "B.Cu",
+        .In4Zone => "In4.Zone", .In4Cu => "In4.Cu", .In3Zone => "In3.Zone", .In3Cu => "In3.Cu",
+        .In2Zone => "In2.Zone", .In2Cu => "In2.Cu", .In1Zone => "In1.Zone", .In1Cu => "In1.Cu",
         .FZone => "F.Zone", .FCu => "F.Cu", .BPad => "B.Pad", .FPad => "F.Pad",
         .Through => "Through", .Drill => "Drill",
         .BMask => "B.Mask", .FMask => "F.Mask", .BPaste => "B.Paste", .FPaste => "F.Paste",
@@ -28,7 +31,8 @@ pub fn Layer.name(l: Layer) -> str {
 pub fn Options.visible(o: Options, l: Layer) -> bool {
     if !o.only.is_empty() { return o.only.contains(l) }
     if o.hidden.contains(l) { return false }
-    if l is .BMask | .FMask | .BPaste | .FPaste | .BFab | .FFab { return false }
+    if l is .In1Zone | .In1Cu | .In2Zone | .In2Cu | .In3Zone | .In3Cu | .In4Zone | .In4Cu |
+        .BMask | .FMask | .BPaste | .FPaste | .BFab | .FFab { return false }
     if o.theme is .Fab { side, .. } {
         return match l {
             .BZone | .BCu | .BPad | .BSilk => side == .Bottom,
@@ -78,6 +82,14 @@ pub fn Theme.color(t: Theme, l: Layer) -> u32 {
         .Substrate => 0x272b32,
         .FCu | .FPad => if classic { 0xff0000 } else { 0xc83434 },
         .FZone => if classic { 0xa00000 } else { 0x852f34 },
+        .In1Cu => if classic { 0xc2c200 } else { 0xb5a642 },
+        .In1Zone => if classic { 0x808000 } else { 0x73692b },
+        .In2Cu => if classic { 0x00c2c2 } else { 0x3fa3a3 },
+        .In2Zone => if classic { 0x008080 } else { 0x2a6969 },
+        .In3Cu => if classic { 0xc200c2 } else { 0xa855a8 },
+        .In3Zone => if classic { 0x800080 } else { 0x6b376b },
+        .In4Cu => if classic { 0xd97a2b } else { 0xc97b38 },
+        .In4Zone => if classic { 0x8f4e18 } else { 0x804f24 },
         .BCu | .BPad => if classic { 0x0000ff } else { 0x4d7fc4 },
         .BZone => if classic { 0x0000a0 } else { 0x375378 },
         .Through => if classic { 0xffff00 } else { 0xc3b581 },

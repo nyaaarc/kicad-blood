@@ -313,7 +313,10 @@ pub fn refill_zones_with_project(mut b: pcb.Board, project: Option<kicad_pro.Pro
 }
 
 fn save_fills(mut b: pcb.Board, names: Vec<str>, zones: Vec<zone.Zone>, owners: Vec<u64>, results: Vec<zone.ZMultiPoly>) -> u64 {
-    for id in owners { b.zones[id].filled_polygons.clear() }
+    for id in owners {
+        b.zones[id].filled_polygons.clear()
+        b.zones[id].filled_areas_thickness = .Some(false)
+    }
     let count = 0u64
     for i in 0..results.len() {
         let layer = names[zones[i].layer.to_u64()]

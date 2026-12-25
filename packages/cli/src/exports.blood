@@ -35,9 +35,13 @@ fn render_options(a: Args) -> bridge_pcb.RenderOptions fails { Problem } {
                 "Edge.Cuts" => only.push(.EdgeCuts),
                 _ => {
                     if !layer.starts_with("In") || !layer.ends_with(".Cu") { fail Problem { message: "Cannot render $layer" } }
-                    if opts.front != "F.Cu" || a.layers.contains("F.Cu") { fail Problem { message: "Choose one front or inner copper layer" } }
-                    opts.front = layer.clone()
-                    only.push(.FCu); only.push(.FZone); only.push(.FPad); only.push(.Through); only.push(.Drill)
+                    let (cu, zn) = match layer {
+                        "In1.Cu" => (svg.Layer.In1Cu, svg.Layer.In1Zone),
+                        "In2.Cu" => (svg.Layer.In2Cu, svg.Layer.In2Zone),
+                        "In3.Cu" => (svg.Layer.In3Cu, svg.Layer.In3Zone),
+                        _ => (svg.Layer.In4Cu, svg.Layer.In4Zone),
+                    }
+                    only.push(cu); only.push(zn); only.push(.Through); only.push(.Drill)
                 },
             }
         }

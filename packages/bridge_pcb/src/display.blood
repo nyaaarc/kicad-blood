@@ -32,6 +32,18 @@ fn svg_art(mut s: svg.Scene, graphics: Vec<pcb.Graphic>, t: pcb.Placement) {
         } else { s.polyline(layer,points,g.width ?? 100000,false) }
     }
 }
+fn copper_svg(name: str, front: str) -> Option<(svg.Layer, svg.Layer)> {
+    if name == front { return .Some((.FCu, .FZone)) }
+    if name == "F.Cu" { return .None }
+    match name {
+        "B.Cu" => .Some((.BCu, .BZone)),
+        "In1.Cu" => .Some((.In1Cu, .In1Zone)),
+        "In2.Cu" => .Some((.In2Cu, .In2Zone)),
+        "In3.Cu" => .Some((.In3Cu, .In3Zone)),
+        "In4.Cu" => .Some((.In4Cu, .In4Zone)),
+        _ => if name.starts_with("In") && name.ends_with(".Cu") { .Some((.In4Cu, .In4Zone)) } else { .None },
+    }
+}
 pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.Overflow } {
     let s = svg.Scene {}
     let rings: Vec<Vec<svg.Point>> = []
@@ -39,21 +51,23 @@ pub fn to_svg_scene(b: pcb.Board, opts: RenderOptions) -> svg.Scene fails { std.
     if !rings.is_empty() { s.outline(move rings,50000) }
     for z in b.zones {
         for p in z.filled_polygons {
-            if p.layer != opts.front && p.layer != "B.Cu" { continue }
-            s.zone(if p.layer == "B.Cu" { .Bottom } else { .Top },[[vp(v) for v in p.points.vertices]])
+            if copper_svg(p.layer,opts.front) is .Some((_, zone_layer)) {
+                s.add(zone_layer,.Polygon { rings: [[vp(v) for v in p.points.vertices]] })
+            }
         }
     }
     for line in b.segments {
-        if line.layer == opts.front || line.layer == "B.Cu" {
-            s.track(if line.layer == "B.Cu" { .Bottom } else { .Top },vp(line.start),vp(line.end),line.width)
+        if copper_svg(line.layer,opts.front) is .Some((cu_layer, _)) {
+            s.line(cu_layer,vp(line.start),vp(line.end),line.width)
         }
     }
     for a in b.arcs {
-        if a.layer != opts.front && a.layer != "B.Cu" { continue }
-        if curve(a.start,a.mid,a.end) is .Some(c) {
-            s.arc(if a.layer == "B.Cu" { .BCu } else { .FCu },svg.Arc { center: vp(c.center),
-                radius: c.radius.round().to_i64(), start: c.start*180.0/std.f64.PI,
-                sweep: c.sweep*180.0/std.f64.PI, width: a.width })
+        if copper_svg(a.layer,opts.front) is .Some((cu_layer, _)) {
+            if curve(a.start,a.mid,a.end) is .Some(c) {
+                s.arc(cu_layer,svg.Arc { center: vp(c.center),
+                    radius: c.radius.round().to_i64(), start: c.start*180.0/std.f64.PI,
+                    sweep: c.sweep*180.0/std.f64.PI, width: a.width })
+            }
         }
     }
     let front_tent = tented(b.setup.extra,"front",true)

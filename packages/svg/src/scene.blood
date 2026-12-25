@@ -8,7 +8,8 @@ pub fn point(x: i64, y: i64) -> Point { Point { x, y } }
 
 @derive(Copy, Eq)
 pub enum Layer {
-    Substrate, BZone, BCu, FZone, FCu, BPad, FPad, Through, Drill,
+    Substrate, BZone, BCu, In4Zone, In4Cu, In3Zone, In3Cu, In2Zone, In2Cu, In1Zone, In1Cu,
+    FZone, FCu, BPad, FPad, Through, Drill,
     BMask, FMask, BPaste, FPaste, BSilk, FSilk, BFab, FFab,
     EdgeCuts, BCourtyard, FCourtyard, Ratsnest, Drc,
     Border, Body, Symbol, Wire, Bus, Junction, Pin, PinText, NoConnect,
