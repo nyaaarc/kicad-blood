@@ -53,7 +53,7 @@ fn place(mut out: erc.Sheet, page: sch.Page, sym: sch.Symbol, settings: Option<k
                 let name = if def.power && !value.is_empty() { value.clone() } else { info.name.clone() }
                 if !name.is_empty() {
                     out.labels.push(erc.Label {
-                        item: contact.clone(), name: move name,
+                        item: contact.clone(), name: move name, implicit: true,
                         kind: if def.power && def.power_scope == "local" { .Local } else { .Global },
                     })
                 }
@@ -188,9 +188,13 @@ fn add_exclusions(mut opts: erc.ErcOptions, project: sch.Project, settings: Opti
     }
 }
 
-pub fn run_erc(project: sch.Project, settings: Option<kicad_pro.Project>) -> erc.ErcReport
-    fails { sch.ResolveError, std.Overflow } {
+pub fn project_erc_options(project: sch.Project, settings: Option<kicad_pro.Project>) -> erc.ErcOptions {
     let opts = erc_options(settings)
     add_exclusions(mut opts, project, settings)
-    erc.check(to_erc(project, settings)?, opts)
+    move opts
+}
+
+pub fn run_erc(project: sch.Project, settings: Option<kicad_pro.Project>) -> erc.ErcReport
+    fails { sch.ResolveError, std.Overflow } {
+    erc.check(to_erc(project, settings)?, project_erc_options(project, settings))
 }

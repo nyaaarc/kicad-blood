@@ -1,0 +1,11 @@
+namespace drc
+
+pub fn library_level(r: DrcRules, code: str) -> Severity {
+    let result = Severity.Warning
+    for entry in r.levels { if entry.code == code { result = entry.severity } }
+    result
+}
+
+pub fn report_library_issue(mut report: Report, b: DrcBoard, r: DrcRules, i: u64, at: geom.Pt, code: str, description: str) {
+    out_level_at(mut report,b,r,i,.None,code,description,library_level(r,code),.Some(at))
+}

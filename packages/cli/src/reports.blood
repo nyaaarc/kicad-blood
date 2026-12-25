@@ -150,11 +150,12 @@ fn check_schematic_parity(b: pcb.Board, project: sch.Project, mut r: drc.Report)
 }
 
 fn board_report(b: pcb.Board, a: Args, severity: str) -> str needs { std.sys.Fs, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad, kicad_pro.RuleError, std.Overflow } {
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, sexpr.SyntaxError, kicad_pro.RuleError, std.Overflow } {
     let pro = settings(a)?
     let dru = rules(a)?
     let input = bridge_pcb.to_drc(b,pro,dru)?
     let r = drc.check(input.board,input.rules)
+    check_board_libraries(b,a,input,mut r)?
     let sch_path = a.schematic.clone()
     if sch_path.is_empty() && !a.input.is_empty() {
         let candidate = "${stem(a.input)}.kicad_sch"
@@ -178,8 +179,12 @@ fn board_report(b: pcb.Board, a: Args, severity: str) -> str needs { std.sys.Fs,
 }
 
 fn sheet_report(p: sch.Project, a: Args, severity: str) -> str needs { std.sys.Fs, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad, sch.ResolveError, std.Overflow } {
-    let r = bridge_sch.run_erc(p,settings(a)?)?
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, sexpr.SyntaxError, sch.ResolveError, std.Overflow } {
+    let pro = settings(a)?
+    let opts = bridge_sch.project_erc_options(p, pro)
+    let design = bridge_sch.to_erc(p, pro)?
+    check_footprint_links(design, mut opts, a)?
+    let r = erc.check(design, opts)
     if severity == "error" || severity == "warning" {
         for sheet in mut r.sheets {
             sheet.violations.retain { v => (v.severity is .Warning) == (severity == "warning") }

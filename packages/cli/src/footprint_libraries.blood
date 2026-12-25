@@ -1,0 +1,90 @@
+namespace kicad
+
+enum FootprintLibrary { Directory(str), Unavailable, Disabled }
+enum FootprintLocation { File(str), Missing, Unavailable, Disabled, Unknown }
+
+fn library_directory(root: str, uri: str) -> Option<str> needs { std.sys.Fs } {
+    let local = uri.replace("\\", "/")
+    let prefix = r#"${KIPRJMOD}/"#
+    if local.starts_with(prefix) { local = local[prefix.len()..local.len()].clone() }
+    if local.contains(r#"${"#) || !local.ends_with(".pretty") { return .None }
+    let path = root.clone()
+    for part in local.split("/") {
+        if part == "." { continue }
+        if !safe_component(part) { return .None }
+        path = std.path.join(path, part)
+        let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        if !(info is .Some(entry) && entry.kind == .Dir) { return .None }
+    }
+    .Some(move path)
+}
+
+fn project_footprint_libraries(a: Args) -> Map<str, FootprintLibrary> needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    let file = if a.project.is_empty() { a.input.clone() } else { a.project.clone() }
+    let root = std.path.parent(file.replace("\\", "/")) ?? "."
+    let path = std.path.join(root, "fp-lib-table")
+    let libraries = Map.new<str, FootprintLibrary>()
+    let info = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return move libraries }
+            fail std.sys.IoError { kind, path: move path }
+        },
+    }
+    if info.kind != .File { fail std.Malformed { at: 0 } }
+    let table = importers.parse_library_table(std.sys.Fs.read_text(path)?)?
+    if table.kind != .Footprints { fail std.Malformed { at: 0 } }
+    for lib in table.libraries {
+        if libraries.contains(lib.name) { fail std.Malformed { at: 0 } }
+        let dir = if lib.disabled { FootprintLibrary.Disabled }
+            else if lib.kind == "KiCad" && library_directory(root, lib.uri) is .Some(base) {
+                FootprintLibrary.Directory(base.clone())
+            } else { FootprintLibrary.Unavailable }
+        libraries.insert(lib.name.clone(), move dir)
+    }
+    move libraries
+}
+
+fn resolve_footprint(libraries: Map<str, FootprintLibrary>, link: str) -> FootprintLocation needs { std.sys.Fs } {
+    let parts = link.split(":")
+    if parts.len() != 2 || !safe_component(parts[1]) { return .Unavailable }
+    let .Some(lib) = libraries.lookup(parts[0]) else { return .Unknown }
+    let dir = match lib {
+        .Directory(base) => base.clone(),
+        .Disabled => return .Disabled,
+        .Unavailable => return .Unavailable,
+    }
+    let path = std.path.join(dir, "${parts[1]}.kicad_mod")
+    let info = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .Missing }
+            return .Unavailable
+        },
+    }
+    if info.kind != .File { return .Unavailable }
+    .File(move path)
+}
+
+fn check_footprint_links(design: erc.ErcSchematic, mut opts: erc.ErcOptions, a: Args) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    for rule in opts.severities {
+        if rule.rule == "footprint_link_issues" && rule.severity == .Ignore { return }
+    }
+    let libraries = project_footprint_libraries(a)?
+    let seen = Set.new<str>()
+    for sheet in design.sheets {
+        for sym in sheet.symbols {
+            let link = sym.footprint
+            if !sym.on_board || sym.power || link.trim().is_empty() || !seen.insert(link.clone()) { continue }
+            let parts = link.split(":")
+            let message = match resolve_footprint(libraries, link) {
+                .File(_) => continue,
+                .Missing => "Footprint '${parts[1]}' not found in library '${parts[0]}'.",
+                .Unknown => "The project does not include the footprint library '${parts[0]}'.",
+                .Disabled => "The footprint library '${parts[0]}' is not enabled in the current configuration.",
+                .Unavailable => "Cannot verify footprint '$link' in the project library.",
+            }
+            opts.footprint_issues.insert(link.clone(), move message)
+        }
+    }
+}

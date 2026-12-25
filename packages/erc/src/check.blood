@@ -13,6 +13,7 @@ struct Net {
     signal: bool = false
     power: bool = false
     terminals: u64 = 0
+    external: bool = false
     wire_reported: bool = false
     label_names: Vec<str> = []
     label_items: Vec<Item> = []
@@ -46,13 +47,18 @@ fn collect_nets(g: Graph, sch: ErcSchematic) -> Vec<Net> {
         for label in sheet.labels {
             let id = g.net(i, label.item.pos)
             nets[id].terminals += 1
+            if label.implicit || label.kind == .Hierarchical { nets[id].external = true }
             if !label.name.is_empty() && !nets[id].label_names.contains(label.name) {
                 nets[id].label_names.push(label.name.clone())
                 nets[id].label_items.push(label.item.clone())
                 nets[id].label_sheets.push(i)
             }
         }
-        for port in sheet.sheet_pins { nets[g.net(i, port.item.pos)].terminals += 1 }
+        for port in sheet.sheet_pins {
+            let id = g.net(i, port.item.pos)
+            nets[id].terminals += 1
+            nets[id].external = true
+        }
     }
     move nets
 }
@@ -146,15 +152,18 @@ fn check_contacts(s: Sheet, i: u64, g: Graph, mut nets: Vec<Net>, opts: ErcOptio
         }
     }
     for label in s.labels {
+        if label.implicit { continue }
         let p = label.item.pos
         let net = nets[g.net(i, p)]
         let contact = g.nodes[g.at(i, p)]
-        if (contact.touches < 2 && !contact.resolved) || net.terminals == 1 {
+        let singleton = net.pin_count == 1 && !net.external && !contact.resolved
+        if (contact.touches < 2 && !contact.resolved) || net.terminals == 1 ||
+           (singleton && label.kind == .Local) {
             r.emit(opts, i, "label_dangling", .Error,
                 "Label not connected to anything", [label.item.clone()])
-        } else if net.pin_count == 1 {
-            r.emit(opts, i, "isolated_pin_label", .Warning,
-                "Label '${label.name}' connects to only one pin", [label.item.clone()])
+        } else if singleton && net.terminals == 2 && label.kind == .Global {
+            r.emit(opts, i, "global_label_dangling", .Warning,
+                "Global label not connected anywhere else in the schematic", [label.item.clone()])
         }
     }
 }

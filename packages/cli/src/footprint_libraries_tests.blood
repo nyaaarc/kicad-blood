@@ -1,0 +1,57 @@
+namespace kicad
+
+test "project footprint checks flag each affected symbol and honor severity and restoration" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("design/libs/Demo.pretty")?
+        std.sys.write_text("design/fp-lib-table", r#"(fp_lib_table (version 7)
+            (lib (name Demo) (type KiCad) (uri "${KIPRJMOD}/libs/Demo.pretty")))"#)?
+        std.sys.write_text("design/demo.kicad_sch", r#"(kicad_sch (uuid root) (lib_symbols (symbol R))
+            (symbol (lib_id R) (at 0 0) (uuid a) (property Reference R1) (property Footprint Demo:SOT))
+            (symbol (lib_id R) (at 1 0) (uuid b) (property Reference R2) (property Footprint Demo:QFN))
+            (symbol (lib_id R) (at 2 0) (uuid c) (property Reference R3) (property Footprint Demo:QFN))
+            (symbol (lib_id R) (at 3 0) (uuid d) (property Reference R4) (property Footprint Demo:QFN)))"#)?
+        let args = parse_args(["sch", "erc", "design/demo.kicad_sch", "--format", "json", "--severity-all"])?
+        let report = std.json.Value.parse(execute(args)?)?
+        let findings = report.get("sheets")?.at(0)?.get("violations")?
+        assert findings.len() == 4
+        let ids = ["a", "b", "c", "d"]
+        for i in 0..ids.len() {
+            let v = findings.at(i)?
+            assert field(v, "type") == "footprint_link_issues" && field(v, "severity") == "warning"
+            assert field(v.get("items")?.at(0)?, "uuid") == ids[i]
+        }
+        std.sys.write_text("design/demo.kicad_pro", r#"{"erc":{"rule_severities":{"footprint_link_issues":"ignore"}}}"#)?
+        assert !execute(args)?.contains("footprint_link_issues")
+        std.sys.write_text("design/demo.kicad_pro", r#"{"erc":{"rule_severities":{"footprint_link_issues":"error"}}}"#)?
+        std.sys.write_text("design/libs/Demo.pretty/QFN.kicad_mod", "(footprint QFN)")?
+        let after = std.json.Value.parse(execute(args)?)?.get("sheets")?.at(0)?.get("violations")?
+        assert after.len() == 1 && field(after.at(0)?, "severity") == "error"
+        std.sys.write_text("design/libs/Demo.pretty/SOT.kicad_mod", "(footprint SOT)")?
+        assert !execute(args)?.contains("footprint_link_issues")
+    }
+}
+
+test "project library lookup distinguishes missing, disabled, unchecked and unsafe links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("design/lib.pretty")?
+        std.sys.Fs.make_dir_all("external.pretty")?
+        std.sys.write_text("external.pretty/Part.kicad_mod", "(footprint Part)")?
+        std.sys.Fs.symlink("../external.pretty", "design/link.pretty")?
+        std.sys.Fs.symlink("../../external.pretty/Part.kicad_mod", "design/lib.pretty/Part.kicad_mod")?
+        std.sys.write_text("design/fp-lib-table", r#"(fp_lib_table
+            (lib (name Good) (type KiCad) (uri "lib.pretty"))
+            (lib (name Off) (type KiCad) (uri "lib.pretty") (disabled))
+            (lib (name Lost) (type KiCad) (uri "missing.pretty"))
+            (lib (name Escape) (type KiCad) (uri "../external.pretty"))
+            (lib (name Link) (type KiCad) (uri "link.pretty"))
+            (lib (name Outside) (type KiCad) (uri "/external.pretty")))"#)?
+        let libs = project_footprint_libraries(Args { action: "sch erc", input: "design/demo.kicad_sch" })?
+        assert resolve_footprint(libs, "Good:Absent") is .Missing
+        assert resolve_footprint(libs, "Off:Part") is .Disabled
+        assert resolve_footprint(libs, "Other:Part") is .Unknown
+        for ref in ["Lost:Part", "Escape:Part", "Link:Part", "Outside:Part", "Good:Part",
+                    "Good:../../external.pretty/Part", "Good:NUL", "Good:Part:stream"] {
+            assert resolve_footprint(libs, ref) is .Unavailable
+        }
+    }
+}

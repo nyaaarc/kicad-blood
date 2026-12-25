@@ -1,0 +1,57 @@
+namespace kicad
+
+fn load_library_footprint(path: str) -> Option<pcb.Footprint> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(source) = text else { return .None }
+    try pcb.parse_footprint(source)
+}
+
+fn check_board_libraries(b: pcb.Board, a: Args, input: bridge_pcb.DrcInput, mut report: drc.Report) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
+    if a.input.is_empty() && a.project.is_empty() { return }
+    let compare = drc.library_level(input.rules,"lib_footprint_mismatch") != .Ignore
+    if !compare && drc.library_level(input.rules,"lib_footprint_issues") == .Ignore { return }
+    let groups = Map.new<str,Vec<u64>>()
+    let links: Vec<str> = []
+    let seen = Set.new<u64>()
+    for i in 0..input.board.items.len() {
+        let item: view drc.Item = input.board.items[i]
+        if item.kind != .Footprint || item.owner == 0 || !seen.insert(item.owner) { continue }
+        let link = b.footprints[item.owner-1].library_link
+        if !link.contains(":") || link.starts_with(":") { continue }
+        let indices = groups.remove(link) ?? []
+        if indices.is_empty() { links.push(link.clone()) }
+        indices.push(i)
+        groups.insert(link.clone(),move indices)
+    }
+    if links.is_empty() { return }
+    let libraries = project_footprint_libraries(a)?
+    for link in links {
+        let parts = link.split(":")
+        let library = parts[0]
+        let name = parts[1]
+        let indices = groups.remove(link) ?? []
+        let source: Option<pcb.Footprint> = .None
+        let problem = match resolve_footprint(libraries,link) {
+            .Missing => "Footprint '$name' not found in library '$library'.",
+            .Unknown => "Cannot verify footprint '$link'. Library '$library' is not in the project library table.",
+            .Disabled => "The footprint library '$library' is not enabled in the current configuration.",
+            .Unavailable => "Cannot verify footprint '$link' in the project library.",
+            .File(path) => {
+                source = load_library_footprint(path)
+                "Cannot read or parse footprint '$name' in library '$library'."
+            },
+        }
+        for i in indices {
+            let placed: view pcb.Footprint = b.footprints[input.board.items[i].owner-1]
+            if source is .Some(fp) {
+                if compare && !bridge_pcb.footprint_matches(placed,fp) {
+                    drc.report_library_issue(mut report,input.board,input.rules,i,placed.at,
+                        "lib_footprint_mismatch","Footprint '$name' does not match copy in library '$library'.")
+                }
+            } else {
+                drc.report_library_issue(mut report,input.board,input.rules,i,placed.at,"lib_footprint_issues",problem)
+            }
+        }
+    }
+}

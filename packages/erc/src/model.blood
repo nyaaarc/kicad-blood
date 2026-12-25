@@ -26,6 +26,7 @@ pub struct Label {
     item: Item
     name: str
     kind: LabelKind = .Local
+    implicit: bool = false
     direction: Direction = .Passive
     net: str = ""
 }
@@ -85,6 +86,7 @@ pub struct Exclusion {
 pub struct ErcOptions {
     grid_nm: i64 = 1270000
     check_footprints: bool = false
+    footprint_issues: Map<str, str> = Map.new<str, str>()
     matrix: Vec<PinConflict> = []
     severities: Vec<RuleSetting> = []
     exclusions: Vec<Exclusion> = []

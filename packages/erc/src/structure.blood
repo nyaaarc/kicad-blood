@@ -11,10 +11,13 @@ fn check_symbols(sch: ErcSchematic, opts: ErcOptions, mut r: ErcReport) {
     for i in 0..sch.sheets.len() {
         for j in 0..sch.sheets[i].symbols.len() {
             let sym = sch.sheets[i].symbols[j]
-            if opts.check_footprints && sym.on_board && !sym.dnp && !sym.power &&
-               sym.footprint.trim().is_empty() {
-                r.emit(opts, i, "footprint_link_issues", .Warning,
-                    "No footprint assigned to '${sym.reference}'", [sym.item.clone()])
+            if sym.on_board && !sym.power {
+                if opts.footprint_issues.lookup(sym.footprint) is .Some(message) {
+                    r.emit(opts, i, "footprint_link_issues", .Warning, message.clone(), [sym.item.clone()])
+                } else if opts.check_footprints && !sym.dnp && sym.footprint.trim().is_empty() {
+                    r.emit(opts, i, "footprint_link_issues", .Warning,
+                        "No footprint assigned to '${sym.reference}'", [sym.item.clone()])
+                }
             }
             if sym.reference.is_empty() || sym.reference.contains("?") {
                 r.emit(opts, i, "unannotated", .Error, "Symbol is not annotated", [sym.item.clone()])

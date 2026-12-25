@@ -1,0 +1,98 @@
+namespace bridge_pcb
+
+fn close_coordinate(a: i64, b: i64) -> bool {
+    let delta = a.checked_sub(b) ?? std.i64.MAX
+    delta >= -2 && delta <= 2
+}
+
+fn close_y(a: i64, b: i64, flip: bool) -> bool {
+    if !flip { return close_coordinate(a,b) }
+    let y = 0i64.checked_sub(b) ?? return false
+    close_coordinate(a,y)
+}
+
+fn library_point(a: geom.Pt, b: geom.Pt, flip: bool) -> bool {
+    close_coordinate(a.x,b.x) && close_y(a.y,b.y,flip)
+}
+
+fn library_layer(a: str, b: str, flip: bool) -> bool {
+    if flip && (b.starts_with("F.") || b.starts_with("B.")) {
+        let prefix = if b.starts_with("F.") { "B." } else { "F." }
+        return a.starts_with(prefix) && a[2..a.len()] == b[2..b.len()]
+    }
+    a == b
+}
+
+fn library_pad(a: pcb.Pad, b: pcb.Pad, flip: bool) -> bool {
+    if a.number != b.number || a.kind != b.kind || a.shape != b.shape || a.size != b.size ||
+        !library_point(a.at,b.at,flip) { return false }
+    let angle = if flip { -b.rotation } else { b.rotation }
+    let delta = (a.rotation-angle+180.0).rem_euclid(360.0) - 180.0
+    if delta.abs() > 0.000001 { return false }
+    if a.shape == .RoundRect && (a.roundrect_rratio ?? 0.0) != (b.roundrect_rratio ?? 0.0) { return false }
+    if a.drill is .Some(x) {
+        let .Some(y) = b.drill else { return false }
+        if x.oval != y.oval || x.size != y.size || !library_point(x.offset,y.offset,flip) { return false }
+    } else if b.drill.is_some() { return false }
+    let front = if flip { "B.Cu" } else { "F.Cu" }
+    let back = if flip { "F.Cu" } else { "B.Cu" }
+    on(a.layers,"F.Cu") == on(b.layers,front) && on(a.layers,"B.Cu") == on(b.layers,back)
+}
+
+fn library_artwork(g: pcb.Graphic) -> bool {
+    g.kind is .Line | .Rect | .Circle | .Arc | .Poly | .Curve
+}
+
+fn library_graphic(a: pcb.Graphic, b: pcb.Graphic, flip: bool) -> bool {
+    if a.kind != b.kind || !library_layer(a.layer,b.layer,flip) { return false }
+    if (a.fill == "yes" || a.fill == "solid") != (b.fill == "yes" || b.fill == "solid") { return false }
+    if a.kind == .Circle { return library_point(a.center,b.center,flip) && library_point(a.end,b.end,flip) }
+    if a.kind == .Rect {
+        let x = close_coordinate(a.start.x,b.start.x) && close_coordinate(a.end.x,b.end.x) ||
+            close_coordinate(a.start.x,b.end.x) && close_coordinate(a.end.x,b.start.x)
+        let y = close_y(a.start.y,b.start.y,flip) && close_y(a.end.y,b.end.y,flip) ||
+            close_y(a.start.y,b.end.y,flip) && close_y(a.end.y,b.start.y,flip)
+        return x && y
+    }
+    if a.kind is .Poly | .Curve {
+        if a.points.vertices.len() != b.points.vertices.len() { return false }
+        for i in 0..a.points.vertices.len() {
+            if !library_point(a.points.vertices[i],b.points.vertices[i],flip) { return false }
+        }
+        return true
+    }
+    if a.kind == .Arc && !library_point(a.mid,b.mid,flip) { return false }
+    (library_point(a.start,b.start,flip) && library_point(a.end,b.end,flip)) ||
+    (library_point(a.start,b.end,flip) && library_point(a.end,b.start,flip))
+}
+
+pub fn footprint_matches(placed: pcb.Footprint, source: pcb.Footprint) -> bool {
+    if placed.attr.smd != source.attr.smd || placed.attr.through_hole != source.attr.through_hole ||
+        placed.pads.len() != source.pads.len() || placed.zones.len() != source.zones.len() { return false }
+    let flip = (placed.layer == "B.Cu") != (source.layer == "B.Cu")
+    let pads = Vec.filled(source.pads.len(),false)
+    for i in 0..placed.pads.len() {
+        let found = for k in 0..source.pads.len() {
+            let j = (i+k) % source.pads.len()
+            if pads[j] || !library_pad(placed.pads[i],source.pads[j],flip) { continue }
+            pads[j] = true
+            break true
+        } else { false }
+        if !found { return false }
+    }
+    let artwork = Vec.filled(source.graphics.len(),false)
+    for i in 0..placed.graphics.len() {
+        if !library_artwork(placed.graphics[i]) { continue }
+        let found = for k in 0..source.graphics.len() {
+            let j = (i+k) % source.graphics.len()
+            if artwork[j] || !library_graphic(placed.graphics[i],source.graphics[j],flip) { continue }
+            artwork[j] = true
+            break true
+        } else { false }
+        if !found { return false }
+    }
+    for j in 0..source.graphics.len() {
+        if !artwork[j] && library_artwork(source.graphics[j]) { return false }
+    }
+    true
+}

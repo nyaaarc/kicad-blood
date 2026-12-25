@@ -75,9 +75,39 @@ test "labels attach to wires and pins, loose labels remain dangling" {
     s.labels = [label("TEST", .Global, 1, 0), label("GND", .Local, 3, 0)]
     let r = run_sheet(move s)
     assert count(r, "label_dangling") == 1
-    assert count(r, "isolated_pin_label") == 1
+    assert count(r, "global_label_dangling") == 1
+    assert r.errors == 1 && r.warnings == 1
     assert count(r, "unconnected_wire_endpoint") == 0
     assert count(r, "wire_dangling") == 0
+}
+
+test "mistyped local labels on separate pin stubs are dangling errors" {
+    let s = sheet()
+    s.pins = [pin("a", .Passive, 0, 0), pin("b", .Passive, 4, 0), pin("nc", .Passive, 6, 0)]
+    s.wires = [wire("w1", 0, 0, 1, 0), wire("w2", 4, 0, 3, 0)]
+    s.labels = [label("RBIAS", .Local, 1, 0), label("RBIAZ", .Local, 3, 0)]
+    let sch = ErcSchematic { sheets: [move s] }
+    let r = check(sch, ErcOptions {})
+    assert r.errors == 3 && r.warnings == 0
+    assert count(r, "label_dangling") == 2 && count(r, "pin_not_connected") == 1
+    assert r.sheets[0].violations[1].items[0].uuid == "RBIAS"
+    assert r.sheets[0].violations[2].items[0].uuid == "RBIAZ"
+    let warn = check(sch, ErcOptions { severities: [RuleSetting { rule: "label_dangling", severity: .Warning }] })
+    assert warn.errors == 1 && warn.warnings == 2
+    sch.sheets[0].labels[1].name = "RBIAS"
+    sch.sheets[0].no_connects = [item("nc", 6, 0)]
+    let clean = check(sch, ErcOptions {})
+    assert clean.errors == 0 && clean.warnings == 0
+}
+
+test "a repeated local name on a single pin stub cannot satisfy its own connection" {
+    let s = sheet()
+    s.pins = [pin("p", .Passive, 0, 0)]
+    s.wires = [wire("w", 0, 0, 2, 0)]
+    s.labels = [label("SIG", .Local, 1, 0), label("SIG", .Local, 2, 0)]
+    assert count(run_sheet(s.clone()), "label_dangling") == 2
+    s.pins.push(pin("q", .Passive, 2, 0))
+    assert count(run_sheet(move s), "label_dangling") == 0
 }
 
 test "labels warn only on case and outer whitespace collisions without shorting names" {
@@ -110,6 +140,7 @@ test "labels on distinct sheet instances join globally but not locally" {
     b.pins = [pin("b", .Input, 0, 0)]
     let sch = ErcSchematic { sheets: [move a, move b] }
     assert count(check(sch, ErcOptions {}), "pin_not_driven") == 1
+    assert count(check(sch, ErcOptions {}), "label_dangling") == 2
     sch.sheets[0].labels[0].kind = .Global
     sch.sheets[1].labels[0].kind = .Global
     let r = check(sch, ErcOptions {})
