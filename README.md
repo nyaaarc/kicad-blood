@@ -5,6 +5,11 @@
 
 Check KiCad boards and schematics, edit copper, render previews and export fabrication files without opening a GUI. One executable provides a CLI, a 25-tool MCP server and KiCad IPC.
 
+<p align="center">
+  <img src="assets/benchmarks-per-job.png" alt="KiCad's CLI, rewritten in Blood — per-job linear speed comparison against KiCad 9.0.7" width="49%" />
+  <img src="assets/benchmarks-linear.png" alt="33.5 s in KiCad, 0.8 s in Blood — global linear time scale comparison" width="49%" />
+</p>
+
 > [!NOTE]
 > kicad-blood is a pre-alpha clean-room rewrite in Blood 0.0.22, unaffiliated with KiCad or Anomaly. Before ordering boards, always inspect fabrication exports in an independent CAM viewer and cross-check the design and rule reports in official KiCad.
 
@@ -145,7 +150,28 @@ kicad-blood ipc serve --json --project example.kicad_pcb
 
 ## Measured benchmarks
 
-The table shows median times from five `kicad-blood bench` runs on one Windows machine using a Blood 0.0.22 release build. The 4.34 MB 4-layer reference board has 262 footprints, 958 pads, 2,345 tracks, 513 vias and 43 zones. The ERC row comes from an earlier, separate measurement on the associated schematic. Times vary with hardware and design complexity.
+### Head-to-head vs. official KiCad 9.0.7
+
+Medians of 3–9 alternating cold-process runs (warm file cache) on one Ryzen 9 9955HX3D (Windows 11) against official C++ KiCad 9.0.7 on a 4.9 MB 4-layer board (100 × 94 mm, 280 footprints, 2,285 tracks, 482 vias, 45 zones, 7 schematic sheets; 0 DRC/ERC/parity findings in both tools). Both zone fillers run multi-threaded (`pcbnew.ZONE_FILLER` vs. Blood `std.tasks.PoolTasks`). `kicad-blood` skips KiCad's external library checks during DRC.
+
+| Operation | Workload | KiCad 9.0.7 | kicad-blood | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Design-rule check | DRC + schematic parity | 27.1 s | 109 ms | **248×** |
+| Electrical check | ERC, 7 sheets | 704 ms | 19.7 ms | **36×** |
+| Command-line start | `--version`, new process | 150 ms | 6.0 ms | **25×** |
+| Bill of materials | CSV | 653 ms | 28.0 ms | **23×** |
+| Netlist export | 7 sheets | 664 ms | 29.0 ms | **23×** |
+| STEP export | board only | 593 ms | 35.6 ms | **17×** |
+| Board plot | SVG, 4 copper + silk + edge | 539 ms | 39.1 ms | **14×** |
+| Pick and place | CSV | 376 ms | 35.2 ms | **11×** |
+| Gerber export | 11 layers | 663 ms | 67.2 ms | **9.9×** |
+| Drill export | Excellon | 382 ms | 44.7 ms | **8.5×** |
+| Zone fill | 45 zones, 4 layers | 1.82 s | 402 ms | **4.5×** |
+| **Total (10 jobs, excl. startup)** | | **33.5 s** | **0.8 s** | **41.4×** |
+
+### In-process `kicad-blood bench` breakdown
+
+The table below shows median in-process times from five `kicad-blood bench` runs on a 4.34 MB 4-layer board (262 footprints, 958 pads, 2,345 tracks, 513 vias, 43 zones). Times vary with hardware and design complexity.
 
 | Operation | Workload or output | Time |
 | --- | --- | ---: |
