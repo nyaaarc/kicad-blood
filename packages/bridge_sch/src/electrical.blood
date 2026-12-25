@@ -97,8 +97,9 @@ pub fn to_erc(project: sch.Project, settings: Option<kicad_pro.Project>) -> erc.
             let kind: erc.LabelKind = match l.kind {
                 "global_label" => .Global, "hierarchical_label" => .Hierarchical, _ => .Local,
             }
+            let description = if kind == .Global { "Global Label '$name'" } else { "Label '$name'" }
             out.labels.push(erc.Label {
-                item: item(l.uuid, l.at.point, "Label '$name'"), name: move name,
+                item: item(l.uuid, l.at.point, move description), name: move name,
                 kind, direction: direction(l.shape),
             })
         }

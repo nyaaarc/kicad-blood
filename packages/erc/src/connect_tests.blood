@@ -123,6 +123,50 @@ test "labels warn only on case and outer whitespace collisions without shorting 
     assert count(run_sheet(move spaced), "similar_labels") == 1
 }
 
+test "matching local and global labels report once with global UUID first" {
+    let s = sheet()
+    s.labels = [label("BUS", .Local, 0, 0), label("BUS", .Global, 1, 0),
+                label("BUS", .Local, 2, 0), label("BUS", .Global, 3, 0)]
+    s.labels[0].item.uuid = "local"
+    s.labels[1].item.uuid = "global"
+    for i in 0i64..4 { s.pins.push(pin("pin-$i", .Passive, i, 0)) }
+    let sch = ErcSchematic { sheets: [move s] }
+    let r = check(sch, ErcOptions {})
+    assert r.warnings == 1 && r.errors == 0
+    let v = r.sheets[0].violations[0]
+    assert v.rule == "same_local_global_label"
+    assert v.items.len() == 2 && v.items[0].uuid == "global" && v.items[1].uuid == "local"
+    let level = RuleSetting { rule: "same_local_global_label", severity: .Error }
+    let strict = check(sch, ErcOptions { severities: [level.clone()] })
+    assert strict.errors == 1 && strict.warnings == 0
+    level.severity = .Ignore
+    let ignored = check(sch, ErcOptions { severities: [move level] })
+    assert ignored.errors == 0 && ignored.warnings == 0
+}
+
+test "mixed scope checks cross sheet instances independently of electrical connections" {
+    let a = sheet()
+    let b = Sheet { path: "/B", uuid_path: "/root/b" }
+    a.labels = [label("BUS", .Local, 0, 0)]
+    b.labels = [label("BUS", .Global, 0, 0)]
+    let sch = ErcSchematic { sheets: [move a, move b] }
+    let r = check(sch, ErcOptions {})
+    assert count(r, "same_local_global_label") == 1 && count(r, "label_dangling") > 0
+    let child = r.sheets[1].violations
+    assert child[child.len()-1].rule == "same_local_global_label"
+    sch.sheets[1].labels[0].name = "bus"
+    let similar = check(sch, ErcOptions {})
+    assert count(similar, "same_local_global_label") == 0 && count(similar, "similar_labels") == 1
+    sch.sheets[1].labels[0].name = "OTHER"
+    assert count(check(sch, ErcOptions {}), "same_local_global_label") == 0
+    sch.sheets[1].labels[0].name = "BUS"
+    sch.sheets[1].labels[0].implicit = true
+    assert count(check(sch, ErcOptions {}), "same_local_global_label") == 0
+    sch.sheets[1].labels[0].implicit = false
+    sch.sheets[0].labels[0].kind = .Hierarchical
+    assert count(check(sch, ErcOptions {}), "same_local_global_label") == 0
+}
+
 test "similar labels ignores distinct signals and transpositions" {
     let s = sheet()
     s.labels = [label("UART_TX", .Local, 0, 0), label("UART_RX", .Local, 1, 0),

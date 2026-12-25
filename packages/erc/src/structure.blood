@@ -66,11 +66,24 @@ fn folded_name(name: str) -> str {
 fn Index.label(id: Index, sch: ErcSchematic) -> view Label { sch.sheets[id.sheet].labels[id.index] }
 
 fn check_names(sch: ErcSchematic, opts: ErcOptions, mut r: ErcReport) {
+    let locals = Map.new<str, Index>()
+    for i in 0..sch.sheets.len() {
+        for j in 0..sch.sheets[i].labels.len() {
+            let label = sch.sheets[i].labels[j]
+            if label.kind == .Local && !label.implicit && !locals.contains(label.name) {
+                locals.insert(label.name.clone(), Index { sheet: i, index: j })
+            }
+        }
+    }
     let seen = Set.new<str>()
     let names = Map.new<str, Vec<Index>>()
     for i in 0..sch.sheets.len() {
         for j in 0..sch.sheets[i].labels.len() {
             let label = sch.sheets[i].labels[j]
+            if label.kind == .Global && !label.implicit && locals.remove(label.name) is .Some(local) {
+                r.emit(opts, i, "same_local_global_label", .Warning, "Local and global labels have same name",
+                    [label.item.clone(), local.label(sch).item.clone()])
+            }
             let scope = if label.kind == .Global { "global" } else { "$i" }
             if !seen.insert("$scope/${label.name}") { continue }
             let folded = folded_name(label.name)
