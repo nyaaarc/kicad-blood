@@ -478,3 +478,54 @@ test "cached opening matches full offsets for isolated and interacting holes" {
     assert !actual.contains(pt(9500000, 1500000))
     assert boolean(expected, actual, .Xor).polys.is_empty()
 }
+
+test "round expansion does not rejoin separated pours between opposing keepouts" {
+    let z = Zone { outline: rect(-2000000, -1000000, 2000000, 1000000), layer: 0, net: 1, min_thickness: 200000 }
+    for half in [45000i64, 100000i64] {
+        let obs: Vec<Obstacle> = [
+            Obstacle { feature: .Keepout(polygon(ZRing { points: [pt(-1000000, -1000000), pt(0, -half), pt(1000000, -1000000)] })) },
+            Obstacle { feature: .Keepout(polygon(ZRing { points: [pt(-1000000, 1000000), pt(0, half), pt(1000000, 1000000)] })) },
+        ]
+        let copper = fill(z, obs)
+        assert copper.contains(pt(-1000000, 0))
+        assert copper.contains(pt(1000000, 0))
+        assert copper.contains(pt(0, 0)) == (half == 100000)
+        assert copper.polys.len() == (if half == 100000 { 1u64 } else { 2u64 })
+    }
+}
+
+test "an obstructed thermal arm cannot rejoin copper across a diagonal constriction" {
+    let pad = Pad { center: pt(0, 0), width: 560000, height: 620000, shape: .RoundRect { radius: 140000 } }
+    for intercept in [661088i64, 750000i64] {
+        let z = Zone { outline: rect(-2000000, -2000000, 2000000, 2000000), layer: 0, net: 1,
+            min_thickness: 200000, connection: .Thermal, thermal_gap: 250000, spoke_width: 300000 }
+        let obs: Vec<Obstacle> = [
+            Obstacle { feature: .Land(pad), net: 1 },
+            Obstacle { feature: .Keepout(polygon(ZRing { points: [
+                pt(0, intercept), pt(2000000, intercept - 2000000), pt(2000000, 2000000), pt(0, 2000000),
+            ] })) },
+        ]
+        let copper = fill(z, obs)
+        assert copper.contains(pt(-450000, 0))
+        assert copper.contains(pt(0, -450000))
+        assert copper.contains(pt(650000, -450000))
+        assert copper.contains(pt(560000, -120000)) == (intercept == 750000)
+        provide { std.tasks.PoolTasks } {
+            let results = fill_zones_par([move z], obs)
+            assert boolean(copper, results[0], .Xor).polys.is_empty()
+        }
+    }
+}
+
+test "ring area falls back to wide sums when repeated turns overflow i64" {
+    let ring = ZRing {}
+    for _ in 0..3u64 {
+        for p in [pt(-700000000, -700000000), pt(700000000, -700000000), pt(700000000, 700000000), pt(-700000000, 700000000)] {
+            ring.points.push(p)
+        }
+    }
+    let expected = mul(wide(3920000000000000000), wide(3))
+    assert ring.area2() == expected
+    ring.points.reverse()
+    assert ring.area2() == neg(expected)
+}

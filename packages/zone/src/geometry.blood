@@ -35,6 +35,21 @@ pub fn orientation(a: ZPt, b: ZPt, c: ZPt) -> i64 {
 
 /// Twice the signed area in square nanometers, preserving half-unit triangles.
 pub fn ZRing.area2(r: ZRing) -> Wide {
+    if r.points.len() < 3 { return wide(0) }
+    let a = r.points[0]
+    if !small_zpt(a) || !small_zpt(r.points[1]) { return wide_area2(r) }
+    let sum = 0i64
+    for i in 2..r.points.len() {
+        let b = r.points[i - 1]
+        let c = r.points[i]
+        if !small_zpt(c) { return wide_area2(r) }
+        let det = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        sum = sum.checked_add(det) ?? return wide_area2(r)
+    }
+    wide(sum)
+}
+
+priv fn wide_area2(r: ZRing) -> Wide {
     let total = wide(0)
     for i in 2..r.points.len() {
         total = add(total, determinant(r.points[0], r.points[i - 1], r.points[i]))

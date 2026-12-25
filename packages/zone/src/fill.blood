@@ -211,6 +211,61 @@ priv fn add_feature(z: Zone, zone_box: ZBox, o: Obstacle, mut copper: ZMultiPoly
     }
 }
 
+@derive(Copy)
+priv struct CoreTip { prev: ZPt, tip: ZPt, next: ZPt }
+
+priv fn collect_tips(ring: ZRing, mut tips: Vec<CoreTip>, mut boxes: Vec<ZBox>) {
+    let n = ring.points.len()
+    for i in 0..n {
+        let a = ring.points[(i + n - 1) % n]
+        let b = ring.points[i]
+        let c = ring.points[(i + 1) % n]
+        if orientation(a, b, c) > 0 {
+            tips.push(CoreTip { prev: a, tip: b, next: c })
+            boxes.push(bounds(b, b))
+        }
+    }
+}
+
+priv fn tip_faces(a: CoreTip, b: ZPt) -> bool {
+    let x = delta(b.x, a.tip.x)
+    let y = delta(b.y, a.tip.y)
+    for q in [a.prev, a.next] {
+        if add(mul(x, delta(q.x, a.tip.x)), mul(y, delta(q.y, a.tip.y))).sign() > 0 { return false }
+    }
+    true
+}
+
+priv fn neck_cuts(core: ZMultiPoly, diameter: i64) -> ZMultiPoly {
+    let cuts = ZMultiPoly {}
+    let tips: Vec<CoreTip> = []
+    let boxes: Vec<ZBox> = []
+    for p in core.polys {
+        collect_tips(p.outer, mut tips, mut boxes)
+        for h in p.holes { collect_tips(h, mut tips, mut boxes) }
+    }
+    if tips.len() < 2 { return move cuts }
+    let tree = box_tree(boxes)
+    let limit = mul(wide(diameter), wide(diameter))
+    for i in 0..tips.len() {
+        let a = tips[i].tip
+        let query = expanded(boxes[i], diameter)
+        let cursor = 0u64
+        while next_hit(tree, query, mut cursor) is .Some(j) {
+            if j <= i { continue }
+            let b = tips[j].tip
+            if a == b || !tip_faces(tips[i], b) || !tip_faces(tips[j], a) { continue }
+            let x = delta(b.x, a.x)
+            let y = delta(b.y, a.y)
+            if add(mul(x, x), mul(y, y)).compare(limit) >= 0 { continue }
+            let center = pt(a.x + (b.x - a.x) / 2, a.y + (b.y - a.y) / 2)
+            if core.contains(center) { continue }
+            collect(mut cuts, via_clearance(center, diameter * 2, 0))
+        }
+    }
+    move cuts
+}
+
 priv fn rescale(mut m: ZMultiPoly, origin: ZPt, to_half_nm: bool) {
     for p in mut m.polys {
         rescale_ring(mut p.outer, origin, to_half_nm)
@@ -241,6 +296,10 @@ priv fn open_geometry(copper: ZMultiPoly, width: i64) -> ZMultiPoly {
     if fine { rescale(mut work, box.lo, true) }
     let radius = if fine { width - 1 } else { (width - 1) / 2 }
     let core = offset(work, -radius, .Round)
+    if fine {
+        let cuts = neck_cuts(core, 2 * radius)
+        if !cuts.polys.is_empty() { core = difference(core, cuts) }
+    }
     let opened = offset(core, radius, .Round)
     if fine { rescale(mut opened, box.lo, false) }
     intersection(copper, opened)
@@ -391,6 +450,10 @@ priv fn open_geometry_par(copper: ZMultiPoly, width: i64) -> ZMultiPoly needs { 
     if fine { rescale(mut work, box.lo, true) }
     let radius = if fine { width - 1 } else { (width - 1) / 2 }
     let core = offset_par(work, -radius, .Round)
+    if fine {
+        let cuts = neck_cuts(core, 2 * radius)
+        if !cuts.polys.is_empty() { core = difference_par(core, cuts) }
+    }
     let opened = offset_par(core, radius, .Round)
     if fine { rescale(mut opened, box.lo, false) }
     intersection_par(copper, opened)
