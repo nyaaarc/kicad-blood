@@ -130,6 +130,7 @@ pub fn Scene.checked_view_box(s: Scene, options: Options) -> ViewBox fails { Inv
         if options.board_area || options.visible(item.layer) { b.add(item.shape)? }
     }
     if options.board_area {
+        for extent in s.board_extents { b.add(.Box(extent))? }
         let mil = 25400i64
         return ViewBox { x: b.left, y: b.top, width: std.num.max(1, (b.right - b.left) / mil) * mil,
                          height: std.num.max(1, (b.bottom - b.top) / mil) * mil }

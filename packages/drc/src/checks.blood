@@ -169,10 +169,14 @@ fn spacing(r: DrcRules, a: Item, b: Item, common: u64) -> i64 {
 // Resolve optional annuli before inspecting pairs so visitation order cannot
 // change the copper on a layer. Zone connections are saved by the filler.
 fn via_rings(board: DrcBoard, pairs: Vec<Pair>) -> Vec<u64> {
+    connected_rings(board,pairs,false)
+}
+
+fn connected_rings(board: DrcBoard, pairs: Vec<Pair>, plot_pads: bool) -> Vec<u64> {
     let rings = Vec.with_capacity<u64>(board.items.len())
     let partial = false
     for item in board.items {
-        let mask = if item.kind == .Via { item.ring_layers & item.layers } else { item.layers }
+        let mask = if item.kind == .Via || (plot_pads && item.kind == .Pad && item.plated) { item.ring_layers & item.layers } else { item.layers }
         if mask != item.layers { partial = true }
         rings.push(mask)
     }
@@ -195,9 +199,19 @@ fn via_rings(board: DrcBoard, pairs: Vec<Pair>) -> Vec<u64> {
 
 /// Freeze optional rings so consumers can use exactly the checked layer set.
 pub fn resolve_rings(mut board: DrcBoard) {
-    let rings = via_rings(board,candidates(board,DrcRules {}))
+    freeze_rings(mut board,false)
+}
+
+pub fn resolve_plot_rings(mut board: DrcBoard) {
+    freeze_rings(mut board,true)
+}
+
+fn freeze_rings(mut board: DrcBoard, plot_pads: bool) {
+    let rings = connected_rings(board,candidates(board,DrcRules {}),plot_pads)
     for i in 0..rings.len() {
-        if board.items[i].kind == .Via { board.items[i].ring_layers = rings[i] }
+        if board.items[i].kind == .Via || (plot_pads && board.items[i].kind == .Pad && board.items[i].plated) {
+            board.items[i].ring_layers = rings[i]
+        }
     }
     board.rings_resolved = true
 }

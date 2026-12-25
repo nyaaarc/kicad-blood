@@ -192,10 +192,10 @@ fn flag(extra: Vec<str>, key: str) -> bool {
     false
 }
 
-fn annuli(v: pcb.Via, names: Vec<str>, layers: u64) -> u64 {
-    if !flag(v.extra,"remove_unused_layers") { return layers }
+fn annuli(extra: Vec<str>, names: Vec<str>, layers: u64) -> u64 {
+    if !flag(extra,"remove_unused_layers") { return layers }
     let rings = 0u64
-    if flag(v.extra,"keep_end_layers") {
+    if flag(extra,"keep_end_layers") {
         let first = true
         let last = 0u64
         for i in 0..names.len() {
@@ -205,7 +205,7 @@ fn annuli(v: pcb.Via, names: Vec<str>, layers: u64) -> u64 {
         }
         rings |= last
     }
-    for raw in v.extra {
+    for raw in extra {
         if !raw.starts_with("(zone_layer_connections") { continue }
         let doc: Option<sexpr.Document> = try sexpr.parse(raw.clone())
         let .Some(d) = doc else { continue }
@@ -257,11 +257,11 @@ fn courtyard_loops(f: pcb.Footprint, layer: str) -> Vec<geom.Poly> {
 }
 
 pub fn to_drc(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kicad_pro.RuleSet>) -> DrcInput fails { std.Overflow } {
-    build_board(b,project,dru,true)?
+    build_board(b,project,dru,.Check)?
 }
 
 fn copper_board(b: pcb.Board) -> drc.DrcBoard fails { std.Overflow } {
-    let input = build_board(b,.None,.None,false)?
+    let input = build_board(b,.None,.None,.Copper)?
     move input.board
 }
 
@@ -276,7 +276,11 @@ fn active_via_layers(b: pcb.Board) -> Vec<u64> fails { std.Overflow } {
     [item.ring_layers for item in board.items if item.kind == .Via]
 }
 
-fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kicad_pro.RuleSet>, full: bool) -> DrcInput fails { std.Overflow } {
+@derive(Copy, Eq)
+enum BoardUse { Check, Copper, Plot }
+
+fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kicad_pro.RuleSet>, purpose: BoardUse) -> DrcInput fails { std.Overflow } {
+    let full = purpose == .Check
     let names = stack(b)
     if names.len() > 64 { fail std.Overflow {} }
     let classes = Map.new<i64,str>()
@@ -291,6 +295,7 @@ fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kic
         for p in f.pads {
             if p.kind != .NpThruHole && mask(names,p.layers) == 0 { continue }
             let pad = pad_item(b,names,f,p,owner)?
+            if purpose == .Plot && pad.plated { pad.ring_layers = annuli(p.extra,names,pad.layers) }
             pad.allow_mask_bridges = allow
             out.items.push(move pad)
             if p.clearance is .Some(m) && m > 0 && !p.uuid.is_empty() {
@@ -329,14 +334,14 @@ fn build_board(b: pcb.Board, project: Option<kicad_pro.Project>, dru: Option<kic
             layers: bit(index(names,a.layer)), shape: .Bend(geom.Arc { start: a.start, mid: a.mid, end: a.end }) })
     }
     for v in b.vias {
-        let layers = 0u64
-        for i in 0..names.len() { if spans(v,names,i) { layers |= bit(i) } }
+        let layers = via_span(v,names)
         out.items.push(drc.Item { kind: .Via, uuid: v.uuid.clone(), width: v.size, net: v.net, drill: v.drill,
-            layers, ring_layers: annuli(v,names,layers), microvia: v.kind == .Micro, shape: .Point(v.at) })
+            layers, ring_layers: annuli(v.extra,names,layers), microvia: v.kind == .Micro, shape: .Point(v.at) })
     }
     zone_items(mut out,names,b.zones,0)
     for item in move copper_art(b,names)? { out.items.push(move item) }
-    if !b.vias.is_empty() { drc.resolve_rings(mut out) }
+    if purpose == .Plot { drc.resolve_plot_rings(mut out) }
+    else if !b.vias.is_empty() { drc.resolve_rings(mut out) }
     if !full { return DrcInput { board: move out, rules: move rules } }
     surfaces(mut out,names,b.graphics,identity(),owner+1)
     let closed = 0u64

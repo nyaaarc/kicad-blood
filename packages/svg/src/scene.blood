@@ -82,6 +82,7 @@ pub enum Shape {
 pub struct Item { pub layer: Layer, pub shape: Shape }
 pub struct Scene {
     pub items: Vec<Item> = []
+    pub board_extents: Vec<BoxShape> = []
     // Helpers that expand primitives can reject unsafe inputs before doing arithmetic.
     invalid: bool = false
 }

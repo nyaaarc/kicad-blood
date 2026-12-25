@@ -1,0 +1,51 @@
+namespace bridge_pcb
+
+struct PlotLayers {
+    vias: Vec<u64> = []
+    pads: Vec<u64> = []
+}
+
+fn via_span(v: pcb.Via, names: Vec<str>) -> u64 {
+    let layers = 0u64
+    for i in 0..names.len() { if spans(v,names,i) { layers |= bit(i) } }
+    layers
+}
+
+fn plot_layers(b: pcb.Board, names: Vec<str>, selected: u64) -> PlotLayers fails { std.Overflow } {
+    if names.len() > 64 { fail std.Overflow {} }
+    let result = PlotLayers {}
+    let plated: Vec<u64> = []
+    let resolve_pads = false
+    for f in b.footprints {
+        for p in f.pads {
+            let layers = mask(names,p.layers)
+            if p.kind == .ThruHole && layers != 0 {
+                plated.push(result.pads.len())
+                if flag(p.extra,"remove_unused_layers") { resolve_pads = true }
+            }
+            result.pads.push(layers)
+        }
+    }
+    if resolve_pads {
+        let input = build_board(b,.None,.None,.Plot)?
+        let pad = 0u64
+        for item in input.board.items {
+            if item.kind == .Via { result.vias.push(item.ring_layers) }
+            if item.kind == .Pad && item.plated {
+                result.pads[plated[pad]] = item.ring_layers
+                pad += 1
+            }
+        }
+        return move result
+    }
+    for v in b.vias {
+        let layers = via_span(v,names)
+        let rings = annuli(v.extra,names,layers)
+        if (rings & selected) != (layers & selected) {
+            result.vias = active_via_layers(b)?
+            return move result
+        }
+        result.vias.push(rings)
+    }
+    move result
+}

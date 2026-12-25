@@ -1,0 +1,61 @@
+namespace bridge_pcb
+
+priv fn plotted_holes(b: pcb.Board, move layers: Vec<svg.Layer>) -> (u64,u64,u64) fails { std.Overflow } {
+    let scene = to_svg_scene(b,RenderOptions { style: svg.Options { only: move layers } })?
+    let vias = 0u64
+    let pads = 0u64
+    let drills = 0u64
+    for item in scene.items {
+        if item.layer == .Through && item.shape is .Circle { .. } { vias += 1 }
+        if item.layer == .Through && item.shape is .Box(_) { pads += 1 }
+        if item.layer == .Drill { drills += 1 }
+    }
+    (vias,pads,drills)
+}
+
+test "plot optional via annuli once across selected copper and preserve drill span" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" power) (6 "In2.Cu" power) (2 "B.Cu" signal))
+        (via (at 56 20) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu")
+            (remove_unused_layers yes) (keep_end_layers yes) (zone_layer_connections "In2.Cu"))
+        (via blind (at 2 2) (size 0.5) (drill 0.3) (layers "F.Cu" "In1.Cu")
+            (remove_unused_layers yes) (keep_end_layers yes)))"#)?
+    assert plotted_holes(b,[.In1Cu,.Through,.Drill])? == (1,0,2)
+    assert plotted_holes(b,[.In2Cu,.Through,.Drill])? == (1,0,1)
+    assert plotted_holes(b,[.BCu,.Through,.Drill])? == (1,0,1)
+    assert plotted_holes(b,[.FCu,.In1Cu,.In2Cu,.Through,.Drill])? == (2,0,2)
+    let opts = RenderOptions { style: svg.Options { board_area: true, only: [.In1Cu,.Through,.Drill] } }
+    let doc = render_svg(b,opts)?
+    assert !doc.contains("cx=\"56000000\" cy=\"20000000\" r=\"250000\"")
+    assert doc.contains("cx=\"56000000\" cy=\"20000000\" r=\"150000\"")
+    assert doc.contains("viewBox=\"0 0 54483000 18491200\"")
+}
+
+test "plot optional through pad and via annuli on connected copper only in SVG and Gerber" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (net 1 "SIG")
+        (footprint "Spot" (layer "F.Cu") (at 2 2)
+            (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.4) (layers "*.Cu" "*.Mask")
+                (remove_unused_layers yes) (keep_end_layers yes) (net 1 "SIG"))
+            (pad "2" thru_hole circle (at 5 0) (size 1 1) (drill 0.4) (layers "*.Cu" "*.Mask")
+                (remove_unused_layers yes) (keep_end_layers no) (net 1 "SIG"))
+            (pad "3" thru_hole circle (at 10 0) (size 1 1) (drill 0.4) (layers "*.Cu" "*.Mask")
+                (remove_unused_layers no) (net 1 "SIG")))
+        (segment (start 2 2) (end 7 2) (width 0.2) (layer "In2.Cu") (net 1))
+        (via (at 2 12) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes) (keep_end_layers yes) (net 1))
+        (via (at 7 12) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes) (keep_end_layers no) (net 1))
+        (segment (start 2 12) (end 7 12) (width 0.2) (layer "In2.Cu") (net 1)))"#)?
+    assert plotted_holes(b,[.In1Cu,.Through,.Drill])? == (0,1,5)
+    assert plotted_holes(b,[.In2Cu,.Through,.Drill])? == (2,3,5)
+    assert plotted_holes(b,[.FCu,.Through,.Drill])? == (1,2,5)
+    assert plotted_holes(b,[.BCu,.Through,.Drill])? == (1,2,5)
+    assert plotted_holes(b,[.In1Cu,.In2Cu,.Through,.Drill])? == (2,3,5)
+    let fab = to_fab(b)?
+    assert fab.drills.len() == 5
+    assert fab.layers[0].pads.len() == 2 && fab.layers[3].pads.len() == 2
+    assert fab.layers[1].pads.len() == 1 && fab.layers[1].pads[0].at.x == 12000000
+    assert fab.layers[2].pads.len() == 3
+    assert fab.layers[4].pads.len() == 3 && fab.layers[5].pads.len() == 3
+    assert fab.layers[1].vias.is_empty() && fab.layers[2].vias.len() == 2
+}

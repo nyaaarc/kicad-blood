@@ -139,6 +139,8 @@ fn tented(extra: Vec<str>, side: str, inherited: bool) -> bool {
 
 fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard, max_error: i64) fails { std.Overflow, gerber.Invalid } {
     let count = names.len()-7
+    let flashes = plot_layers(b,stack(b),std.u64.MAX)?
+    let pad = 0u64
     for f in b.footprints {
         for p in f.pads {
             let origin = pcb.pad_world(f,p)?
@@ -158,8 +160,10 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard, max_error:
                     rotation_deg: t.rotation.round().to_i64()%360, mask: mask_bits })
             }
             for i in 0..names.len() {
-                if on(p.layers,names[i]) && (plated || i >= count) { flash(mut out.layers[i],b,f,names[i],p,t,max_error)? }
+                let emit = if i < count { plated && (flashes.pads[pad] & bit(i)) != 0 } else { on(p.layers,names[i]) }
+                if emit { flash(mut out.layers[i],b,f,names[i],p,t,max_error)? }
             }
+            pad += 1
         }
         for prop in f.properties {
             let i = index(names,prop.layer)
@@ -170,7 +174,6 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard, max_error:
         fab_art(mut out,names,f.graphics,pose(f))
         fab_zones(mut out,names,f.zones)
     }
-    let rings = active_via_layers(b)?
     let front = tented(b.setup.extra,"front",true)
     let back = tented(b.setup.extra,"back",true)
     for id in 0..b.vias.len() {
@@ -196,7 +199,7 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard, max_error:
         }
         out.tests.push(gerber.FabTestPoint { net: net_name(b,v.net), kind: .Via, at: gp(v.at), width: v.size, drill: v.drill, mask: covered })
         for i in 0..count {
-            if (rings[id] & bit(i)) != 0 { out.layers[i].vias.push(gerber.FabVia { at: gp(v.at), diameter: v.size }) }
+            if (flashes.vias[id] & bit(i)) != 0 { out.layers[i].vias.push(gerber.FabVia { at: gp(v.at), diameter: v.size }) }
         }
     }
 }
