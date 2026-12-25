@@ -21,6 +21,7 @@ SCOPE = [
     "DRC and ERC with all severities, clean versus findings",
     "Section, rule, severity, exclusion, multiplicity and affected UUIDs",
     "Net names for dangling tracks, dangling vias and opens. Opens counted per net.",
+    "Both endpoints must belong to distinct known copper groups on the broken PCB.",
 ]
 UNTESTED = [
     "Equivalent representative endpoints for arbitrary opens",
@@ -104,7 +105,9 @@ def findings(report, drc, official, parity):
     return sorted(finding(key, item, official) for key, items in sections for item in items)
 
 
-def compare(name, reference, candidate, *, parity=False, required_pairs=(), candidate_is_kicad=False):
+def compare(name, reference, candidate, *, parity=False, required_pairs=(), candidate_is_kicad=False,
+            copper_groups=()):
+    groups = {uid: index for index, group in enumerate(copper_groups) for uid in group}
     def keys(items):
         return Counter(f._replace(ids=()) if f.section == "unconnected_items" and f.ids not in required_pairs
                        else f for f in items)
@@ -117,6 +120,10 @@ def compare(name, reference, candidate, *, parity=False, required_pairs=(), cand
         result[side] = {"version": report["kicad_version"], "outcome": "findings" if items else "clean",
                         "findings": [i._asdict() for i in items]}
         opens = Counter(f.ids for f in items if f.section == "unconnected_items")
+        if groups:
+            for a, b in opens:
+                if a not in groups or b not in groups or groups[a] == groups[b]:
+                    result["errors"].append(f"{side}: open does not span the two copper groups: {a}, {b}")
         for pair in sorted(required_pairs):
             if opens[pair] != 1:
                 result["errors"].append(f"{side}: expected one open for {pair}, found {opens[pair]}")
@@ -185,7 +192,8 @@ def portable(blood, kicad, revision=None):
                                         candidate_is_kicad=True)
                         check["round"] = i + 1
                         cases.append(check)
-                    case = compare(name, reports["kicad"], reports["blood"])
+                    case = compare(name, reports["kicad"], reports["blood"],
+                                   copper_groups=saved["copper_groups"] if name == "broken-drc" else ())
                     case["input_sha256"] = saved["sha256"]
                     case["round"] = i + 1
                     cases.append(case)

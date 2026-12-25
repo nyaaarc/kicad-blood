@@ -1,5 +1,20 @@
 {
   "broken-drc": {
+    "copper_groups": [
+      [
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4690",
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4691",
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4692",
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4693",
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4698"
+      ],
+      [
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4694",
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4695",
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4696",
+        "0f3efdcb-8d92-4ac8-bc16-798714bf4697"
+      ]
+    ],
     "sha256": "cf6fc4a83d4149442d69795f6fbbef54f074031424a546fd03dc9cb06f26f120",
     "report": {
       "$schema": "https://schemas.kicad.org/drc.v1.json",

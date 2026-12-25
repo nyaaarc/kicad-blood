@@ -15,7 +15,7 @@ Use the actual executable paths on other platforms. Set `KICAD_BIN` to the KiCad
 | Fixture | Expected outcome |
 | --- | --- |
 | Saved PCB | Two connected copper loops, clean |
-| Broken PCB | Bridge shortened by 5 mm, one dangling track warning and one open on SIG |
+| Broken PCB | Bridge shortened by 5 mm, one dangling track warning and one open on SIG with an endpoint in each loop's copper group |
 | Saved schematic | Empty root sheet, clean |
 | Broken schematic | One isolated SIG label, one dangling label error |
 

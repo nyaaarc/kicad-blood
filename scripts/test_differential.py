@@ -10,6 +10,7 @@ class DifferentialTests(unittest.TestCase):
     def setUp(self):
         data = json.loads((diff.FIXTURES / "kicad-9.0.7.json").read_bytes())
         self.reference = data["broken-drc"]["report"]
+        self.groups = data["broken-drc"]["copper_groups"]
         self.actual = copy.deepcopy(self.reference)
         self.actual["violations"][0]["description"] = "Track has unconnected end (SIG)"
         self.actual["unconnected_items"][0]["description"] = "Missing connection on SIG"
@@ -42,6 +43,15 @@ class DifferentialTests(unittest.TestCase):
         self.assertFalse(diff.passed(self.compare(required_pairs=[pair])))
         item["description"] = "Missing connection on OTHER"
         self.assertFalse(diff.passed(self.compare()))
+
+    def test_equivalent_open_representatives_must_span_both_groups(self):
+        endpoints = self.actual["unconnected_items"][0]["items"]
+        endpoints[0]["uuid"] = self.groups[0][0]
+        endpoints[1]["uuid"] = self.groups[1][2]
+        self.assertTrue(diff.passed(self.compare(copper_groups=self.groups)))
+        for wrong in (self.groups[0][3], "unknown"):
+            endpoints[1]["uuid"] = wrong
+            self.assertFalse(diff.passed(self.compare(copper_groups=self.groups)))
 
     def test_reject_incomplete_and_wrong_version(self):
         with self.assertRaises(KeyError):
