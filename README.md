@@ -3,14 +3,18 @@
 [![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-b42336)](workspace.blood)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-Check KiCad boards and schematics, edit copper, render previews and export fabrication files without opening a GUI. One executable provides a CLI, a 25-tool MCP server and KiCad IPC.
+Check KiCad boards and schematics (including schematic parity and project/global footprint libraries), inspect placed footprints, edit and fill copper, raytrace 3D board PNGs, plot flat or mirrored SVGs, multi-sheet schematic PDFs and symbol SVGs, and export fabrication and Specctra DSN files without opening a GUI. One executable provides a CLI, a 25-tool MCP server and KiCad IPC.
 
-[GazeKVM session replay](#gazekvm-session-replay) · [350 matched calls and retries](assets/session-replay.csv) · [Checker differences](https://github.com/nyaaarc/kicad-blood/issues/1)
+[Differential checks](scripts/differential.md) · [GazeKVM session replay](#gazekvm-session-replay) · [350 matched calls and retries](assets/session-replay.csv) · [Limits](#limits)
+
+Follow-up work on GazeKVM fixed the four point-contact opens ([#1](https://github.com/nyaaarc/kicad-blood/issues/1)), closed the render, PDF, SVG, library, DSN and differential-gate enhancements ([#10](https://github.com/nyaaarc/kicad-blood/issues/10)–[#17](https://github.com/nyaaarc/kicad-blood/issues/17)) and unused copper ring fixes ([#25](https://github.com/nyaaarc/kicad-blood/issues/25), [#26](https://github.com/nyaaarc/kicad-blood/issues/26)), and produced a current Rev 3.0 zone refill that passes both KiCad 9.0.7 and Blood DRC without KiCad refilling it (the checked-in board predates those fixes). Open limits remain: strict export checks pass 13 of 34 cases against KiCad 9.0.7 (copper, mask and paste Gerbers match, while [silkscreen legends](https://github.com/nyaaarc/kicad-blood/issues/27) and [SVG coverage](https://github.com/nyaaarc/kicad-blood/issues/28) still differ), [legacy filled zones](https://github.com/nyaaarc/kicad-blood/issues/29) can diverge on load, [3D model coverage](#limits) is partial (common VRML meshes and supported STEP faces), and two measured 0.149802 mm [Rev 1.01 clearances](https://github.com/nyaaarc/kicad-blood/issues/5) still differ from KiCad and block a new GazeKVM timing run.
 
 <p align="center">
   <img src="assets/benchmarks-per-job.png" alt="KiCad's CLI, rewritten in Blood — per-job linear speed comparison against KiCad 9.0.7" width="49%" />
   <img src="assets/benchmarks-linear.png" alt="33.5 s in KiCad, 0.8 s in Blood — global linear time scale comparison" width="49%" />
 </p>
+
+*Charts show historical timings from an earlier Rev 3.0 build (`fd3289f`, without external library DRC). Existing speed numbers remain tied to their measured historical builds (`fd3289f` and the `e3ead69` session replay) and their recorded limitations; see [Measured benchmarks](#measured-benchmarks), [differential checks](scripts/differential.md) and [Limits](#limits).*
 
 > [!NOTE]
 > kicad-blood is a pre-alpha clean-room rewrite in Blood 0.0.22, unaffiliated with KiCad or Anomaly. Before ordering boards, always inspect fabrication exports in an independent CAM viewer and cross-check the design and rule reports in official KiCad.
