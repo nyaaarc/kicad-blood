@@ -26,7 +26,7 @@ fn verify_route(b: pcb.Board) {
 }
 
 test "CLI companion and explicit project and MCP route with at least 0.2 mm spacing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             let b = obstacle_board()?
             let rules = routing_rules(b,.Some(kicad_pro.parse(PROJECT)?),.Null)?
@@ -62,7 +62,7 @@ fn verify_fill(b: pcb.Board) {
 }
 
 test "CLI and MCP inherit zone clearance without changing zone settings and reject excess work" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             let b = pcb.parse_pcb(BOARD)?
             b.vias.push(pcb.Via { at: geom.Pt { x: 5000000, y: 4000000 }, size: 600000, drill: 300000, net: 17 })
@@ -87,7 +87,7 @@ test "CLI and MCP inherit zone clearance without changing zone settings and reje
 }
 
 test "CLI and MCP route around the project NPTH clearance" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             // The straight track clears the normal 0.2 mm gap but violates the 0.8 mm hole gap.
             let b = pcb.parse_pcb(BOARD)?

@@ -57,7 +57,7 @@ fn check_fill_work(b: pcb.Board) fails { Problem } {
     }
 }
 
-fn fill_board(mut b: pcb.Board, project: Option<kicad_pro.Project>) fails { Problem, std.Overflow } {
+fn fill_board(mut b: pcb.Board, project: Option<kicad_pro.Project>) needs { std.tasks.Tasks } fails { Problem, std.Overflow } {
     if b.zones.is_empty() { return }
     check_fill_work(b)?
     if project is .Some(p) {
@@ -69,5 +69,5 @@ fn fill_board(mut b: pcb.Board, project: Option<kicad_pro.Project>) fails { Prob
             if (c.clearance ?? 0) > 1000000000 { fail Problem { message: "Netclass clearance exceeds 1000 mm" } }
         }
     }
-    let _ = bridge_pcb.refill_zones_with_project(mut b,project)?
+    let _ = bridge_pcb.refill_zones_par(mut b,project)?
 }

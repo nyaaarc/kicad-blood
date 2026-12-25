@@ -210,18 +210,17 @@ priv fn sides_mid(e: Edge, box: ZBox, edges: Vec<Edge>, index: EdgeTree, op: Cli
     if left == right { 0 } else if left { 1 } else { -1 }
 }
 
-priv fn boundary(edges: Vec<Edge>, op: Clip) -> Vec<Edge> {
+priv fn boundary_range(edges: Vec<Edge>, index: EdgeTree, op: Clip, start: u64, end: u64) -> Vec<Edge> {
     let out: Vec<Edge> = []
-    let seen = Set.new<Edge>()
-    let index = edge_tree(edges)
-    for e in edges {
+    for idx in start..end {
+        let e = edges[idx]
         let cuts = split(e, edges, index)
         if cuts.len() == 2 && small_mid(e.a) && small_mid(e.b) {
             if e.a != e.b {
                 let side = sides_mid(e, bounds(e.a, e.b), edges, index, op)
                 if side != 0 {
                     let seg = if side > 0 { Edge { a: e.a, b: e.b } } else { Edge { a: e.b, b: e.a } }
-                    if seen.insert(seg) { out.push(seg) }
+                    out.push(seg)
                 }
             }
             continue
@@ -237,14 +236,64 @@ priv fn boundary(edges: Vec<Edge>, op: Clip) -> Vec<Edge> {
                 let side = sides(e, mid, bounds(a, b), edges, index, op)
                 if side != 0 {
                     let seg = if side > 0 { Edge { a, b } } else { Edge { a: b, b: a } }
-                    if seen.insert(seg) { out.push(seg) }
+                    out.push(seg)
                 }
             }
             a = b
         }
     }
-    out
+    move out
 }
+
+priv fn boundary_tasks(edges: Vec<Edge>, op: Clip) -> Vec<Edge> needs { std.tasks.Tasks } {
+    let n = edges.len()
+    let index = edge_tree(edges)
+    let out: Vec<Edge> = []
+    let seen = Set.new<Edge>()
+    if n < 256 {
+        for seg in boundary_range(edges, index, op, 0, n) {
+            if seen.insert(seg) { out.push(seg) }
+        }
+        return move out
+    }
+    let step = std.num.max(64u64, (n + 63) / 64)
+    let starts: Vec<u64> = []
+    let pos = 0u64
+    while pos < n {
+        starts.push(pos)
+        pos += step
+    }
+    let chunks = std.tasks.par_map(starts) { s =>
+        boundary_range(edges, index, op, s, std.num.min(n, s + step))
+    }
+    for chunk in chunks {
+        for seg in chunk {
+            if seen.insert(seg) { out.push(seg) }
+        }
+    }
+    move out
+}
+
+priv fn boundary(edges: Vec<Edge>, op: Clip) -> Vec<Edge> {
+    let index = edge_tree(edges)
+    let out: Vec<Edge> = []
+    let seen = Set.new<Edge>()
+    for seg in boundary_range(edges, index, op, 0, edges.len()) {
+        if seen.insert(seg) { out.push(seg) }
+    }
+    move out
+}
+
+pub fn boolean_par(a: ZMultiPoly, b: ZMultiPoly, op: Clip) -> ZMultiPoly needs { std.tasks.Tasks } {
+    let edges: Vec<Edge> = []
+    push_polys(mut edges, a, false)
+    push_polys(mut edges, b, true)
+    stitch(boundary_tasks(edges, op))
+}
+
+pub fn union_par(a: ZMultiPoly, b: ZMultiPoly) -> ZMultiPoly needs { std.tasks.Tasks } { boolean_par(a, b, .Union) }
+pub fn intersection_par(a: ZMultiPoly, b: ZMultiPoly) -> ZMultiPoly needs { std.tasks.Tasks } { boolean_par(a, b, .Intersection) }
+pub fn difference_par(a: ZMultiPoly, b: ZMultiPoly) -> ZMultiPoly needs { std.tasks.Tasks } { boolean_par(a, b, .Difference) }
 
 // Choose the outgoing half-edge immediately clockwise from the reverse
 // incoming direction. This separates components touching at one vertex.

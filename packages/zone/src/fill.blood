@@ -380,6 +380,146 @@ priv fn pour(z: Zone, obstacles: Vec<Obstacle>, previous: Vec<Obstacle>) -> ZMul
 
 pub fn fill(z: Zone, obstacles: Vec<Obstacle>) -> ZMultiPoly { pour(z, obstacles, []) }
 
+priv fn open_geometry_par(copper: ZMultiPoly, width: i64) -> ZMultiPoly needs { std.tasks.Tasks } {
+    let .Some(box) = copper.bbox() else { return ZMultiPoly {} }
+    let dx = delta(box.hi.x, box.lo.x)
+    let dy = delta(box.hi.y, box.lo.y)
+    if dx.compare(wide(width)) < 0 || dy.compare(wide(width)) < 0 { return ZMultiPoly {} }
+    let limit = wide(std.i64.MAX / 4)
+    let fine = dx.compare(limit) < 0 && dy.compare(limit) < 0
+    let work = copper.clone()
+    if fine { rescale(mut work, box.lo, true) }
+    let radius = if fine { width - 1 } else { (width - 1) / 2 }
+    let core = offset_par(work, -radius, .Round)
+    let opened = offset_par(core, radius, .Round)
+    if fine { rescale(mut opened, box.lo, false) }
+    intersection_par(copper, opened)
+}
+
+priv fn opening_par(copper: ZMultiPoly, width: i64) -> ZMultiPoly needs { std.tasks.Tasks } {
+    let .Some(extent) = copper.bbox() else { return ZMultiPoly {} }
+    let limit = wide(std.i64.MAX / 4)
+    if width > std.i64.MAX / 8 || delta(extent.hi.x, extent.lo.x).compare(limit) >= 0 || delta(extent.hi.y, extent.lo.y).compare(limit) >= 0 {
+        return open_geometry_par(copper, width)
+    }
+    let boxes: Vec<ZBox> = []
+    for p in copper.polys {
+        for h in p.holes {
+            let .Some(box) = h.bbox() else { return open_geometry_par(copper, width) }
+            boxes.push(box)
+        }
+    }
+    if boxes.len() < 2 { return open_geometry_par(copper, width) }
+    for p in copper.polys { ring_boxes(mut boxes, p.outer) }
+    let tree = box_tree(boxes)
+    let cache = Map.new<Vec<ZPt>, u64>()
+    let shapes: Vec<ZRing> = []
+    let isolated: Vec<ZRing> = []
+    let work = ZMultiPoly {}
+    let i = 0u64
+    for p in copper.polys {
+        let poly = ZPolyWithHoles { outer: p.outer.clone() }
+        for h in p.holes {
+            let box = expanded(boxes[i], 2 * width + 8)
+            let separate = !overlaps(tree, box, i)
+            i += 1
+            if !separate || (box.lo.x < 0 && box.hi.x >= 0) || (box.lo.y < 0 && box.hi.y >= 0) {
+                poly.holes.push(h.clone())
+                continue
+            }
+            let key = [pt(q.x - box.lo.x, q.y - box.lo.y) for q in h.points]
+            key.push(pt(if box.lo.x < 0 { -1 } else { 1 }, if box.lo.y < 0 { -1 } else { 1 }))
+            let id = cache.lookup(key) ?? shapes.len()
+            if id == shapes.len() {
+                let local = rect(box.lo.x, box.lo.y, box.hi.x, box.hi.y)
+                local.polys[0].holes.push(h.clone())
+                let opened = open_geometry(local, width)
+                if opened.polys.len() != 1 || opened.polys[0].holes.len() != 1 {
+                    poly.holes.push(h.clone())
+                    continue
+                }
+                let ring: view ZRing = opened.polys[0].holes[0]
+                shapes.push(ZRing { points: [pt(q.x - box.lo.x, q.y - box.lo.y) for q in ring.points] })
+                cache.insert(move key, id)
+            }
+            isolated.push(ZRing { points: [pt(q.x + box.lo.x, q.y + box.lo.y) for q in shapes[id].points] })
+        }
+        work.polys.push(move poly)
+    }
+    let result = open_geometry_par(work, width)
+    attach_holes(mut result, move isolated, true)
+    move result
+}
+
+priv fn subtract_cuts_par(base: ZMultiPoly, move cuts: ZMultiPoly) -> ZMultiPoly needs { std.tasks.Tasks } {
+    let .Some(zone_box) = base.bbox() else { return ZMultiPoly {} }
+    let boxes: Vec<ZBox> = []
+    let local: Vec<ZPolyWithHoles> = []
+    for p in move cuts.polys {
+        let .Some(box) = p.outer.bbox() else { continue }
+        if !box.intersects(zone_box) { continue }
+        boxes.push(box)
+        local.push(move p)
+    }
+    for p in base.polys {
+        ring_boxes(mut boxes, p.outer)
+        for h in p.holes { ring_boxes(mut boxes, h) }
+    }
+    let tree = box_tree(boxes)
+    let batch = ZMultiPoly {}
+    let holes: Vec<ZRing> = []
+    let i = 0u64
+    for p in move local {
+        if p.holes.is_empty() && !overlaps(tree, boxes[i], i) {
+            p.outer.points.reverse()
+            holes.push(move p.outer)
+        } else {
+            batch.polys.push(move p)
+        }
+        i += 1
+    }
+    let copper = difference_par(base, batch)
+    attach_holes(mut copper, move holes, true)
+    move copper
+}
+
+priv fn finish_fill_par(z: Zone, move base: ZMultiPoly, move cuts: ZMultiPoly, anchors: ZMultiPoly, move links: ZMultiPoly) -> ZMultiPoly needs { std.tasks.Tasks } {
+    let copper = subtract_cuts_par(base, move cuts)
+    if z.hatch is .Some(h) {
+        copper = clip_hatch(copper, h, move links)
+    }
+    if z.min_thickness > 1 {
+        copper = opening_par(copper, z.min_thickness)
+    }
+    filter_islands(move copper, anchors, z.islands, z.island_area_nm2)
+}
+
+priv fn pour_par(z: Zone, obstacles: Vec<Obstacle>, previous: Vec<Obstacle>) -> ZMultiPoly needs { std.tasks.Tasks } {
+    let .Some(zone_box) = z.outline.bbox() else { return ZMultiPoly {} }
+    let base = z.outline.clone()
+    let cuts = ZMultiPoly {}
+    let anchors = ZMultiPoly {}
+    let links = ZMultiPoly {}
+    for o in obstacles { add_feature(z, zone_box, o, mut base, mut cuts, mut anchors, mut links) }
+    for o in previous { add_feature(z, zone_box, o, mut base, mut cuts, mut anchors, mut links) }
+    finish_fill_par(z, move base, move cuts, anchors, move links)
+}
+
+priv fn fill_layer_group_par(indices: Vec<u64>, zones: Vec<Zone>, obstacles: Vec<Obstacle>) -> Vec<ZMultiPoly> needs { std.tasks.Tasks } {
+    let out: Vec<ZMultiPoly> = []
+    let previous: Vec<Obstacle> = []
+    for i in indices {
+        let z = zones[i]
+        let copper = pour_par(z, obstacles, previous)
+        previous.push(Obstacle {
+            feature: .Pour { copper: copper.clone(), priority: z.priority },
+            layer: z.layer, net: z.net, clearance: z.clearance,
+        })
+        out.push(move copper)
+    }
+    move out
+}
+
 /// Process higher priorities first, returning results in original input order.
 pub fn fill_zones(zones: Vec<Zone>, obstacles: Vec<Obstacle>) -> Vec<ZMultiPoly> {
     let order = [i for i in 0..zones.len()]
@@ -394,6 +534,46 @@ pub fn fill_zones(zones: Vec<Zone>, obstacles: Vec<Obstacle>) -> Vec<ZMultiPoly>
             layer: z.layer, net: z.net, clearance: z.clearance,
         })
         results[i] = move copper
+    }
+    results
+}
+
+/// Parallel multi-layer and multi-edge zone fill using structured `std.tasks.Tasks`.
+pub fn fill_zones_par(zones: Vec<Zone>, obstacles: Vec<Obstacle>) -> Vec<ZMultiPoly> needs { std.tasks.Tasks } {
+    let order = [i for i in 0..zones.len()]
+    order.sort_by { a, b => zones[b].priority.cmp(zones[a].priority) }
+    let results = [ZMultiPoly {} for _ in zones]
+    let layer_ids: Vec<i64> = []
+    let groups: Vec<Vec<u64>> = []
+    for i in order {
+        let lay = zones[i].layer
+        let g = for k in 0..layer_ids.len() {
+            if layer_ids[k] == lay { break k }
+        } else { layer_ids.len() }
+        if g == layer_ids.len() {
+            layer_ids.push(lay)
+            groups.push([])
+        }
+        groups[g].push(i)
+    }
+    if groups.len() <= 1 {
+        let previous: Vec<Obstacle> = []
+        for i in order {
+            let z = zones[i]
+            let copper = pour_par(z, obstacles, previous)
+            previous.push(Obstacle {
+                feature: .Pour { copper: copper.clone(), priority: z.priority },
+                layer: z.layer, net: z.net, clearance: z.clearance,
+            })
+            results[i] = move copper
+        }
+        return results
+    }
+    let layer_outputs = std.tasks.par_map(groups) { idxs => fill_layer_group_par(idxs, zones, obstacles) }
+    for g in 0..groups.len() {
+        for j in 0..groups[g].len() {
+            results[groups[g][j]] = layer_outputs[g][j].clone()
+        }
     }
     results
 }

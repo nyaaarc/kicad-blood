@@ -312,6 +312,91 @@ pub fn refill_zones_with_project(mut b: pcb.Board, project: Option<kicad_pro.Pro
     }
 }
 
+fn fill_shared_par(zones: Vec<zone.Zone>, move obstacles: Vec<zone.Obstacle>, shared: Vec<SharedCopper>) -> Vec<zone.ZMultiPoly> needs { std.tasks.Tasks } {
+    if shared.is_empty() { return zone.fill_zones_par(zones,obstacles) }
+    fill_shared(zones,move obstacles,shared)
+}
+
+fn save_fills_par(mut b: pcb.Board, names: Vec<str>, zones: Vec<zone.Zone>, owners: Vec<u64>, results: Vec<zone.ZMultiPoly>) -> u64 needs { std.tasks.Tasks } {
+    for id in owners {
+        b.zones[id].filled_polygons.clear()
+        b.zones[id].filled_areas_thickness = .Some(false)
+    }
+    let flat_owner: Vec<u64> = []
+    let flat_layer: Vec<str> = []
+    let flat_polys: Vec<zone.ZPolyWithHoles> = []
+    for i in 0..results.len() {
+        let layer = names[zones[i].layer.to_u64()]
+        for p in results[i].polys {
+            flat_owner.push(owners[i])
+            flat_layer.push(layer.clone())
+            flat_polys.push(p.normalized())
+        }
+    }
+    let fractured = std.tasks.par_map(flat_polys) { p => fracture(p) }
+    let count = 0u64
+    for i in 0..fractured.len() {
+        b.zones[flat_owner[i]].filled_polygons.push(pcb.Polygon { layer: flat_layer[i].clone(),
+            points: pcb.Points { vertices: fractured[i].clone() } })
+        count += 1
+    }
+    count
+}
+
+pub fn refill_zones_par(mut b: pcb.Board, project: Option<kicad_pro.Project>) -> u64 needs { std.tasks.Tasks } fails { std.Overflow } {
+    let names = stack(b)
+    let rules = pour_rules(b,project)
+    let rings = active_via_layers(b)?
+    let zones: Vec<zone.Zone> = []
+    let owners: Vec<u64> = []
+    for id in 0..b.zones.len() {
+        let z: view pcb.Zone = b.zones[id]
+        if z.keepout.is_some() { continue }
+        for i in 0..names.len() {
+            if !on(z.layers,names[i]) { continue }
+            let item = zone.Zone { outline: outline(z,identity()), net: z.net, layer: i.to_i64(),
+                priority: z.priority ?? 0, clearance: std.num.max(z.clearance ?? 0,rules.gap(z.net)),
+                edge_clearance: rules.edge, min_thickness: z.min_thickness ?? 0,
+                connection: if z.connect_pads == "no" { .None } else { .Solid } }
+            if z.fill is .Some(fill) {
+                if fill.mode == "hatch" || fill.mode == "hatched" {
+                    let width = fill.hatch_thickness ?? std.num.max(item.min_thickness,500000)
+                    let gap = fill.hatch_gap ?? 1000000
+                    if width <= 0 || gap <= 0 { fail std.Overflow {} }
+                    item.hatch = .Some(zone.Hatch { width, gap })
+                }
+                item.thermal_gap = fill.thermal_gap ?? 0
+                item.spoke_width = fill.thermal_bridge_width ?? 0
+                if z.connect_pads != "yes" && z.connect_pads != "no" && z.connect_pads != "thru_hole_only" && item.spoke_width > 0 {
+                    item.connection = .Thermal
+                }
+            }
+            item.clearance = item.clearance.checked_add(2)?
+            if item.edge_clearance is .Some(gap) { item.edge_clearance = .Some(gap.checked_add(2)?) }
+            polygon_reliefs(mut item,b,names[i],z.connect_pads == "thru_hole_only")?
+            owners.push(id)
+            zones.push(move item)
+        }
+    }
+    loop {
+        let shared: Vec<SharedCopper> = []
+        let obstacles = obstacles_for(mut shared,b,names,rules,rings)?
+        for feature in mut obstacles {
+            if feature.clearance > 0 { feature.clearance = feature.clearance.checked_add(2)? }
+        }
+        let count = save_fills_par(mut b,names,zones,owners,fill_shared_par(zones,move obstacles,shared))
+        let current = active_via_layers(b)?
+        let changed = false
+        for i in 0..rings.len() {
+            if (current[i] & rings[i]) != current[i] { rings[i] |= current[i]; changed = true }
+        }
+        if !changed {
+            let removed = remove_floating_islands(mut b)?
+            break count-removed
+        }
+    }
+}
+
 fn save_fills(mut b: pcb.Board, names: Vec<str>, zones: Vec<zone.Zone>, owners: Vec<u64>, results: Vec<zone.ZMultiPoly>) -> u64 {
     for id in owners {
         b.zones[id].filled_polygons.clear()

@@ -1,7 +1,7 @@
 namespace kicad
 
 test "MCP committed track is atomically saved to its open board and reloads" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             files()?
             let s = Live {}
@@ -32,7 +32,7 @@ test "MCP committed track is atomically saved to its open board and reloads" {
 }
 
 test "MCP rejects overflow then safely renders and confines all exports" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             files()?
             let a = parse_args(["mcp","serve","--output-root","artifacts"])?
@@ -62,7 +62,7 @@ test "MCP rejects overflow then safely renders and confines all exports" {
 }
 
 test "MCP project directory rejects DOS aliases and preserves open files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             std.sys.Fs.make_dir_all("project")?
             std.sys.write_text("project/board.kicad_pcb",BOARD)?
@@ -115,7 +115,7 @@ test "MCP output refuses directory and leaf symlinks" {
 }
 
 test "fabrication filenames use the board stem and preserve a freeform title" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let b = pcb.parse_pcb(BOARD)?
         b.title_block.title = "Power/USB board — Rev: 2"
         let path = "Power Board.kicad_pcb"
@@ -131,7 +131,7 @@ test "fabrication filenames use the board stem and preserve a freeform title" {
 }
 
 test "all PCB commands reject extreme pads and tracks before processing or writing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             let path = "extreme.kicad_pcb"
             let commands: Vec<str> = ["pcb info","pcb drc","pcb route","pcb fill-zones","pcb import ses","bench",
@@ -162,7 +162,7 @@ test "all PCB commands reject extreme pads and tracks before processing or writi
 }
 
 test "extreme file geometry fails before DRC and export and MCP remains usable" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             let track = r#"(kicad_pcb (segment (start -5000000000000 0) (end 5000000000000 0)
                 (width 0.2) (layer "F.Cu") (net 0)))"#
@@ -213,7 +213,7 @@ test "extreme file geometry fails before DRC and export and MCP remains usable" 
 }
 
 test "MCP save_project refuses to overwrite externally modified disk file unless forced" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             files()?
             let s = Live {}
@@ -241,7 +241,7 @@ test "MCP save_project refuses to overwrite externally modified disk file unless
 }
 
 test "MCP add_track/add_via warnings, query paging, net suffix matching, and fiducial CPL exclusion" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.MemFs } {
             files()?
             let rich = BOARD.replace(

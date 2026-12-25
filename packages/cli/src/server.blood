@@ -1,7 +1,7 @@
 namespace kicad
 
 fn dispatch(mut s: Live, cmd: ipc_mcp.Command) -> ipc_mcp.Response
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
     if !ipc_mcp.valid_inputs(cmd.args) { return ipc_mcp.problem(3,"Invalid coordinate or dimension") }
     let error = try {
         let body = live_command(mut s,cmd)?
@@ -33,7 +33,7 @@ fn dispatch(mut s: Live, cmd: ipc_mcp.Command) -> ipc_mcp.Response
 }
 
 fn serve_json(mut s: Live, token: str)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let chunk = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
     let overflow = false
@@ -56,7 +56,7 @@ fn serve_json(mut s: Live, token: str)
     }
 }
 
-fn serve(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random }
+fn serve(a: Args) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed, Problem } {
     let s = Live { output_root: a.output_root.clone() }
     if a.action == "mcp serve" {

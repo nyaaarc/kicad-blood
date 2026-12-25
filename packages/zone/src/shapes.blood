@@ -152,6 +152,16 @@ pub fn offset(m: ZMultiPoly, amount: i64, join: Join) -> ZMultiPoly {
     stitch(boundary(edges, .Union))
 }
 
+pub fn offset_par(m: ZMultiPoly, amount: i64, join: Join) -> ZMultiPoly needs { std.tasks.Tasks } {
+    if amount == 0 { return union_par(m, ZMultiPoly {}) }
+    let edges: Vec<Edge> = []
+    for p in m.polys {
+        parallel_ring(mut edges, p.outer.normalized(true), amount, join)
+        for hole in p.holes { parallel_ring(mut edges, hole.normalized(false), amount, join) }
+    }
+    stitch(boundary_tasks(edges, .Union))
+}
+
 pub fn board_inset(board: ZMultiPoly, gap: i64) -> ZMultiPoly {
     offset(board, -std.num.max(0, gap), .Round)
 }

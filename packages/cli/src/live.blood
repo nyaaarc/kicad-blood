@@ -53,7 +53,7 @@ fn open_project(path: str) -> Live needs { std.sys.Fs, std.sys.Random }
     move s
 }
 
-fn refill(mut b: pcb.Board, ids: Vec<str>, project: Option<kicad_pro.Project>) -> std.json.Value fails { Problem, std.Overflow } {
+fn refill(mut b: pcb.Board, ids: Vec<str>, project: Option<kicad_pro.Project>) -> std.json.Value needs { std.tasks.Tasks } fails { Problem, std.Overflow } {
     let old = b.zones.clone()
     for id in ids {
         let found = for z in old { if z.uuid == id && z.keepout.is_none() { break true } } else { false }
@@ -123,7 +123,7 @@ fn history(mut s: Live, undo: bool) -> std.json.Value fails { Problem } {
 }
 
 fn modify(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Random, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.tasks.Tasks }
     fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow } {
     let .Some(doc) = s.current else { fail Problem { message: "No active board" } }
     let draft = doc.clone()
@@ -170,7 +170,7 @@ fn export_tool(s: Live, b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value ne
 }
 
 fn live_command(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks }
     fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, std.json.Bad,
         kicad_pro.RuleError, gerber.Invalid, svg.InvalidSize } {
     let active = !s.transaction.is_empty()

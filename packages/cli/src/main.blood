@@ -53,7 +53,7 @@ fn annotate(mut p: sch.Project, output: str) needs { std.sys.Fs } fails { std.sy
     }
 }
 
-fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock }
+fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, std.json.Bad,
         kicad_pro.RuleError, gerber.Invalid, svg.InvalidSize, Problem } {
     match a.action {
@@ -122,7 +122,7 @@ fn route(mut b: pcb.Board, opts: router.Rules, project: Option<kicad_pro.Project
     solution.routes.len()
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let a = try { parse_args(args)? } catch {
         Usage { message } => { std.sys.Stdio.eprintln("$message\nTry kicad-blood --help"); return 2 },
     }
