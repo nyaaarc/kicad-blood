@@ -108,10 +108,10 @@ pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schem
 pcb fill-zones BOARD [--project PRO] [-o BOARD]
 pcb route BOARD [--project PRO] [--net NAME] [--allow-partial] [-o BOARD]
 pcb import ses BOARD SESSION [-o BOARD]
-pcb export gerbers BOARD [--layers F.Cu,B.Cu,...] [-o DIR]
+pcb export gerbers BOARD [--layers F.Cu,B.Cu,...] [--subtract-soldermask] [-o DIR]
 pcb export drill BOARD [-o DIR]
 pcb export ipc356 BOARD [-o FILE]
-pcb export dsn BOARD [-o FILE]
+pcb export dsn BOARD [--project PRO] [-o FILE]
 pcb export step BOARD [--board-only] [-o FILE]
 pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
 pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
@@ -136,6 +136,7 @@ mcp serve [--output-root DIR]
 - `BOARD` is a `.kicad_pcb`, `ROOT` is the hierarchy's root `.kicad_sch` and `SHEET` is one `.kicad_sch`. `SESSION` is a Specctra `.ses` file.
 - Checks discover same-stem project settings (`.kicad_pro`) and board DRC rules (`.kicad_dru`). Use `--project` and `--dru` to override their paths.
 - Reports go to stdout by default. Exports go beside the input and edits default to new files. Gerbers and drill use directories. Both top-level imports require `-o`.
+- `pcb export gerbers --subtract-soldermask` clears each side's mask openings from that side's silkscreen, even when exporting just the legend. Without the option, the silkscreen remains untrimmed.
 - `sexpr check` checks syntax only. `sexpr stats` reports bytes, node counts and depth. `bench` times the board pipeline.
 
 ## Automation
@@ -173,6 +174,10 @@ After [the connectivity fix](https://github.com/nyaaarc/kicad-blood/commit/eb708
 Of the seven extra Blood findings on saved boards, **five were false positives**. Four internal seams used to encode holes in filled polygons had been mistaken for narrow copper. One via touched a keepout boundary without crossing it. Both checks were corrected.
 
 The two remaining [clearance findings](https://github.com/nyaaarc/kicad-blood/issues/5) are measurable. The pad and trace edges are 0.149802 mm apart against a 0.150 mm rule. KiCad 9.0.7 accepts both. Blood still reports them. [Project-local footprint checks](https://github.com/nyaaarc/kicad-blood/commit/b357b82) also restored the four missing ERC warnings. Global libraries remain unverified. The table above retains the original timings.
+
+KiCad 9.0.7 also checked a new [Blood zone fill](https://github.com/nyaaarc/kicad-blood/commit/11cc33f) on Rev 3.0 without refilling it. The previous 24 narrow-connection warnings dropped to zero, with zero opens and zero parity issues.
+
+After correcting DSN routing constraints and Gerber stencil and legend geometry, all [34 export cases](https://github.com/nyaaarc/kicad-blood/issues/10) passed the properties tested. These include routing classes, keepouts, pin membership, placement and drill coordinates, and selected Gerber primitives. The SVG comparison checks layer presence only. Full CAM geometry and downstream routing behavior still need independent review.
 
 <details>
 <summary>View all nine operations and how the estimates were calculated</summary>

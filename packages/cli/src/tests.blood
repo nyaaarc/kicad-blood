@@ -36,6 +36,27 @@ test "CLI command grammar, defaults and option validation" {
     for args in bad { assert (try parse_args(args)).is_err() }
 }
 
+test "CLI and MCP expose optional Gerber soldermask subtraction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            files()?
+            std.sys.write_text("demo.kicad_pro",r#"{"board":{"design_settings":{"rules":{"max_error":0.002}}}}"#)?
+            let args = parse_args(["pcb","export","fab-zip","demo.kicad_pcb"])?
+            assert gerber_options(args,Live {})?.max_error == 2000
+            let _ = execute(parse_args(["pcb","export","gerbers","demo.kicad_pcb","--layers","F.SilkS","--subtract-soldermask","-o","plots"])?)?
+            let plot = std.sys.Fs.read_text("plots/demo-F.SilkS.gbr")?
+            assert plot.contains("%LPC*%") && gerber.validate_gerber(plot)?.flashes == 2
+            assert (try parse_args(["pcb","export","drill","demo.kicad_pcb","--subtract-soldermask"])).is_err()
+            let s = Live {}
+            let m = ready(mut s)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pro"}"#)?
+            assert gerber_options(args,s)?.max_error == 2000
+            let _ = tool(mut m,mut s,"export_gerbers",r#"{"output":"masked","layers":["F.SilkS"],"subtract_soldermask":true}"#)?
+            assert std.sys.Fs.read_text("out/masked/demo-F.SilkS.gbr")? == plot
+        }
+    }
+}
+
 test "dispatch loads and exports board and schematic, and writes a routed copy" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         files()?

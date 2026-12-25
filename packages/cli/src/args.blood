@@ -7,9 +7,10 @@ Usage: kicad-blood <command> [options]
   sexpr check|stats FILE
   pcb info BOARD
   pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schematic-parity] [--format report|json] [-o FILE]
-  pcb export gerbers BOARD [-o DIR] [--layers F.Cu,B.Cu,...]
+  pcb export gerbers BOARD [-o DIR] [--layers F.Cu,B.Cu,...] [--subtract-soldermask]
   pcb export drill BOARD [-o DIR]
-  pcb export ipc356|dsn BOARD [-o FILE]
+  pcb export ipc356 BOARD [-o FILE]
+  pcb export dsn BOARD [--project PRO] [-o FILE]
   pcb export step BOARD [--board-only] [-o FILE]
   pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
   pcb export svg|png BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
@@ -53,6 +54,7 @@ struct Args {
     width: u64 = 0
     height: u64 = 0
     board_only: bool = false
+    subtract_soldermask: bool = false
     json: bool = false
     severity_all: bool = false
     allow_partial: bool = false
@@ -96,7 +98,8 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         if key == "--help" || key == "-h" { return Args { action: "help" } }
         if key == "--version" { words.push("version"); continue }
         if flags.contains(key) { fail Usage { message: "Duplicate option $key" } }
-        if key == "--board-only" || key == "--json" || key == "--severity-all" || key == "--schematic-parity" || key == "--allow-partial" { flags.insert(key.clone(),"yes"); continue }
+        if key == "--board-only" || key == "--json" || key == "--severity-all" || key == "--schematic-parity" ||
+            key == "--allow-partial" || key == "--subtract-soldermask" { flags.insert(key.clone(),"yes"); continue }
         if i == args.len() || args[i].starts_with("-") || args[i].is_empty() {
             fail Usage { message: "Unknown option or missing value for $key" }
         }
@@ -116,14 +119,15 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
         "ipc serve" => "--json --project",
         "pcb drc" => "-o --project --dru --sch --format --severity-all --schematic-parity",
         "sch erc" => "-o --project --format --severity-all",
-        "pcb export gerbers" => "-o --layers",
+        "pcb export gerbers" => "-o --layers --subtract-soldermask",
         "pcb export step" => "-o --board-only",
         "pcb export pos" | "sch export bom" | "sch export netlist" => "-o --format",
         "pcb export svg" => "-o --theme --layers",
         "pcb export png" => "-o --theme --layers --width --height",
         "sch export png" => "-o --width --height",
         "pcb export fab-zip" => "-o --sch",
-        "pcb export drill" | "pcb export ipc356" | "pcb export dsn" |
+        "pcb export dsn" => "-o --project",
+        "pcb export drill" | "pcb export ipc356" |
         "pcb import ses" | "sch export svg" | "sch export spice" | "sch annotate" | "import eagle" | "import easyeda" => "-o",
         _ => fail Usage { message: "Unknown command $action" },
     }
@@ -151,6 +155,7 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
             "--json" => a.json = true, "--board-only" => a.board_only = true,
             "--severity-all" | "--schematic-parity" => a.severity_all = true,
             "--allow-partial" => a.allow_partial = true,
+            "--subtract-soldermask" => a.subtract_soldermask = true,
             "--net" => a.net = v,
             "--layers" => {
                 for layer in v.split(",") {

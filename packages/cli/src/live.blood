@@ -145,7 +145,7 @@ fn modify(mut s: Live, cmd: ipc_mcp.Command) -> std.json.Value
 }
 
 fn export_tool(s: Live, b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value needs { std.sys.Fs }
-    fails { Problem, std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, gerber.Invalid, svg.InvalidSize } {
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad, sexpr.SyntaxError, std.Overflow, sch.ResolveError, gerber.Invalid, svg.InvalidSize } {
     let action = match cmd.name {
         "ExportGerbers" => "pcb export gerbers", "ExportDrill" => "pcb export drill",
         "ExportIpc356" => "pcb export ipc356", "ExportStep" => "pcb export step",
@@ -154,7 +154,8 @@ fn export_tool(s: Live, b: pcb.Board, cmd: ipc_mcp.Command) -> std.json.Value ne
     }
     check_board_geometry(b)?
     let a = Args { action, input: s.board_path.clone(), format: "csv", output: safe_output(s,field(cmd.args,"output"))?,
-        layers: strings(cmd.args,"layers") }
+        layers: strings(cmd.args,"layers"),
+        subtract_soldermask: (cmd.args.get("subtract_soldermask") ?? .Null).as_bool() ?? false }
     if (cmd.args.get("dpi") ?? .Null).as_u64() is .Some(dpi) {
         let opts = render_options(a)?
         let bounds = bridge_pcb.to_svg_scene(b,opts)?.checked_view_box(opts.style)?

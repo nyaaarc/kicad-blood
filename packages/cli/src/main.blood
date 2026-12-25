@@ -91,6 +91,10 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
                 match a.action {
                     "pcb info" => return "${board_summary(b,a.input)}\n",
                     "pcb drc" => return board_report(b,a,"all")?,
+                    "pcb export dsn" => {
+                        std.sys.Fs.write_atomic(a.output,bridge_pcb.export_dsn_with_project(b,settings(a)?)?)?
+                        return ""
+                    },
                     "pcb import ses" => { let _ = bridge_pcb.apply_ses(mut b,std.sys.Fs.read_text(a.session)?)? },
                     "pcb fill-zones" => fill_board(mut b,settings(a)?)?,
                     "pcb route" => {

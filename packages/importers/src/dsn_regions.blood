@@ -1,0 +1,60 @@
+namespace importers
+
+pub struct DsnClass {
+    name: str
+    nets: Vec<str> = []
+    rules: RoutingRules
+}
+
+@derive(Copy)
+pub enum DsnKind { Plane, Keepout, WireKeepout, ViaKeepout }
+
+pub struct DsnRegion {
+    kind: DsnKind
+    layer: str
+    net: str = ""
+    contours: Vec<geom.Poly> = []
+    hole: Option<geom.Seg> = .None
+    diameter: i64 = 0
+}
+
+fn image_point(p: geom.Pt, origin: geom.Pt, back: bool) -> str fails { std.Overflow } {
+    let q = relative(p,origin)?
+    if back { q.x = flip(q.x)? }
+    router_xy(q)?
+}
+
+fn dsn_regions(mut dst: str, zones: Vec<DsnRegion>, layers: Vec<str>, origin: geom.Pt, back: bool)
+    fails { std.Malformed, std.Overflow } {
+    for zone in zones {
+        let k = match zone.kind {
+            .Plane => "plane", .Keepout => "keepout", .ViaKeepout => "via_keepout", .WireKeepout => "wire_keepout",
+        }
+        let i = for j in 0..layers.len() {
+            if layers[j] == zone.layer { break j }
+        } else { fail std.Malformed { at: 0 } }
+        let layer = quote(layers[if back { layers.len()-1-i } else { i }])
+        dst.push("\n    ($k ${quote(zone.net)}")
+        if zone.hole is .Some(h) {
+            if zone.diameter <= 0 { fail std.Malformed { at: 0 } }
+            let a = image_point(h.a,origin,back)?
+            if h.a == h.b {
+                dst.push(" (circle $layer ${um(zone.diameter)?} $a)")
+            } else {
+                dst.push(" (path $layer ${um(zone.diameter)?} $a ${image_point(h.b,origin,back)?})")
+            }
+        } else {
+            if zone.contours.is_empty() { fail std.Malformed { at: 0 } }
+            for j in 0..zone.contours.len() {
+                let points: view Vec<geom.Pt> = zone.contours[j].vertices
+                if points.len() < 3 { fail std.Malformed { at: 0 } }
+                if j > 0 { dst.push(" (window") }
+                dst.push(" (polygon $layer 0")
+                for n in 0..points.len() { dst.push(" ${image_point(points[n],origin,back)?}") }
+                if points[0] != points[points.len()-1] { dst.push(" ${image_point(points[0],origin,back)?}") }
+                dst.push(if j > 0 { "))" } else { ")" })
+            }
+        }
+        dst.push(")")
+    }
+}

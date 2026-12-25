@@ -92,10 +92,10 @@ pcb drc BOARD [--project PRO] [--dru DRU] [--sch ROOT] [--severity-all] [--schem
 pcb fill-zones BOARD [--project PRO] [-o BOARD]
 pcb route BOARD [--project PRO] [--net NAME] [--allow-partial] [-o BOARD]
 pcb import ses BOARD SESSION [-o BOARD]
-pcb export gerbers BOARD [--layers F.Cu,B.Cu,...] [-o DIR]
+pcb export gerbers BOARD [--layers F.Cu,B.Cu,...] [--subtract-soldermask] [-o DIR]
 pcb export drill BOARD [-o DIR]
 pcb export ipc356 BOARD [-o FILE]
-pcb export dsn BOARD [-o FILE]
+pcb export dsn BOARD [--project PRO] [-o FILE]
 pcb export step BOARD [--board-only] [-o FILE]
 pcb export pos BOARD [--format ascii|csv|jlcpcb] [-o FILE]
 pcb export svg BOARD [--theme dark|classic|bw|fab-top|fab-bottom] [--layers L1,L2,...] [-o FILE]
@@ -120,6 +120,7 @@ mcp serve [--output-root DIR]
 - `BOARD` is a `.kicad_pcb`, `ROOT` is the hierarchy's root `.kicad_sch` and `SHEET` is one `.kicad_sch`. `SESSION` is a Specctra `.ses` file.
 - Checks discover same-stem project settings (`.kicad_pro`) and board DRC rules (`.kicad_dru`). Use `--project` and `--dru` to override their paths.
 - Reports go to stdout by default. Exports go beside the input and edits default to new files. Gerbers and drill use directories. Both top-level imports require `-o`.
+- `pcb export gerbers --subtract-soldermask` clears each side's mask openings from that side's silkscreen, even when exporting just the legend. Without the option, the silkscreen remains untrimmed.
 - `sexpr check` checks syntax only. `sexpr stats` reports bytes, node counts and depth. `bench` times the board pipeline.
 
 ## MCP tools
@@ -147,7 +148,7 @@ Use `tools/list` for live schemas. Send JSON objects, using `{}` for no argument
 | `kicad_run_erc` | Check schematic electrical rules. | `severity?` |
 | `kicad_fill_zones` | Refill all copper zones or selected zone UUIDs. | `ids?` |
 | `kicad_autoroute` | Route pending connections with optional net and layer restrictions. | `net?`, `layers?`, `width?`, `clearance?`, `allow_partial?` |
-| `kicad_export_gerbers` | Plot all or selected Gerber layers to a directory. | `output`, `layers?` |
+| `kicad_export_gerbers` | Plot all or selected Gerber layers. Set `subtract_soldermask` to true to trim legends at mask openings. | `output`, `layers?`, `subtract_soldermask?` |
 | `kicad_export_drill` | Write Excellon drill files to a directory. | `output` |
 | `kicad_export_ipc356` | Write an IPC-D-356 test netlist. | `output` |
 | `kicad_export_step` | Export a STEP board assembly. | `output` |

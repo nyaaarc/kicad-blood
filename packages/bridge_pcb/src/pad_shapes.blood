@@ -3,6 +3,10 @@ namespace bridge_pcb
 // An extended pad is a union in pad-local coordinates. Rotate only after
 // the union so the plotter, checker and filler see the same contour.
 fn pad_polygon(p: pcb.Pad) -> Option<zone.ZPolyWithHoles> {
+    pad_outline(p,0)
+}
+
+fn pad_outline(p: pcb.Pad, paste_error: i64) -> Option<zone.ZPolyWithHoles> {
     let decoded: Option<pcb.PadGeometry> = try pcb.pad_geometry(p)
     let .Some(data) = decoded else { return .None }
     let x = p.size.x/2
@@ -28,7 +32,9 @@ fn pad_polygon(p: pcb.Pad) -> Option<zone.ZPolyWithHoles> {
             if closed && (g.fill == "yes" || g.fill == "solid" || (g.fill.is_empty() && width == 0)) {
                 let area = zone.polygon(zr(points,identity()))
                 if area.polys.is_empty() { return .None }
-                if width > 0 { area = zone.offset(area,width/2,.Round) }
+                if width > 1 && paste_error > 0 && g.kind == .Poly {
+                    area = stencil_outline(area,width/2,paste_error)
+                } else if width > 0 { area = zone.offset(area,width/2,.Round) }
                 result = zone.union(result,area)
             } else {
                 if width <= 0 { return .None }
@@ -40,4 +46,29 @@ fn pad_polygon(p: pcb.Pad) -> Option<zone.ZPolyWithHoles> {
     }
     if result.polys.len() != 1 { return .None }
     .Some(result.polys.pop() ?? return .None)
+}
+
+fn stencil_outline(area: zone.ZMultiPoly, radius: i64, error: i64) -> zone.ZMultiPoly {
+    let points: view Vec<zone.ZPt> = area.polys[0].outer.points
+    let n = points.len()
+    let r = radius.to_f64()
+    let sagitta = error.to_f64().min(r)
+    let half = (sagitta*(2.0*r-sagitta)).sqrt().atan2(r-sagitta)
+    let step = std.f64.TAU/(std.f64.PI/half).round().clamp(8.0,4096.0)
+    let ring = zone.ZRing {}
+    for i in 0..n {
+        let a = points[(i+n-1)%n]
+        let b = points[i]
+        let c = points[(i+1)%n]
+        if zone.orientation(a,b,c) <= 0 { return zone.offset(area,radius,.Round) }
+        let start = (a.x-b.x).to_f64().atan2((b.y-a.y).to_f64())
+        let end = (b.x-c.x).to_f64().atan2((c.y-b.y).to_f64())
+        let sweep = (end-start).rem_euclid(std.f64.TAU)
+        let segments = (sweep/step).ceil().to_u64()
+        for j in 0..=segments {
+            let theta = if j == segments { end } else { start + j.to_f64()*step }
+            ring.points.push(zone.pt(b.x+(r*theta.cos()).round().to_i64(),b.y+(r*theta.sin()).round().to_i64()))
+        }
+    }
+    zone.polygon(ring)
 }

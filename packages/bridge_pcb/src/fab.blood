@@ -67,7 +67,7 @@ fn has_copper(p: pcb.Pad) -> bool {
     false
 }
 
-fn flash(mut layer: gerber.FabLayer, b: pcb.Board, f: pcb.Footprint, name: str, p: pcb.Pad, t: pcb.Placement) fails { gerber.Invalid } {
+fn flash(mut layer: gerber.FabLayer, b: pcb.Board, f: pcb.Footprint, name: str, p: pcb.Pad, t: pcb.Placement, max_error: i64) fails { gerber.Invalid } {
     let margin = 0i64
     let ratio = 0.0
     if name.ends_with(".Mask") { margin = p.solder_mask_margin ?? b.setup.pad_to_mask_clearance ?? 0 }
@@ -85,7 +85,8 @@ fn flash(mut layer: gerber.FabLayer, b: pcb.Board, f: pcb.Footprint, name: str, 
         .Rect => .Rectangle,
         .RoundRect => if r > 0 { .RoundRect(r) } else { .Rectangle },
         .Custom | .Trapezoid => {
-            let .Some(poly) = pad_polygon(p) else {
+            let paste_error = if name.ends_with(".Paste") { std.num.max(1i64,max_error) } else { 0i64 }
+            let .Some(poly) = pad_outline(p,paste_error) else {
                 fail gerber.Invalid { reason: "Unsupported or invalid geometry for pad ${p.number}" }
             }
             let area = zone.ZMultiPoly { polys: [move poly] }
@@ -136,7 +137,7 @@ fn tented(extra: Vec<str>, side: str, inherited: bool) -> bool {
     inherited
 }
 
-fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { std.Overflow, gerber.Invalid } {
+fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard, max_error: i64) fails { std.Overflow, gerber.Invalid } {
     let count = names.len()-7
     for f in b.footprints {
         for p in f.pads {
@@ -157,7 +158,7 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { st
                     rotation_deg: t.rotation.round().to_i64()%360, mask: mask_bits })
             }
             for i in 0..names.len() {
-                if on(p.layers,names[i]) && (plated || i >= count) { flash(mut out.layers[i],b,f,names[i],p,t)? }
+                if on(p.layers,names[i]) && (plated || i >= count) { flash(mut out.layers[i],b,f,names[i],p,t,max_error)? }
             }
         }
         for prop in f.properties {
@@ -200,10 +201,14 @@ fn fab_holes(b: pcb.Board, names: Vec<str>, mut out: gerber.FabBoard) fails { st
     }
 }
 pub fn to_fab(b: pcb.Board) -> gerber.FabBoard fails { std.Overflow, gerber.Invalid } {
+    let defaults = GerberPlotOptions {}
+    to_fab_with_error(b,defaults.max_error)?
+}
+fn to_fab_with_error(b: pcb.Board, max_error: i64) -> gerber.FabBoard fails { std.Overflow, gerber.Invalid } {
     let names = layer_names(b)
     let out = gerber.FabBoard { name: title(b) }
     for i in 0..names.len() { out.layers.push(gerber.FabLayer { function: function(names[i],i) }) }
-    fab_holes(b,names,mut out)?
+    fab_holes(b,names,mut out,max_error)?
     for s in b.segments {
         let i = index(names,s.layer)
         if i < names.len() { out.layers[i].tracks.push(gerber.FabTrack { start: gp(s.start), end: gp(s.end), width: s.width }) }
@@ -237,8 +242,10 @@ fn fab_zones(mut out: gerber.FabBoard, names: Vec<str>, zones: Vec<pcb.Zone>) {
     }
 }
 pub struct Plot { layer: str, name: str, text: str, stats: gerber.GerberStats }
+@derive(Copy)
+pub struct GerberPlotOptions { subtract_soldermask: bool = false, max_error: i64 = 5000 }
 
-fn plots(b: pcb.Board, fab: gerber.FabBoard, layers: Vec<str>) -> Vec<Plot> fails { gerber.Invalid } {
+fn plots(b: pcb.Board, fab: gerber.FabBoard, layers: Vec<str>, subtract_soldermask: bool) -> Vec<Plot> fails { gerber.Invalid } {
     let names = layer_names(b)
     let out: Vec<Plot> = []
     let date = if b.title_block.date.len() == 10 { b.title_block.date.clone() } else { "1970-01-01" }
@@ -246,14 +253,20 @@ fn plots(b: pcb.Board, fab: gerber.FabBoard, layers: Vec<str>) -> Vec<Plot> fail
     for name in layers { if !names.contains(name) { fail gerber.Invalid { reason: "Unknown plot layer $name" } } }
     for i in 0..names.len() {
         if !layers.is_empty() && !layers.contains(names[i]) { continue }
-        let file = gerber.generate_gerber(fab.layers[i],opts)?
+        let file = if subtract_soldermask && names[i].ends_with(".SilkS") {
+            let mask = index(names,if names[i] == "F.SilkS" { "F.Mask" } else { "B.Mask" })
+            gerber.generate_masked_legend(fab.layers[i],fab.layers[mask],opts)?
+        } else { gerber.generate_gerber(fab.layers[i],opts)? }
         out.push(Plot { layer: names[i].clone(), name: "${fab.name}-${names[i]}.gbr", text: move file.text, stats: file.stats })
     }
     move out
 }
 /// An empty layer list plots the complete copper stack, mask, paste, legend and profile.
 pub fn export_gerbers(b: pcb.Board, layers: Vec<str>) -> Vec<Plot> fails { std.Overflow, gerber.Invalid } {
-    plots(b,to_fab(b)?,layers)?
+    export_gerbers_with_options(b,layers,GerberPlotOptions {})?
+}
+pub fn export_gerbers_with_options(b: pcb.Board, layers: Vec<str>, opts: GerberPlotOptions) -> Vec<Plot> fails { std.Overflow, gerber.Invalid } {
+    plots(b,to_fab_with_error(b,opts.max_error)?,layers,opts.subtract_soldermask)?
 }
 pub fn export_drill(b: pcb.Board) -> Vec<gerber.DrillFile> fails { std.Overflow, gerber.Invalid } {
     gerber.generate_excellon(to_fab(b)?,.Mm,.Separate)?
@@ -287,9 +300,12 @@ pub fn export_ipc356(b: pcb.Board) -> str fails { std.Overflow, gerber.Invalid }
     ipc_text(to_fab(b)?)?
 }
 pub fn fab_files(b: pcb.Board, items: Vec<bom.BomItem>) -> Vec<bom.FabFile> fails { std.Overflow, gerber.Invalid } {
-    let fab = to_fab(b)?
+    fab_files_with_options(b,items,GerberPlotOptions {})?
+}
+pub fn fab_files_with_options(b: pcb.Board, items: Vec<bom.BomItem>, opts: GerberPlotOptions) -> Vec<bom.FabFile> fails { std.Overflow, gerber.Invalid } {
+    let fab = to_fab_with_error(b,opts.max_error)?
     let files: Vec<bom.FabFile> = []
-    for file in plots(b,fab,[])? { files.push(bom.FabFile.from_text(file.name,file.text)) }
+    for file in plots(b,fab,[],opts.subtract_soldermask)? { files.push(bom.FabFile.from_text(file.name,file.text)) }
     for file in gerber.generate_excellon(fab,.Mm,.Separate)? { files.push(bom.FabFile.from_text(file.name,file.text)) }
     files.push(bom.FabFile.from_text("netlist.d356",ipc_text(fab)?))
     // All ZIP members use the board origin. Only standalone placement

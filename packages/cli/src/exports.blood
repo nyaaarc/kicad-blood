@@ -78,12 +78,21 @@ fn plot(s: Live, dir: str, name: str, text: str) needs { std.sys.Fs } fails { Pr
     std.sys.Fs.write_atomic(path,text)?
 }
 
+fn gerber_options(a: Args, s: Live) -> bridge_pcb.GerberPlotOptions needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let opts = bridge_pcb.GerberPlotOptions { subtract_soldermask: a.subtract_soldermask }
+    if s.project is .Some(pro) { opts.max_error = pro.board.design_settings.rules.max_error ?? opts.max_error }
+    else if settings(a)? is .Some(pro) { opts.max_error = pro.board.design_settings.rules.max_error ?? opts.max_error }
+    opts
+}
+
 fn export_board(b: pcb.Board, a: Args, s: Live) needs { std.sys.Fs }
-    fails { Problem, std.sys.IoError, std.Malformed, std.Overflow, sexpr.SyntaxError, sch.ResolveError, svg.InvalidSize, gerber.Invalid } {
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, sexpr.SyntaxError, sch.ResolveError, svg.InvalidSize, gerber.Invalid } {
     let path = a.output
     match a.action {
         "pcb export gerbers" => {
-            let plots = bridge_pcb.export_gerbers(fabrication_board(b,a.input),a.layers)?
+            let opts = gerber_options(a,s)?
+            let plots = bridge_pcb.export_gerbers_with_options(fabrication_board(b,a.input),a.layers,opts)?
             std.sys.Fs.make_dir_all(path)?
             for file in plots { plot(s,path,file.name,file.text)? }
         },
@@ -93,7 +102,6 @@ fn export_board(b: pcb.Board, a: Args, s: Live) needs { std.sys.Fs }
             for file in files { plot(s,path,file.name,file.text)? }
         },
         "pcb export ipc356" => std.sys.Fs.write_atomic(path,bridge_pcb.export_ipc356(b)?)?,
-        "pcb export dsn" => std.sys.Fs.write_atomic(path,bridge_pcb.export_dsn(b)?)?,
         "pcb export step" => {
             let model = bridge_pcb.export_step(b,step_options(b,a.board_only)) ?? fail Problem { message: "Invalid STEP outline, dimension or rotation" }
             std.sys.Fs.write_atomic(path,model)?
@@ -118,7 +126,8 @@ fn export_board(b: pcb.Board, a: Args, s: Live) needs { std.sys.Fs }
         },
         "pcb export fab-zip" => {
             let items = if a.schematic.is_empty() { board_bom(b) } else { bridge_sch.to_bom_items(sch.load_project(a.schematic)?)? }
-            let zip = bridge_pcb.export_fab_zip(fabrication_board(b,a.input),items) ?? fail Problem { message: "Could not generate fabrication archive" }
+            let files = bridge_pcb.fab_files_with_options(fabrication_board(b,a.input),items,gerber_options(a,s)?)?
+            let zip = bom.fab_zip(files) ?? fail Problem { message: "Could not generate fabrication archive" }
             std.sys.Fs.write_atomic(path,zip)?
         },
         _ => fail Problem { message: "Unknown board export" },

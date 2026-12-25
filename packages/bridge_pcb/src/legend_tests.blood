@@ -1,0 +1,24 @@
+namespace bridge_pcb
+
+test "silkscreen subtraction follows mask margin and per-side via tenting even without mask exports" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb
+        (setup (tenting front))
+        (footprint "Demo" (layer "F.Cu")
+            (pad "1" smd rect (at 1 2) (size 2 1) (layers "F.Cu" "F.Mask") (solder_mask_margin -0.1))
+            (pad "2" smd rect (at 2 3) (size 0.1 0.1) (layers "F.Cu" "F.Mask") (solder_mask_margin -0.1)))
+        (via (at 3 5) (size 0.6) (drill 0.3))
+        (via (at 4 5) (size 0.5) (drill 0.3) (tenting (front no) (back yes)))
+        (gr_line (start 0 2) (end 6 2) (width 0.1) (layer "F.SilkS")))"#)?
+    let opts = GerberPlotOptions { subtract_soldermask: true }
+    let masked = export_gerbers_with_options(b,["F.SilkS","B.SilkS"],opts)?
+    assert masked.len() == 2
+    let front = masked[0].text
+    let back = masked[1].text
+    assert front.contains("R,1.800X0.800*%")
+    assert front.contains("X1000000Y-2000000D03*") && front.contains("X4000000Y-5000000D03*")
+    assert !front.contains("X3000000Y-5000000D03*") && masked[0].stats.flashes == 2
+    assert back.contains("X3000000Y-5000000D03*") && masked[1].stats.flashes == 1
+    let plain = export_gerbers(b,["F.Mask","F.SilkS"])?
+    assert !plain[1].text.contains("%LPC*%") && plain[1].stats.flashes == 0
+    assert plain[0].text == export_gerbers_with_options(b,["F.Mask"],opts)?[0].text
+}

@@ -139,11 +139,7 @@ priv fn feature(f: FileFunction, copper: str) -> str {
     }
 }
 
-/// Emit apertures in order of first use. Plot pours before traces and pads,
-/// then apply ordered artwork, restoring dark polarity after clear artwork.
-pub fn generate_gerber(layer: FabLayer, opts: GerberOptions) -> GerberFile fails { Invalid } {
-    let text = header(layer.function, opts)?
-    let plot = Plot { table: Apertures { ids: Map.new() } }
+priv fn draw_layer(mut plot: Plot, layer: FabLayer, opts: GerberOptions) fails { Invalid } {
     let conductor = feature(layer.function, "Conductor")
     for z in layer.zones { draw_region(mut plot, z, conductor, opts)? }
     for t in layer.tracks { line(mut plot, t, conductor, opts)? }
@@ -172,9 +168,32 @@ pub fn generate_gerber(layer: FabLayer, opts: GerberOptions) -> GerberFile fails
         }
         if g.clear { plot.body.push("%LPD*%\n") }
     }
+}
+
+priv fn finish_plot(mut plot: Plot, function: FileFunction, opts: GerberOptions) -> GerberFile fails { Invalid } {
+    let text = header(function, opts)?
     plot.stats.apertures = plot.table.ids.len()
     text.push(plot.table.definitions)
     text.push(plot.body)
     text.push("M02*\n")
     GerberFile { text, stats: plot.stats }
+}
+
+pub fn generate_gerber(layer: FabLayer, opts: GerberOptions) -> GerberFile fails { Invalid } {
+    let plot = Plot { table: Apertures { ids: Map.new() } }
+    draw_layer(mut plot,layer,opts)?
+    finish_plot(mut plot,layer.function,opts)?
+}
+
+pub fn generate_masked_legend(legend: FabLayer, mask: FabLayer, opts: GerberOptions) -> GerberFile fails { Invalid } {
+    require((legend.function is .Legend(.Top) && mask.function is .Soldermask(.Top)) ||
+            (legend.function is .Legend(.Bot) && mask.function is .Soldermask(.Bot)), "expected matching legend and mask sides")?
+    for g in mask.graphics { require(!g.clear, "cannot subtract a mask with clear artwork")? }
+    let plot = Plot { table: Apertures { ids: Map.new() } }
+    draw_layer(mut plot,legend,opts)?
+    plot.body.push("%LPC*%\n")
+    plot.selected = 0
+    draw_layer(mut plot,mask,opts)?
+    plot.body.push("%LPD*%\n")
+    finish_plot(mut plot,legend.function,opts)?
 }

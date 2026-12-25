@@ -7,13 +7,76 @@ fn arc_path(a: pcb.Arc) -> Vec<geom.Pt> {
     move v
 }
 pub fn export_dsn(b: pcb.Board) -> str fails { std.Overflow, std.Malformed } {
+    export_dsn_with_project(b,.None)?
+}
+
+fn dsn_zones(mut dst: Vec<importers.DsnRegion>, b: pcb.Board, zones: Vec<pcb.Zone>, names: Vec<str>) {
+    for z in zones {
+        let net = net_name(b,z.net)
+        let kind = if z.keepout is .Some(k) {
+            let tracks = k.tracks == "not_allowed"
+            let vias = k.vias == "not_allowed"
+            if tracks && !vias { importers.DsnKind.WireKeepout }
+            else if vias && !tracks { importers.DsnKind.ViaKeepout }
+            else { importers.DsnKind.Keepout }
+        } else if net.is_empty() { importers.DsnKind.Keepout } else { importers.DsnKind.Plane }
+        for layer in names {
+            if !on(z.layers,layer) { continue }
+            let area = importers.DsnRegion { kind, net: net.clone(), layer: layer.clone() }
+            for p in z.polygons {
+                area.contours.push(geom.Poly { vertices: contour(p.points) })
+            }
+            dst.push(move area)
+        }
+    }
+}
+
+fn dsn_rules(c: kicad_pro.NetClass) -> importers.RoutingRules {
+    let defaults = importers.RoutingRules {}
+    importers.RoutingRules { width: c.track_width ?? defaults.width, clearance: c.clearance ?? defaults.clearance,
+        via_diameter: c.via_diameter ?? defaults.via_diameter, via_drill: c.via_drill ?? defaults.via_drill }
+}
+
+fn dsn_classes(mut out: importers.ImportedBoard, project: kicad_pro.Project) fails { std.Malformed } {
+    let keys = Map.new<str,u64>()
+    for net in out.nets {
+        let cls = project.resolve(net).netclass
+        let rules = dsn_rules(cls)
+        let name = if cls.name == "Default" { "kicad_default" } else { cls.name.clone() }
+        let i = keys.get(name) ?? out.classes.len()
+        if i == out.classes.len() {
+            keys.insert(name.clone(),i)
+            out.classes.push(importers.DsnClass { name: move name, rules })
+        } else {
+            let prior = out.classes[i].rules
+            if prior.width != rules.width || prior.clearance != rules.clearance ||
+                prior.via_drill != rules.via_drill || prior.via_diameter != rules.via_diameter {
+                fail std.Malformed { at: 0 }
+            }
+        }
+        out.classes[i].nets.push(net.clone())
+    }
+}
+
+pub fn export_dsn_with_project(b: pcb.Board, project: Option<kicad_pro.Project>) -> str fails { std.Overflow, std.Malformed } {
     let out = importers.ImportedBoard {}
+    let names = stack(b)
     for layer in b.layers {
         if layer.name.ends_with(".Cu") {
-            out.layers.push(importers.Layer { id: layer.id, name: layer.name.clone(), copper: layer.name.clone() })
+            out.layers.push(importers.Layer { id: layer.id, name: layer.name.clone(), copper: layer.name.clone(),
+                power: layer.kind == .Power })
         }
     }
     for n in b.nets { if n.id > 0 && !n.name.is_empty() { out.nets.push(n.name.clone()) } }
+    let rules = importers.RoutingRules {}
+    let hole_clearance = 0i64
+    if project is .Some(p) {
+        let default_class = p.resolve("")
+        rules = dsn_rules(default_class.netclass)
+        hole_clearance = default_class.rules.min_hole_clearance ?? 0
+        dsn_classes(mut out,p)?
+    }
+    dsn_zones(mut out.regions,b,b.zones,names)
     for edge in pcb.outline_edges(b)? {
         let v: Vec<geom.Pt> = []
         edge_points(mut v,edge)
@@ -23,8 +86,19 @@ pub fn export_dsn(b: pcb.Board) -> str fails { std.Overflow, std.Malformed } {
     for f in b.footprints {
         let c = importers.Component { reference: field(f,"Reference"), package_name: f.library_link.clone(),
             at: f.at, value: field(f,"Value"), back: f.layer == "B.Cu" }
+        dsn_zones(mut c.keepouts,b,f.zones,names)
         for p in f.pads {
-            let t = land(pcb.pad_world(f,p)?,p)
+            let center = pcb.pad_world(f,p)?
+            if p.kind == .NpThruHole {
+                let .Some(path) = slot(center,p) else { fail std.Malformed { at: 0 } }
+                let diameter = drill(p).checked_add(hole_clearance.checked_mul(2)?)?
+                for layer in names {
+                    c.keepouts.push(importers.DsnRegion { kind: .Keepout, layer: layer.clone(),
+                        hole: .Some(path), diameter })
+                }
+                if p.drill is .Some(d) && d.size == p.size && d.offset == pcb.ORIGIN { continue }
+            }
+            let t = land(center,p)
             c.pads.push(importers.Pad { number: p.number.clone(), at: t.at, size: p.size,
                 layer: if on(p.layers,"F.Cu") { "F.Cu" } else { "B.Cu" },
                 shape: match p.shape { .Circle => "circle", .Oval => "oval", _ => "rect" },
@@ -47,7 +121,7 @@ pub fn export_dsn(b: pcb.Board) -> str fails { std.Overflow, std.Malformed } {
         if v.kind != .Through { fail std.Malformed { at: 0 } }
         out.vias.push(importers.Via { at: v.at, diameter: v.size, drill: v.drill, net: net_name(b,v.net) })
     }
-    importers.export_dsn(out,title(b),importers.RoutingRules {})?
+    importers.export_dsn(out,title(b),rules)?
 }
 
 // The DSN writer protects existing routes. Validate the entire response

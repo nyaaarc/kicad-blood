@@ -69,39 +69,58 @@ fn boundaries(mut out: str, edges: Vec<geom.Seg>) fails { std.Overflow } {
     }
 }
 
-/// Design units are decimal micrometres with 1 nm resolution. Each instance
-/// gets its own image because the neutral model stores transformed pad centres.
-pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails { std.Overflow, std.Malformed } {
-    if rules.width <= 0 || rules.clearance < 0 || rules.via_drill <= 0 || rules.via_diameter <= rules.via_drill {
+fn routing_stack(r: RoutingRules, last: u64) -> str fails { std.Overflow, std.Malformed } {
+    if r.width <= 0 || r.clearance < 0 || r.via_drill <= 0 || r.via_diameter <= r.via_drill {
         fail std.Malformed { at: 0 }
     }
+    via_id(r.via_diameter,r.via_drill,last)?
+}
+
+fn write_class(mut out: str, name: str, nets: Vec<str>, r: RoutingRules, last: u64) fails { std.Overflow, std.Malformed } {
+    out.push("\n    (class ${quote(name)}")
+    for net in nets { out.push(" ${quote(net)}") }
+    let via = routing_stack(r,last)?
+    out.push(" (circuit (use_via ${quote(via)})) (rule (width ${um(r.width)?}) (clearance ${um(r.clearance)?})))")
+}
+
+pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails { std.Overflow, std.Malformed } {
     let layers = copper_layers(b)
     let last = layers.len() - 1
-    let default_via = via_id(rules.via_diameter, rules.via_drill, last)?
     let stacks = Map.new<str, i64>()
-    stacks.insert(default_via.clone(), rules.via_diameter)
+    stacks.insert(routing_stack(rules,last)?, rules.via_diameter)
+    for group in b.classes {
+        stacks.insert(routing_stack(group.rules,last)?,group.rules.via_diameter)
+    }
     for v in b.vias {
         if v.drill <= 0 || v.diameter <= v.drill || v.from_layer != "F.Cu" || v.to_layer != "B.Cu" { fail std.Malformed { at: 0 } }
         stacks.insert(via_id(v.diameter, v.drill, last)?, v.diameter)
     }
     let out = "(pcb ${quote(name)}\n  (parser (space_in_quoted_tokens on))\n  (resolution um 1000) (unit um)\n  (structure"
-    for layer in layers { out.push("\n    (layer ${quote(layer)} (type signal))") }
+    for layer in layers {
+        let kind = for l in b.layers { if l.copper == layer && l.power { break "power" } } else { "signal" }
+        out.push("\n    (layer ${quote(layer)} (type $kind))")
+    }
     boundaries(mut out, b.outline)?
+    dsn_regions(mut out,b.regions,layers,geom.Pt { x: 0, y: 0 },false)?
     out.push("\n    (via")
     for key in stacks.keys_view() { out.push(" ${quote(key)}") }
-    out.push(")\n    (rule (width ${um(rules.width)?}) (clearance ${um(rules.clearance)?})))")
+    let smd_gap = mm(rules.clearance.checked_mul(250)?)
+    out.push(")\n    (rule (width ${um(rules.width)?}) (clearance ${um(rules.clearance)?}) (clearance $smd_gap (type smd_smd))))")
     out.push("\n  (placement")
     let library = "\n  (library"
     let pads = ""
     let pin_ids = Vec.new<str>()
+    let images = Map.new<str,u64>()
+    let places = Vec.new<str>()
+    let pad_ids = Map.new<str,str>()
     for i in 0..b.components.len() {
         let c = b.components[i]
         let reserved = Set.new<str>()
         for p in c.pads { let _ = reserved.insert(p.number.clone()) }
         let next_suffix = Map.new<str, u64>()
         let side = if c.back { "back" } else { "front" }
-        out.push("\n    (component img$i (place ${quote(c.reference)} ${router_xy(c.at)?} $side 0))")
-        library.push("\n    (image img$i")
+        let image = ""
+        dsn_regions(mut image,c.keepouts,layers,c.at,c.back)?
         for j in 0..c.pads.len() {
             let p = c.pads[j]
             let suffix = next_suffix.get(p.number) ?? 0
@@ -115,24 +134,32 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
                 }
             }
             next_suffix.insert(p.number.clone(), suffix + 1)
-            let r = relative(p.at, c.at)?
             // A router mirrors the image and its layer stack on back placement.
             let angle = if c.back { flip(p.angle)? } else { p.angle }
-            if c.back { r.x = flip(r.x)? }
-            let id = "pad${i}_$j"
-            library.push(" (pin $id")
-            if angle != 0 { library.push(" (rotate $angle)") }
-            library.push(" ${quote(number)} ${router_xy(r)?})")
-            pin_ids.push(move number)
-            pads.push("\n    (padstack $id")
+            let shape = ""
             for k in 0..layers.len() {
                 let target = if c.back { last - k } else { k }
-                if p.drill > 0 || layers[target] == p.layer { pads.push(" ${pad_shape(p, layers[k])?}") }
+                if p.drill > 0 || layers[target] == p.layer { shape.push(" ${pad_shape(p, layers[k])?}") }
             }
-            pads.push(" (attach off))")
+            let id = pad_ids.lookup(shape) ?? "pad${i}_$j"
+            if !pad_ids.contains(shape) {
+                pads.push("\n    (padstack $id$shape (attach off))")
+                pad_ids.insert(move shape,id.clone())
+            }
+            image.push(" (pin $id")
+            if angle != 0 { image.push(" (rotate $angle)") }
+            image.push(" ${quote(number)} ${image_point(p.at,c.at,c.back)?})")
+            pin_ids.push(move number)
         }
-        library.push(")")
+        let instance = images.lookup(image) ?? places.len()
+        if instance == places.len() {
+            library.push("\n    (image img$instance$image)")
+            images.insert(move image,instance)
+            places.push("")
+        }
+        places[instance].push(" (place ${quote(c.reference)} ${router_xy(c.at)?} $side 0)")
     }
+    for i in 0..places.len() { out.push("\n    (component img$i${places[i]})") }
     out.push(")")
     out.push(library)
     out.push(pads)
@@ -156,10 +183,11 @@ pub fn export_dsn(b: ImportedBoard, name: str, rules: RoutingRules) -> str fails
         }
         out.push("))")
     }
-    if !b.nets.is_empty() {
-        out.push("\n    (class default")
-        for net in b.nets { out.push(" ${quote(net)}") }
-        out.push(" (circuit (use_via ${quote(default_via)})) (rule (width ${um(rules.width)?}) (clearance ${um(rules.clearance)?})))")
+    if b.classes.is_empty() && !b.nets.is_empty() {
+        write_class(mut out,"kicad_default",b.nets,rules,last)?
+    }
+    for group in b.classes {
+        write_class(mut out,group.name,group.nets,group.rules,last)?
     }
     out.push(")\n  (wiring")
     for t in b.tracks {

@@ -4,6 +4,24 @@ priv fn pt(x: i64, y: i64) -> Point { Point { x, y } }
 priv fn top() -> FileFunction { .Copper { number: 1, side: .Top } }
 priv fn options() -> GerberOptions { GerberOptions { created: "2026-01-01T00:00:00Z" } }
 
+test "mask clears are emitted after the legend and reuse its aperture table" {
+    let track = FabTrack { start: pt(0,0), end: pt(1000000,0), width: 200000 }
+    let legend = FabLayer { function: .Legend(.Top), tracks: [track] }
+    let mask = FabLayer { function: .Soldermask(.Top), vias: [FabVia { at: pt(100000,0), diameter: 200000 }],
+        graphics: [FabGraphic { shape: .Line(track) }] }
+    let file = generate_masked_legend(legend,mask,options())?
+    assert validate_gerber(file.text)? == file.stats
+    assert file.stats.apertures == 1 && file.stats.strokes == 2 && file.stats.flashes == 1
+    assert file.text.contains("%TF.FileFunction,Legend,Top*%\n%TF.FilePolarity,Positive*%")
+    assert file.text.contains("X1000000Y0D01*\n%LPC*%\nD10*\nX100000Y0D03*")
+    assert file.text.ends_with("X1000000Y0D01*\n%LPD*%\nM02*\n")
+    mask.graphics[0].clear = true
+    assert (try generate_masked_legend(legend,mask,options())).is_err()
+    mask.graphics[0].clear = false
+    mask.function = .Soldermask(.Bot)
+    assert (try generate_masked_legend(legend,mask,options())).is_err()
+}
+
 test "macro flashes and X2 deduplication" {
     let pad = FabPad { at: pt(1200000, 50), shape: .RoundRect(100000),
                        width: 1400000, height: 800000, rotation_mdeg: 22500 }

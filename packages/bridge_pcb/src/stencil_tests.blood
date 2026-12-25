@@ -1,0 +1,30 @@
+namespace bridge_pcb
+
+test "custom paste polygon plots inscribed round joins with the project arc tolerance" {
+    let b = pcb.parse_pcb(r#"(kicad_pcb
+        (footprint "Stencil" (layer "F.Cu") (at 10 20)
+            (pad "" smd custom (at 0 0) (size 0.3 0.3) (layers "F.Paste")
+                (options (clearance outline) (anchor circle))
+                (primitives (gr_poly (pts
+                    (xy -0.497915 -0.397045) (xy -0.397045 -0.497915)
+                    (xy 0.497915 -0.497915) (xy 0.497915 0.497915) (xy -0.497915 0.497915))
+                    (width 0.243524) (fill yes))))))"#)?
+    let fab = to_fab(b)?
+    let pad = fab.layers[4].pads[0]
+    assert pad.at.x == 10000000 && pad.at.y == 20000000
+    let .Custom(points) = pad.shape else { assert false; return }
+    assert points.len() == 18
+    let twice_area = 0i64
+    for i in 0..points.len() {
+        let a = points[i]
+        let c = points[(i+1)%points.len()]
+        twice_area += a.x*c.y-a.y*c.x
+    }
+    assert twice_area == 3017729174777
+    let finer = to_fab_with_error(b,2000)?
+    let .Custom(detail) = finer.layers[4].pads[0].shape else { assert false; return }
+    assert detail.len() > points.len()
+    let coarser = to_fab_with_error(b,25000)?
+    let .Custom(coarse) = coarser.layers[4].pads[0].shape else { assert false; return }
+    assert coarse.len() == 13
+}

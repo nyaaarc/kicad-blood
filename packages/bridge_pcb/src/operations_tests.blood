@@ -144,7 +144,9 @@ test "bridge zone refill preserves drilled clearance and connectivity" {
 test "bridge DSN and SES use world coordinates and transactional updates" {
     let b = fixture()?
     let dsn = sexpr.parse(export_dsn(b)?)?
-    assert dsn.has_head(0,"pcb") && dsn.find_all(0,"pin").len() == 2
+    assert dsn.has_head(0,"pcb") && dsn.find_all(0,"pin").len() == 1
+    assert dsn.find_all(0,"place").len() == 2
+    assert dsn.lossless().contains("(pins U2000000-1 U8000000-1)")
     let bad: Option<u64> = try apply_ses(mut b,"(session d (routes (resolution um 1) (network_out (net DATA (wire (path F.Cu 200 2000 -4000 8000 -4000))) (net missing (wire (path B.Cu 200 1 2 3 4))))))")
     assert bad.is_none() && b.segments.is_empty()
     let count = apply_ses(mut b,"(session d (routes (resolution um 1) (network_out (net DATA (wire (path F.Cu 200 2000 -4000 8000 -4000)) (via Via[0-1]_600:300_um 8000 -4000)))))")?
