@@ -21,6 +21,52 @@ test "bridge MST and audited PathFinder route close a real airwire" {
     assert compute_ratsnest(b)?.wires.is_empty()
     assert run_drc(b,.None,.None)?.summary.unconnected == 0
 }
+test "routing replay keeps connected off-grid copper and routes only newly disconnected pads" {
+    for offset in [0i64,1i64] {
+        let b = fixture()?
+        b.footprints[0].at.x += offset
+        let .Some(first) = autoroute_board(mut b,router.Rules {})? else { assert false; return }
+        assert first.audit.clean() && first.routes.len() == 1 && !b.segments.is_empty()
+        assert compute_ratsnest(b)?.wires.is_empty()
+        let saved = pcb.write_pcb(b)?
+        let .Some(again) = autoroute_board(mut b,router.Rules {})? else { assert false; return }
+        assert again.audit.clean() && again.routes.is_empty() && pcb.write_pcb(b)? == saved
+        let branch = b.footprints[1].clone()
+        branch.at.y += 2000000
+        b.footprints.push(move branch)
+        assert compute_ratsnest(b)?.wires.len() == 1
+        let .Some(extended) = autoroute_board_filtered(mut b,router.Rules {},.None,.Some(7),false)? else { assert false; return }
+        assert extended.audit.clean() && extended.routes.len() == 1
+        assert compute_ratsnest(b)?.wires.is_empty()
+    }
+}
+
+test "routing replay preserves off-grid connectivity through a saved via" {
+    let b = fixture()?
+    b.footprints[0].at.x += 1
+    b.footprints[1].pads[0].layers = ["B.Cu"]
+    let .Some(first) = autoroute_board(mut b,router.Rules {})? else { assert false; return }
+    assert first.audit.clean() && !b.vias.is_empty() && compute_ratsnest(b)?.wires.is_empty()
+    let reopened = pcb.parse_pcb(pcb.write_pcb(b)?)?
+    let saved = pcb.write_pcb(reopened)?
+    let .Some(again) = autoroute_board(mut reopened,router.Rules {})? else { assert false; return }
+    assert again.audit.clean() && again.routes.is_empty() && pcb.write_pcb(reopened)? == saved
+}
+
+test "routing replay keeps an off-grid route attached to a filled island" {
+    let b = fixture()?
+    b.footprints[0].at.x += 1
+    let middle = pt(5000000,4000000)
+    for f in b.footprints {
+        b.segments.push(pcb.Segment { start: f.at, end: middle, width: 150000, net: 7, layer: "F.Cu" })
+    }
+    b.zones.push(pcb.Zone { layers: ["F.Cu"], net: 7, filled_polygons: [pcb.Polygon { layer: "F.Cu",
+        points: pcb.Points { vertices: corners(identity(),pt(4500000,3500000),pt(5500000,4500000)) } }] })
+    assert compute_ratsnest(b)?.wires.is_empty()
+    let .Some(result) = autoroute_board(mut b,router.Rules {})? else { assert false; return }
+    assert result.audit.clean() && result.routes.is_empty() && b.segments.len() == 2
+}
+
 test "same-net branches share a drill or respect drill spacing after optimization" {
     let project = kicad_pro.parse(r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}}}"#)?
     for offset in [0i64,500000i64] {
@@ -153,6 +199,27 @@ test "bridge DSN and SES use world coordinates and transactional updates" {
     assert count == 2 && b.segments[0].net == 7 && b.vias[0].drill == 300000
     assert b.segments[0].end == pt(8000000,4000000)
 }
+test "SES replay preserves existing copper and counts only new geometry" {
+    let b = fixture()?
+    let session = "(session d (routes (resolution um 1) (network_out (net DATA (wire (path F.Cu 200 2000 -4000 8000 -4000 2000 -4000)) (via Via[0-1]_600:300_um 8000 -4000) (via Via[0-1]_600:300_um 8000 -4000)))))"
+    assert apply_ses(mut b,session)? == 2
+    assert b.segments.len() == 1 && b.vias.len() == 1
+    b.segments[0].locked = true
+    b.vias[0].uuid = "original"
+    let saved = pcb.write_pcb(b)?
+    assert apply_ses(mut b,session)? == 0 && pcb.write_pcb(b)? == saved
+    let reopened = pcb.parse_pcb(saved)?
+    assert apply_ses(mut reopened,session)? == 0
+    let invalid = "(session d (routes (resolution um 1) (network_out (net DATA (wire (path B.Cu 200 2000 -4000 8000 -4000)) (via Via[0-1]_600:600_um 8000 -4000)))))"
+    let rejected: Option<u64> = try apply_ses(mut b,invalid)
+    assert rejected.is_none() && pcb.write_pcb(b)? == saved
+    let more = "(session d (routes (resolution um 1) (network_out (net DATA (wire (path F.Cu 200 8000 -4000 2000 -4000)) (wire (path B.Cu 200 2000 -4000 8000 -4000)) (wire (path F.Cu 250 2000 -4000 8000 -4000)) (via Via[0-1]_600:250_um 8000 -4000)) (net GND (wire (path F.Cu 200 2000 -4000 8000 -4000))))))"
+    assert apply_ses(mut b,more)? == 4
+    assert b.segments.len() == 4 && b.vias.len() == 2
+    assert b.segments[0].locked && b.vias[0].uuid == "original"
+    assert apply_ses(mut b,more)? == 0
+}
+
 test "bridge custom rules project netclasses arcs rotated pads and slots" {
     let b = fixture()?
     b.footprints[0].rotation = 90.0

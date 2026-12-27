@@ -400,6 +400,39 @@ fn on_grid_aligned(a: router.Point, b: router.Point, ox: i64, oy: i64, pitch: i6
     dx == 0 || dy == 0 || dx == dy
 }
 
+@derive(Copy, Eq, Hash)
+struct TerminalPosition { net: u64, layer: u64, x: i64, y: i64 }
+
+fn preserve_copper_islands(b: pcb.Board, layers: u64, mut connections: Vec<router.Net>) fails { std.Overflow } {
+    let board = copper_board(b)?
+    let roots = drc.components(board)
+    let terminals = Map.new<TerminalPosition,u64>()
+    for i in 0..board.items.len() {
+        let item: view drc.Item = board.items[i]
+        let fill_anchor = item.kind == .Track && !b.zones.is_empty()
+        if roots[i] == 0 || (!fill_anchor && item.kind != .Pad && item.kind != .Via) { continue }
+        let net = item.net.to_u64()
+        let at = item.center ?? item.shape.anchor()
+        for layer in 0..layers {
+            if (item.layers & bit(layer)) == 0 { continue }
+            terminals.insert(TerminalPosition { net, layer, x: at.x, y: at.y },roots[i])
+            if fill_anchor {
+                let end = match item.shape { .Line(s) => s.b, .Bend(a) => a.end, _ => at }
+                terminals.insert(TerminalPosition { net, layer, x: end.x, y: end.y },roots[i])
+            }
+        }
+    }
+    for n in mut connections {
+        if n.copper.is_empty() { continue }
+        let islands = Map.new<u64,u64>()
+        for p in n.pads {
+            let key = TerminalPosition { net: n.id, layer: p.at.layer, x: p.at.x, y: p.at.y }
+            if terminals.lookup(key) is .Some(root) { islands.insert(p.island,root) }
+        }
+        for p in mut n.pads { p.island = islands.lookup(p.island) ?? (board.items.len() + p.island) }
+    }
+}
+
 fn snap_coord(v: i64, origin: i64, max_v: i64, pitch: i64) -> i64 {
     let steps = ((v - origin + pitch / 2) / pitch)
     let clamped = std.num.clamp(steps, 0, (max_v - origin) / pitch)
@@ -460,6 +493,7 @@ pub fn autoroute_board_filtered(mut b: pcb.Board, rules: router.Rules, project: 
         while ((bw / pitch + 1) * (bh / pitch + 1)) > 500000 { pitch += 50000 }
         cols = (bw / pitch + 1).to_u64()
         rows = (bh / pitch + 1).to_u64()
+        if !b.segments.is_empty() || !b.arcs.is_empty() { preserve_copper_islands(b,names.len(),mut connections)? }
     }
     // Map snapped terminal coordinates back to exact off-grid pad centers for escape stubs.
     let escapes = Map.new<str, geom.Pt>()

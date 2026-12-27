@@ -301,6 +301,32 @@ pub fn export_dsn_with_project(b: pcb.Board, project: Option<kicad_pro.Project>)
     importers.export_dsn(out,title(b),rules)?
 }
 
+@derive(Copy, Eq, Hash)
+struct SesTrack {
+    net: i64, layer: u64, width: i64
+    ax: i64, ay: i64, bx: i64, by: i64
+}
+
+fn ses_track(s: pcb.Segment, names: Vec<str>) -> SesTrack {
+    let reverse = s.start.x > s.end.x || (s.start.x == s.end.x && s.start.y > s.end.y)
+    let a = if reverse { s.end } else { s.start }
+    let b = if reverse { s.start } else { s.end }
+    SesTrack { net: s.net, layer: index(names,s.layer), width: s.width, ax: a.x, ay: a.y, bx: b.x, by: b.y }
+}
+
+@derive(Copy, Eq, Hash)
+struct SesVia {
+    net: i64, x: i64, y: i64, size: i64, drill: i64
+    first: u64, last: u64, through: bool
+}
+
+fn ses_via(v: pcb.Via, names: Vec<str>) -> SesVia {
+    let a = index(names,v.layers[0])
+    let b = index(names,v.layers[1])
+    SesVia { net: v.net, x: v.at.x, y: v.at.y, size: v.size, drill: v.drill,
+        first: std.num.min(a,b), last: std.num.max(a,b), through: v.kind == .Through }
+}
+
 pub fn apply_ses(mut b: pcb.Board, ses_text: str) -> u64 fails { std.Overflow, std.Malformed, sexpr.SyntaxError } {
     let session = importers.import_ses(ses_text)?
     let ids = Map.new<str,i64>()
@@ -308,20 +334,28 @@ pub fn apply_ses(mut b: pcb.Board, ses_text: str) -> u64 fails { std.Overflow, s
     let names = stack(b)
     let tracks: Vec<pcb.Segment> = []
     let vias: Vec<pcb.Via> = []
+    let seen_tracks = Set.new<SesTrack>()
+    let seen_vias = Set.new<SesVia>()
+    for s in b.segments { let _ = seen_tracks.insert(ses_track(s,names)) }
+    for v in b.vias {
+        if v.kind != .Micro && v.layers.len() == 2 { let _ = seen_vias.insert(ses_via(v,names)) }
+    }
     for t in session.tracks {
         let .Some(net) = ids.lookup(t.net) else { fail std.Malformed { at: 0 } }
         if net <= 0 || t.width <= 0 || !names.contains(t.layer) || t.segment.a == t.segment.b {
             fail std.Malformed { at: 0 }
         }
-        tracks.push(pcb.Segment { start: t.segment.a, end: t.segment.b, layer: t.layer.clone(), width: t.width, net })
+        let track = pcb.Segment { start: t.segment.a, end: t.segment.b, layer: t.layer.clone(), width: t.width, net }
+        if seen_tracks.insert(ses_track(track,names)) { tracks.push(move track) }
     }
     for v in session.vias {
         let .Some(net) = ids.lookup(v.net) else { fail std.Malformed { at: 0 } }
         if net <= 0 || v.drill <= 0 || v.diameter <= v.drill || !names.contains(v.from_layer) ||
            !names.contains(v.to_layer) || v.from_layer == v.to_layer { fail std.Malformed { at: 0 } }
-        vias.push(pcb.Via { at: v.at, size: v.diameter, drill: v.drill, net,
+        let via = pcb.Via { at: v.at, size: v.diameter, drill: v.drill, net,
             kind: if v.from_layer == "F.Cu" && v.to_layer == "B.Cu" { .Through } else { .Blind },
-            layers: [v.from_layer.clone(),v.to_layer.clone()] })
+            layers: [v.from_layer.clone(),v.to_layer.clone()] }
+        if seen_vias.insert(ses_via(via,names)) { vias.push(move via) }
     }
     let count = tracks.len()+vias.len()
     for s in move tracks { pcb.add_segment(mut b,move s) }
