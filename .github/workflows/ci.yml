@@ -76,3 +76,4 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then binary=kicad-blood.exe; fi
           blood build --release -o "$binary"
           python -B scripts/differential.py --blood "./$binary"
+          python -B scripts/concurrent_save.py "./$binary"
