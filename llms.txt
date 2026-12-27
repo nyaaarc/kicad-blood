@@ -69,7 +69,7 @@ Restart the client and check that `kicad_open_project` is available. If the clie
 1. Call `kicad_open_project` with `{"path":"example.kicad_pro"}` on a working copy. Use an absolute path if the server's working directory differs. A project needs a matching board or schematic. Call the relevant summaries and record baseline DRC/ERC findings.
 2. Get net names with `kicad_list_nets`. Query `kicad_query_items` with filters such as `{"type":"pad","ref":"R1"}`. Use returned IDs and check `kicad_ratsnest` before editing.
 3. Call `kicad_commit_transaction` with `{"action":"begin"}` and retain the returned `id`. Edit in the same session and refill affected zones. On failure send `{"action":"rollback","id":"<returned-id>"}` to the same tool. Otherwise send `{"action":"commit","id":"<returned-id>"}`. Commit changes memory only.
-4. Run `kicad_run_drc` and, when a schematic is loaded, `kicad_run_erc` with `{"severity":"all"}`. Inspect DRC `violations` and `unconnected_items` and ERC `sheets[].violations`. Compare types, severities, exclusions and affected items with the baseline. A successful CLI exit only confirms report generation.
+4. Run `kicad_run_drc` and, when a schematic is loaded, `kicad_run_erc` with `{"severity":"all"}`. Inspect DRC `violations`, `unconnected_items` and `schematic_parity` when present and ERC `sheets[].violations`. Compare types, severities, exclusions and affected items with the baseline. A successful CLI exit only confirms report generation.
 5. Call `kicad_render_png` with `{"output":"review.png","dpi":150}`. Inspect the returned file for misplaced parts, copper, labels and outline errors. Use `sch export png` for individual sheets. Resolve unexpected changes before saving.
 6. When the edit is ready to persist, call `kicad_save_project` with `{}`. It writes the board in mixed projects. CLI commands read disk, so use the saved path for the ZIP. Omit `--sch` to derive the BOM from board footprints.
 
@@ -143,7 +143,7 @@ Use `tools/list` for live schemas. Send JSON objects, using `{}` for no argument
 
 | Tool | Purpose | Arguments |
 | --- | --- | --- |
-| `kicad_open_project` | Open a design and its same-stem companions. | `path` |
+| `kicad_open_project` | Open a design and its same-stem companions. Replacing unsaved edits requires `discard_changes: true`. | `path`, `discard_changes?` |
 | `kicad_save_project` | Atomically write the active board or standalone schematic to its open path. Refuses if changed on disk unless `force: true`. | `force?` |
 | `kicad_board_summary` | Count board layers, nets, footprints and other items. | — |
 | `kicad_schematic_summary` | Summarize the sheet hierarchy, symbols, wires and nets. | — |
@@ -176,10 +176,13 @@ Use `tools/list` for live schemas. Send JSON objects, using `{}` for no argument
 ## File safety and limits
 
 - MCP renders and exports stay under `--output-root DIR`, defaulting to `out/` beside the design. Use relative output names. Traversal, unsafe links or aliases, DOS short names, extensions starting with `.kic`, `fp-lib-table` and `sym-lib-table` are rejected.
+- Complete the transaction before exporting manufacturing files. Renders are previews and can include pending edits. After editing a board with filled copper, refill all zones before saving or plotting Gerbers. Schematic reports and BOM exports reread the sheet hierarchy from disk.
+- When querying a large board, inspect `truncated` and request pages with `limit` and `offset` until all `total` matches are read. The default page holds up to 250 items.
+- Gerber and drill writers preflight the requested files and share a lock in the output directory?s parent. Partial exports retain unrequested layers. After an interruption, regenerate the complete set in a fresh directory. For single-file delivery, use `pcb export fab-zip`. Check stderr for unmatched assembly references or import approximations.
 - For retriable creates, pass the same canonical lowercase UUID as `id` for each attempt. A duplicate ID returns an error without adding another item. Query the board to verify the original edit. Omitting the ID allocates a fresh one each time. Deleting an item frees its ID.
 - Boards with duplicate item IDs, ambiguous net names or conflicting numeric pad net names remain inspectable. Correct the input before editing or saving. New vias follow stack order even when their endpoints are supplied in reverse.
 - Cooperating saves and in-place board updates use a per-file lock in `.kicad-blood-collab`. Stop older writers before upgrading. After a conflict, compare the file on disk before reopening. IPC save-as requires a new board path unless explicitly forced.
-- `kicad_save_project` overwrites the open source file. Finish the transaction first. Opening another project replaces the session. Choose separate destinations for CLI `-o` outputs.
+- `kicad_save_project` overwrites the open source file. Finish the transaction first. Save before reopening. Use `discard_changes: true` only when intentionally abandoning unsaved edits. Choose separate destinations for CLI `-o` outputs.
 - DRC compares full, sheet-qualified net names. A board alone can be checked without parity. Use `--schematic-parity` to require a sibling schematic or `--sch ROOT` to require a specific one. An unreadable or invalid schematic fails the check. Inspect `schematic_parity` alongside `violations` and `unconnected_items`. An absent array means parity was not checked.
 - Non-uniform per-layer padstacks and chamfered pads are rejected. Zone filling omits custom `.kicad_dru` clearance rules. PNG output is capped at 67,108,864 pixels.
 - Before manufacturing, inspect exported layers and drills in an independent CAM viewer and cross-check the design, DRC and ERC in official KiCad.

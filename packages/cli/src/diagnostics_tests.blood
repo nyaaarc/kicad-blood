@@ -1,0 +1,51 @@
+namespace kicad
+
+fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, std.json.Bad,
+        kicad_pro.RuleError, gerber.Invalid, svg.InvalidSize, Problem } {
+    provide { std.sys.Stdio.Capture } { execute_cli(a)? }
+}
+
+test "import diagnostics reach stderr while board output remains intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.write_text("input.brd",r#"<board><signals><signal name="DATA"><wire x1="2" y1="7" x2="4" y2="8" width=".2" layer="1" curve="90"/></signal></signals></board>"#)?
+            assert run(["import","eagle","input.brd","-o","board.kicad_pcb"]) == 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Curved wire imported as chord")
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert parse_board(std.sys.Fs.read_text("board.kicad_pcb")?)?.segments.len() == 1
+        }
+    }
+}
+
+test "fab zip diagnoses missing references in both directions and still writes a ZIP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            files()?
+            std.sys.write_text("demo.kicad_sch",SHEET.replace("R1","R3"))?
+            assert run(["pcb","export","fab-zip","demo.kicad_pcb","--sch","demo.kicad_sch"]) == 0
+            let diagnostic = std.sys.Stdio.Capture.stderr_text()?
+            assert diagnostic.contains("CPL.csv includes R2") && diagnostic.contains("BOM.csv includes R3")
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Fs.read("demo-fab.zip")?[0] == 80
+        }
+    }
+}
+
+test "fab zip allows deliberate differences between PCB and schematic" {
+    provide { std.sys.MemFs } {
+        files()?
+        let flat = sch.extract_netlist(sch.load_project("demo.kicad_sch")?)?
+        for flag in ["dnp","board_only","exclude_from_bom","exclude_from_pos_files"] {
+            let edit = BOARD.replace("(uuid b)","(uuid b) (attr $flag)")
+            assert assembly_warnings(parse_board(edit)?,flat).is_empty()
+        }
+        assert assembly_warnings(parse_board(BOARD.replace("Demo:R","Fiducial:mark"))?,flat).is_empty()
+        let b = parse_board("(kicad_pcb)")?
+        for flag in ["(in_bom no)","(on_board no)","(dnp yes)"] {
+            std.sys.write_text("demo.kicad_sch",SHEET.replace("(uuid resistor)","(uuid resistor) $flag"))?
+            let excluded = sch.extract_netlist(sch.load_project("demo.kicad_sch")?)?
+            assert assembly_warnings(b,excluded).is_empty()
+        }
+    }
+}

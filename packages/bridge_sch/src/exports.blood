@@ -10,7 +10,7 @@ fn custom_fields(fields: Vec<sch.Property>) -> Map<str, str> {
     out
 }
 
-fn bom_item(c: sch.Component) -> bom.BomItem {
+pub fn bom_item(c: sch.Component) -> bom.BomItem {
     bom.BomItem {
         reference: c.reference.clone(), value: c.value.clone(), footprint: c.footprint.clone(),
         datasheet: sch.property(c.fields, "Datasheet"), fields: custom_fields(c.fields),

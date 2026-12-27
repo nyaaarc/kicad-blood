@@ -4,7 +4,7 @@
 
 - Start with [llms.txt](llms.txt) for command syntax and all 25 MCP tools. The [portable skill](skills/kicad-blood/SKILL.md) walks through a design review and edit.
 - Check `kicad-blood --version`. From a checkout, run `sh scripts/install.sh` on macOS or Linux, or `.\scripts\install.ps1` in Windows PowerShell. See [Install](README.md#install) for one-line remote installs.
-- Use the CLI for on-disk checks, single-sheet renders and fabrication ZIPs. Parse DRC `violations` and `unconnected_items` and ERC `sheets[].violations` even on exit 0.
+- Use the CLI for on-disk checks, single-sheet renders and fabrication ZIPs. Parse DRC `violations`, `unconnected_items` and `schematic_parity` when present and ERC `sheets[].violations` even on exit 0.
 - For live edits, configure `kicad-blood mcp serve` over stdio. Open a working copy, query items, group edits in a transaction and roll back failures. After commit, run checks and inspect a render. `kicad_save_project` writes the open file. Only then will the CLI see the edits.
 - Keep MCP exports under `--output-root` (default `out/` beside the design). Cross-check fabrication files in an independent CAM viewer and verify in official KiCad before manufacturing.
 

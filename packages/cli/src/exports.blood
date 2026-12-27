@@ -74,11 +74,33 @@ fn fabrication_board(b: pcb.Board, input: str) -> pcb.Board {
     move copy
 }
 
-fn plot(s: Live, dir: str, name: str, text: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+fn plot_path(s: Live, dir: str, name: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     if !safe_component(name) { fail Problem { message: "Invalid plot filename $name" } }
     let path = std.path.join(dir,name)
-    protect_open_files(s,std.text.ascii_lower_str(name),check_output_entry(path)?)?
-    std.sys.Fs.write_atomic(path,text)?
+    let existing = check_output_entry(path)?
+    if existing is .Some(info) && info.kind != .File { fail Problem { message: "Expected a plot file at $path" } }
+    protect_open_files(s,std.text.ascii_lower_str(name),existing)?
+    move path
+}
+
+fn plot(s: Live, dir: str, name: str, text: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    std.sys.Fs.write_atomic(plot_path(s,dir,name)?,text)?
+}
+
+struct PlotFile { name: str, text: str }
+
+fn publish_plots(s: Live, dir: str, files: Vec<PlotFile>) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let lock_dir = std.path.normalize(std.path.join(dir.replace("\\","/"),"../.kicad-blood-collab"))
+    let _ = check_output_entry(lock_dir)?
+    std.sys.Fs.make_dir_all(lock_dir)?
+    let lock_path = std.path.join(lock_dir,"plots.lock")
+    let _ = check_output_entry(lock_path)?
+    let fd = std.sys.Fs.open(lock_path,.ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd,.Exclusive)?
+    for file in files { let _ = plot_path(s,dir,file.name)? }
+    for file in files { plot(s,dir,file.name,file.text)? }
 }
 
 fn gerber_options(a: Args, s: Live) -> bridge_pcb.GerberPlotOptions needs { std.sys.Fs }
@@ -90,19 +112,20 @@ fn gerber_options(a: Args, s: Live) -> bridge_pcb.GerberPlotOptions needs { std.
 }
 
 fn export_board(b: pcb.Board, a: Args, s: Live) needs { std.sys.Fs }
-    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, sexpr.SyntaxError, sch.ResolveError, svg.InvalidSize, gerber.Invalid } {
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, svg.InvalidSize, gerber.Invalid } {
     let path = a.output
     match a.action {
-        "pcb export gerbers" => {
-            let opts = gerber_options(a,s)?
-            let plots = bridge_pcb.export_gerbers_with_options(fabrication_board(b,a.input),a.layers,opts)?
-            std.sys.Fs.make_dir_all(path)?
-            for file in plots { plot(s,path,file.name,file.text)? }
-        },
-        "pcb export drill" => {
-            let files = bridge_pcb.export_drill(fabrication_board(b,a.input))?
-            std.sys.Fs.make_dir_all(path)?
-            for file in files { plot(s,path,file.name,file.text)? }
+        "pcb export gerbers" | "pcb export drill" => {
+            let board = fabrication_board(b,a.input)
+            let files: Vec<PlotFile> = []
+            if a.action == "pcb export gerbers" {
+                let plots = bridge_pcb.export_gerbers_with_options(board,a.layers,gerber_options(a,s)?)?
+                for file in move plots { files.push(PlotFile { name: move file.name, text: move file.text }) }
+            } else {
+                let drills = bridge_pcb.export_drill(board)?
+                for file in move drills { files.push(PlotFile { name: move file.name, text: move file.text }) }
+            }
+            publish_plots(s,path,files)?
         },
         "pcb export ipc356" => std.sys.Fs.write_atomic(path,bridge_pcb.export_ipc356(b)?)?,
         "pcb export step" => {
@@ -127,12 +150,6 @@ fn export_board(b: pcb.Board, a: Args, s: Live) needs { std.sys.Fs }
                 std.sys.Fs.write_atomic(path,svg.render_png(scene,opts.style,opts.width,opts.height)?)?
             }
         },
-        "pcb export fab-zip" => {
-            let items = if a.schematic.is_empty() { board_bom(b) } else { bridge_sch.to_bom_items(sch.load_project(a.schematic)?)? }
-            let files = bridge_pcb.fab_files_with_options(fabrication_board(b,a.input),items,gerber_options(a,s)?)?
-            let zip = bom.fab_zip(files) ?? fail Problem { message: "Could not generate fabrication archive" }
-            std.sys.Fs.write_atomic(path,zip)?
-        },
         _ => fail Problem { message: "Unknown board export" },
     }
 }
@@ -155,5 +172,5 @@ fn export_sheet(p: sch.Project, a: Args) needs { std.sys.Fs }
             _ => bridge_sch.export_bom_csv(p)?,
         },
     }
-    std.sys.write_text(a.output,text)?
+    std.sys.Fs.write_atomic(a.output,text)?
 }

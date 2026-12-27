@@ -1,0 +1,38 @@
+namespace kicad
+
+fn assembly_warnings(b: pcb.Board, flat: sch.SchNetlist) -> Vec<str> {
+    let warnings: Vec<str> = []
+    let board_refs = Set.new<str>()
+    let schematic_refs = Set.new<str>()
+    for c in flat.components { let _ = schematic_refs.insert(c.reference.clone()) }
+    let placements = bridge_pcb.to_placements(b)
+    for i in 0..placements.len() {
+        let p: view bom.Placement = placements[i]
+        let ref = p.reference
+        if ref.is_empty() || ref.starts_with("#") || ref.ends_with("?") || !board_refs.insert(ref.clone()) { continue }
+        let attr = b.footprints[i].attr
+        if !attr.board_only && !attr.exclude_from_bom && bom.included_in_cpl(p) && !schematic_refs.contains(ref) {
+            warnings.push("CPL.csv includes $ref but the schematic has no matching component. Check the board and --sch revisions.")
+        }
+    }
+    for c in flat.components {
+        let ref = c.reference
+        if ref.is_empty() || ref.ends_with("?") || !c.on_board || !c.in_bom || c.dnp { continue }
+        if !board_refs.contains(ref) {
+            warnings.push("BOM.csv includes $ref but the board has no matching footprint. Check the board and --sch revisions.")
+        }
+    }
+    move warnings
+}
+
+fn export_fab_archive(b: pcb.Board, a: Args) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, sexpr.SyntaxError, sch.ResolveError, gerber.Invalid } {
+    let items = if a.schematic.is_empty() { board_bom(b) } else {
+        let flat = sch.extract_netlist(sch.load_project(a.schematic)?)?
+        for warning in assembly_warnings(b,flat) { std.sys.Stdio.eprintln("warning: $warning") }
+        [bridge_sch.bom_item(c) for c in flat.components]
+    }
+    let files = bridge_pcb.fab_files_with_options(fabrication_board(b,a.input),items,gerber_options(a,Live {})?)?
+    let zip = bom.fab_zip(files) ?? fail Problem { message: "Could not generate fabrication archive" }
+    std.sys.Fs.write_atomic(a.output,zip)?
+}

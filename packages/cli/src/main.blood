@@ -74,7 +74,7 @@ fn annotate(mut p: sch.Project, output: str) needs { std.sys.Fs } fails { std.sy
     }
 }
 
-fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+fn execute_cli(a: Args) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, std.Malformed, sexpr.SyntaxError, std.Overflow, sch.ResolveError, std.json.Bad,
         kicad_pro.RuleError, gerber.Invalid, svg.InvalidSize, Problem } {
     match a.action {
@@ -86,7 +86,8 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
         "import eagle" | "import easyeda" => {
             let text = std.sys.Fs.read_text(a.input)?
             let b = if a.action == "import eagle" { importers.import_eagle(text)? } else { importers.import_easyeda(text)? }
-            std.sys.write_text(a.output,importers.write_kicad_pcb(b)?)?
+            std.sys.Fs.write_atomic(a.output,importers.write_kicad_pcb(b)?)?
+            for warning in b.warnings { std.sys.Stdio.eprintln("warning: ${a.action}: $warning") }
         },
         "sch export svg" | "sch export png" => {
             let s = sch.load(a.input)?
@@ -95,9 +96,9 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
             if a.width > 0 { opts.width = a.width }
             if a.action == "sch export svg" {
                 let scene = bridge_sch.to_svg_scene(s,opts)?
-                std.sys.write_text(a.output,svg.render_svg_checked(scene,opts.style)?)?
+                std.sys.Fs.write_atomic(a.output,svg.render_svg_checked(scene,opts.style)?)?
             }
-            else { std.sys.Fs.write(a.output,bridge_sch.render_sheet_png(s,opts)?)? }
+            else { std.sys.Fs.write_atomic(a.output,bridge_sch.render_sheet_png(s,opts)?)? }
         },
         _ => {
             if a.action.starts_with("sch ") {
@@ -115,6 +116,7 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
                     "pcb info" => return "${board_summary(b,a.input)}\n",
                     "pcb inspect-footprint" => return inspect_footprint(b,a)?,
                     "pcb drc" => return board_report(b,a,"all")?,
+                    "pcb export fab-zip" => { export_fab_archive(b,a)?; return "" },
                     "pcb export dsn" => {
                         std.sys.Fs.write_atomic(a.output,bridge_pcb.export_dsn_with_project(b,settings(a)?)?)?
                         return ""
@@ -171,10 +173,10 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             render_3d(b,a)?
         }
         else {
-            let text = execute(a)?
+            let text = execute_cli(a)?
             if !text.is_empty() {
                 if a.output.is_empty() { std.sys.Stdio.write_out(text)? }
-                else { std.sys.write_text(a.output,text)? }
+                else { std.sys.Fs.write_atomic(a.output,text)? }
             }
         }
         return 0

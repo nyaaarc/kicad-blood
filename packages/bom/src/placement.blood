@@ -61,6 +61,10 @@ priv fn selected(p: Placement, options: PlacementOptions, cpl: bool) -> bool {
     }
 }
 
+pub fn included_in_cpl(p: Placement) -> bool {
+    selected(p,PlacementOptions {},true)
+}
+
 priv fn decimal(whole: u64, fraction: u64, digits: u64, negative: bool) -> str {
     let out = if negative && (whole > 0 || fraction > 0) { "-" } else { "" }
     out.push("$whole.")

@@ -1,0 +1,31 @@
+namespace kicad
+
+test "plot set rejects a bad destination before creating or replacing any earlier member" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        files()?
+        for command in ["gerbers","drill"] {
+            let first = if command == "gerbers" { "demo-F.Cu.gbr" } else { "demo-PTH.drl" }
+            let last = if command == "gerbers" { "demo-B.Cu.gbr" } else { "demo-NPTH.drl" }
+            std.sys.Fs.make_dir_all("$command/$last")?
+            let args = parse_args(["pcb","export",command.clone(),"demo.kicad_pcb","-o",command.clone()])?
+            let failed: Option<str> = try execute(args)
+            assert failed.is_none() && !std.sys.Fs.exists("$command/$first")?
+            std.sys.write_text("$command/$first","old")?
+            let retry: Option<str> = try execute(args)
+            assert retry.is_none() && std.sys.Fs.read_text("$command/$first")? == "old"
+        }
+    }
+}
+
+test "plot set preserves unrequested layers on repeated partial exports" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        files()?
+        std.sys.Fs.make_dir_all("out/plots")?
+        std.sys.write_text("out/plots/demo-B.Cu.gbr","unselected")?
+        let args = parse_args(["pcb","export","gerbers","demo.kicad_pcb","-o","out/plots","--layers","F.Cu"])?
+        for _ in 0..2 { let _ = execute(args)? }
+        assert std.sys.Fs.read_text("out/plots/demo-B.Cu.gbr")? == "unselected"
+        assert std.sys.Fs.list("out/plots")?.len() == 2
+        assert std.sys.Fs.exists("out/plots/demo-F.Cu.gbr")?
+    }
+}

@@ -42,15 +42,15 @@ kicad-blood pcb drc example.kicad_pcb --project example.kicad_pro --format json 
 kicad-blood sch erc example.kicad_sch --project example.kicad_pro --format json -o erc.json
 ```
 
-Check the exit code and parse fresh reports. Exit 0 can include findings. Read both `violations` and `unconnected_items` for DRC, and each sheet's `path` and `violations` for ERC. Group findings by `severity` and `type`. Include affected item UUIDs, positions and descriptions. Separate exclusions and distinguish existing findings from new ones.
+Check the exit code and parse fresh reports. Exit 0 can include findings. Read `violations`, `unconnected_items` and, when present, `schematic_parity` for DRC. Require `--schematic-parity` when a parity result is mandatory. Read each sheet's `path` and `violations` for ERC. Group findings by `severity` and `type`. Include affected item UUIDs, positions and descriptions. Separate exclusions and distinguish existing findings from new ones.
 
 ## Edit a board through MCP
 
-Skip this section for read-only work. Work on a copy when experimenting. Opening another design replaces the session.
+Skip this section for read-only work. Work on a copy when experimenting. Save pending edits before reopening. Only use `discard_changes: true` to deliberately abandon them.
 
-1. Call `kicad_open_project` with the absolute `path` to a `.kicad_pro` or `.kicad_pcb`. Confirm `kicad_board_summary`. Inspect `kicad_list_nets`, `kicad_ratsnest` and `kicad_query_items`. Query pads explicitly, for example `{"type":"pad","ref":"R1"}`.
+1. Call `kicad_open_project` with the absolute `path` to a `.kicad_pro` or `.kicad_pcb`. Confirm `kicad_board_summary`. Inspect `kicad_list_nets`, `kicad_ratsnest` and `kicad_query_items`. If `truncated` is true, request additional pages with `offset` and `limit`. Query pads explicitly, for example `{"type":"pad","ref":"R1"}`.
 2. Call `kicad_commit_transaction` with `{"action":"begin"}`. Keep its returned `id`. Use the same connection for all edits.
-3. Use discovered IDs, exact net and layer names, absolute millimeters and degrees. For example, `kicad_move_item` takes `id`, `x` and `y`. Verify the destination against nearby items. Refill affected copper with `kicad_fill_zones`. On failure call `kicad_commit_transaction` with `{"action":"rollback","id":"<returned-id>"}`.
+3. Use discovered IDs, exact net and layer names, absolute millimeters and degrees. For example, `kicad_move_item` takes `id`, `x` and `y`. For retriable track, via or footprint creates, supply a stable lowercase UUID in `id`. Verify an existing item before retrying after a lost response. Verify the destination against nearby items. Refill all copper zones with `kicad_fill_zones` and `{}` before saving or plotting edited copper. On failure call `kicad_commit_transaction` with `{"action":"rollback","id":"<returned-id>"}`.
 4. Commit with `{"action":"commit","id":"<returned-id>"}` using the same tool. This updates the session only. Run `kicad_run_drc` and, if a schematic is loaded, `kicad_run_erc` with `{"severity":"all"}`. Compare with the baseline and recheck unrouted connections.
 5. Call `kicad_render_png` with `{"output":"review.png","dpi":150}` and inspect the returned file. MCP output names are relative to the server's output root, normally `out/` beside the design. Keep exports separate from KiCad sources and library tables.
 6. Resolve unexpected changes before persisting. Only call `kicad_save_project` with `{}` when the requested edit should be written to the open file. Verify the returned path and rerun checks on disk.
