@@ -42,6 +42,12 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
+  test:
+    needs: resolve
+    uses: ./.github/workflows/ci.yml
+    with:
+      commit: ${{ needs.resolve.outputs.commit }}
+
   build:
     needs: resolve
     runs-on: ${{ matrix.os }}
@@ -129,7 +135,7 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: [resolve, build]
+    needs: [resolve, test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
