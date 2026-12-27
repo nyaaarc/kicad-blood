@@ -109,3 +109,13 @@ test "IPC enforces coordinate and dimension limits on whole batches and translat
     let reply = handle_json(bad,"") { cmd => called = true; invalid(cmd.name) }
     assert !called && member(std.json.Value.parse(reply)?,"status") == uint(3)
 }
+
+test "empty session commits do not discard redo history" {
+    let s = Session.new()
+    assert run_command(mut s,"CreateItems",r#"{"items":[{"type":"track","id":"one"}]}"#).status == 1
+    assert run_command(mut s,"Undo","{}").status == 1
+    let id = field(run_command(mut s,"BeginCommit","{}").body,"id")
+    assert run_command(mut s,"EndCommit","{\"id\":\"$id\",\"action\":\"commit\"}").status == 1
+    assert run_command(mut s,"Redo","{}").status == 1
+    assert count_items(run_command(mut s,"GetItems","{}")) == 1
+}

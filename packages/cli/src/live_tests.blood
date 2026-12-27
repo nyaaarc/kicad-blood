@@ -1,0 +1,73 @@
+namespace kicad
+
+test "empty and rejected commits preserve redo and reopen guards follow saved revisions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            files()?
+            let s = open_project("demo.kicad_pcb")?
+            let m = ready(mut s)
+            let open = r#"{"path":"demo.kicad_pcb"}"#
+            let track = r#"{"net":"DATA","layer":"F.Cu","x":2,"y":4,"end_x":8,"end_y":4,"width":0.2}"#
+            let _ = tool(mut m,mut s,"add_track",track)?
+            assert request_tool(mut m,mut s,"open_project",open)?.get("result")?.get("isError")? == .Bool(true)
+            assert dispatch(mut s,ipc_mcp.Command { name: "Undo" }).status == 1
+            for action in ["commit","rollback"] {
+                let tx = tool(mut m,mut s,"commit_transaction",r#"{"action":"begin"}"#)?
+                assert request_tool(mut m,mut s,"delete_items",r#"{"ids":["missing"]}"#)?.get("result")?.get("isError")? == .Bool(true)
+                let _ = tool(mut m,mut s,"commit_transaction","{\"action\":\"$action\",\"id\":${tx.get("id")?}}")?
+            }
+            assert dispatch(mut s,ipc_mcp.Command { name: "Redo" }).status == 1
+            assert tool(mut m,mut s,"board_summary","{}")?.get("tracks")?.as_u64() == .Some(1)
+            let _ = tool(mut m,mut s,"save_project","{}")?
+            assert dispatch(mut s,ipc_mcp.Command { name: "Undo" }).status == 1
+            assert request_tool(mut m,mut s,"open_project",open)?.get("result")?.get("isError")? == .Bool(true)
+            let _ = tool(mut m,mut s,"open_project",r#"{"path":"demo.kicad_pcb","discard_changes":true}"#)?
+            assert tool(mut m,mut s,"board_summary","{}")?.get("tracks")?.as_u64() == .Some(1)
+        }
+    }
+}
+
+test "project rules and schematic outputs read current companion files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            files()?
+            let s = open_project("demo.kicad_pcb")?
+            let m = ready(mut s)
+            std.sys.write_text("demo.kicad_pro",r#"{"board":{"design_settings":{"rules":{"min_track_width":0.6}}}}"#)?
+            let track = tool(mut m,mut s,"add_track",r#"{"net":"DATA","layer":"F.Cu","x":2,"y":4,"end_x":8,"end_y":4,"width":0.2}"#)?
+            assert track.encode().contains("below project minimum")
+            std.sys.write_text("demo.kicad_sch",SHEET.replace("10k","20k"))?
+            let bom = tool(mut m,mut s,"export_bom",r#"{"output":"list.csv"}"#)?
+            assert std.sys.Fs.read_text(field(bom,"output"))?.contains("20k")
+            assert tool(mut m,mut s,"run_drc","{}")?.encode().contains("20k")
+            std.sys.Fs.remove("demo.kicad_sch")?
+            assert request_tool(mut m,mut s,"run_drc","{}")?.get("result")?.get("isError")? == .Bool(true)
+        }
+    }
+}
+
+test "fabrication requires committed edits and fresh copper polygons" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let zone = r#"(zone (net 17) (net_name "GND") (layer "F.Cu") (uuid pour)
+                (polygon (pts (xy 1 1) (xy 9 1) (xy 9 7) (xy 1 7)))
+                (filled_polygon (layer "F.Cu") (pts (xy 1 1) (xy 9 1) (xy 9 7) (xy 1 7))))"#
+            std.sys.write_text("demo.kicad_pcb",BOARD.replace("(gr_rect","$zone (gr_rect"))?
+            let s = open_project("demo.kicad_pcb")?
+            let m = ready(mut s)
+            let tx = tool(mut m,mut s,"commit_transaction",r#"{"action":"begin"}"#)?
+            let _ = tool(mut m,mut s,"add_track",r#"{"net":"DATA","layer":"F.Cu","x":2,"y":4,"end_x":8,"end_y":4,"width":0.2}"#)?
+            let plot = r#"{"output":"plots","layers":["F.Cu"]}"#
+            assert request_tool(mut m,mut s,"export_gerbers",plot)?.encode().contains("Transaction active")
+            let _ = tool(mut m,mut s,"commit_transaction","{\"action\":\"commit\",\"id\":${tx.get("id")?}}")?
+            assert request_tool(mut m,mut s,"export_gerbers",plot)?.encode().contains("refill all zones")
+            assert request_tool(mut m,mut s,"save_project","{}")?.encode().contains("refill all zones")
+            assert !std.sys.Fs.exists("out/plots")?
+            let _ = tool(mut m,mut s,"fill_zones","{}")?
+            let _ = tool(mut m,mut s,"export_gerbers",plot)?
+            let _ = tool(mut m,mut s,"save_project","{}")?
+            assert dispatch(mut s,ipc_mcp.Command { name: "Undo" }).status == 1
+            assert request_tool(mut m,mut s,"save_project","{}")?.encode().contains("refill all zones")
+        }
+    }
+}

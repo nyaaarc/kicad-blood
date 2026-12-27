@@ -12,7 +12,7 @@ priv fn tool(name: str, command: str, help: str, fields: Vec<str>) -> Tool {
 
 priv fn catalog() -> Vec<Tool> {
     [
-        tool("open_project", "OpenProject", "Open a KiCad project or board by path.", ["path"]),
+        tool("open_project", "OpenProject", "Open a KiCad project or board by path.", ["path", "discard_changes?"]),
         tool("save_project", "SaveDocument", "Atomically save the committed board or standalone schematic to its open path.", ["force?"]),
         tool("board_summary", "BoardSummary", "Inspect the active board, net and item counts.", []),
         tool("schematic_summary", "SchematicSummary", "Inspect sheets, symbols and connections.", []),
@@ -76,6 +76,7 @@ priv fn property(k: str) -> std.json.Value {
         "dpi" => r#"{"type":"integer","minimum":1,"description":"Dots per inch"}"#,
         "limit" => r#"{"type":"integer","minimum":1,"description":"Maximum number of items to return"}"#,
         "offset" => r#"{"type":"integer","minimum":0,"description":"Number of matching items to skip"}"#,
+        "discard_changes" => r#"{"type":"boolean","description":"Discard unsaved board edits when switching or reopening a project"}"#,
         "force" => r#"{"type":"boolean","description":"Overwrite even if the file changed on disk since it was opened"}"#,
         "allow_partial" => r#"{"type":"boolean","description":"Keep clean routed branches even if some nets remain unrouted"}"#,
         "subtract_soldermask" => r#"{"type":"boolean","description":"Clear mask openings from the corresponding silkscreen layers"}"#,
@@ -141,7 +142,7 @@ priv fn valid_arg(k: str, v: std.json.Value) -> bool {
         },
         "dpi" | "limit" => (v.as_u64() ?? 0) > 0,
         "offset" => v.as_u64().is_some(),
-        "force" | "allow_partial" | "subtract_soldermask" => v.as_bool().is_some(),
+        "discard_changes" | "force" | "allow_partial" | "subtract_soldermask" => v.as_bool().is_some(),
         "action" => {
             let a = v.as_str() ?? ""
             a == "begin" || a == "commit" || a == "rollback"

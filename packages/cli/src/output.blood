@@ -37,6 +37,7 @@ fn save_document(mut s: Live, args: std.json.Value) -> std.json.Value needs { st
     let text = if s.current is .Some(doc) {
         path = (args.get("path") ?? .Null).as_str() ?? path.clone()
         check_edit_identity(doc.board)?
+        if doc.refill_required { fail Problem { message: "Copper changed since zone fill; refill all zones before saving" } }
         pcb.write_pcb(doc.board)?
     } else if s.sheets is .Some(p) && !p.pages.is_empty() {
         path = s.sheet_path.clone()
@@ -47,7 +48,10 @@ fn save_document(mut s: Live, args: std.json.Value) -> std.json.Value needs { st
     let original = path == source
     if !original && !path.ends_with(".kicad_pcb") { fail Problem { message: "Expected a .kicad_pcb save-as destination" } }
     write_design(path,text,if original { s.disk_fingerprint.clone() } else { "" },force)?
-    if original { s.disk_fingerprint = sexpr.fingerprint(text) }
+    if original {
+        s.disk_fingerprint = sexpr.fingerprint(text)
+        if s.current is .Some(doc) { s.saved_revision = doc.revision }
+    }
     let result = std.json.object()
     result.push("saved",.Str(path.clone()))
     result.push("path",.Str(path))

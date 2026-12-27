@@ -9,6 +9,7 @@ priv struct Transaction {
     owner: str,
     id: str,
     draft: Document,
+    changed: bool = false,
 }
 
 /// A lightweight backend for one open project. Share it across clients.
@@ -53,7 +54,7 @@ priv fn finish(mut s: Session, cmd: Command) -> Response {
     }
     if action != "commit" && action != "rollback" { return invalid("Expected commit or rollback") }
     if move std.mem.take(mut s.active) is .Some(done) {
-        if action == "commit" { publish(mut s, move done.draft) }
+        if action == "commit" && done.changed { publish(mut s, move done.draft) }
     }
     success(pair("action", string(action)))
 }
@@ -222,6 +223,7 @@ priv fn mutate(mut s: Session, cmd: Command) -> Response {
         let .Some(open) = std.mem.take(mut s.active) else { return invalid("No transaction") }
         let owned = open
         let result = edit(mut owned.draft, cmd, generated)
+        if result.status == 1 { owned.changed = true }
         s.active = .Some(owned)
         return result
     }
