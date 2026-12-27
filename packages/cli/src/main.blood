@@ -21,7 +21,7 @@ fn save_board(b: pcb.Board, path: str) needs { std.sys.Fs } fails { std.sys.IoEr
 
 // Keep the annotated hierarchy together without overwriting source children
 // when the user chooses a different root. Reused sheets share a single file.
-fn annotate(mut p: sch.Project, output: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+fn annotate(mut p: sch.Project, output: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Problem } {
     let _ = sch.annotate_project(mut p)
     let root = std.path.normalize(output.replace("\\","/"))
     let dir = std.path.parent(root) ?? "."
@@ -35,10 +35,24 @@ fn annotate(mut p: sch.Project, output: str) needs { std.sys.Fs } fails { std.sy
         let target = if inplace { page.file.clone() } else { "${stem(root)}-sheet-$i.kicad_sch" }
         paths.insert(page.file.clone(),target)
     }
+    for source in paths.keys_view() {
+        let path = paths.lookup(source) ?? fail Problem { message: "Missing sheet output" }
+        if std.sys.Fs.exists(path)? && std.sys.Fs.lstat(path)?.kind != .File {
+            fail Problem { message: "Expected a regular sheet output at $path" }
+        }
+        if !inplace {
+            for input in paths.keys_view() {
+                if same_design(path,input)? { fail Problem { message: "Annotation output $path overlaps input $input" } }
+            }
+        }
+    }
     let written = Set.new<str>()
+    let order: Vec<u64> = []
+    let index = 0u64
     for page in mut p.pages {
+        index += 1
         if !written.insert(page.file.clone()) { continue }
-        let path = paths.lookup(page.file) ?? fail Problem { message: "Missing sheet output" }
+        order.push(index-1)
         if !inplace {
             let parent = std.path.parent(page.file) ?? "."
             for child in mut page.schematic.sheets {
@@ -49,7 +63,14 @@ fn annotate(mut p: sch.Project, output: str) needs { std.sys.Fs } fails { std.sy
                 }
             }
         }
-        std.sys.Fs.write_atomic(path,sch.write(page.schematic))?
+    }
+    let remaining = order.len()
+    while remaining > 0 {
+        remaining -= 1
+        let page = p.pages[order[remaining]]
+        let path = paths.lookup(page.file) ?? fail Problem { message: "Missing sheet output" }
+        if inplace { write_design(path,sch.write(page.schematic),page.source_revision,false)? }
+        else { std.sys.Fs.write_atomic(path,sch.write(page.schematic))? }
     }
 }
 
@@ -88,7 +109,8 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
                     _ => export_sheet(p,a)?,
                 }
             } else {
-                let b = parse_board(std.sys.Fs.read_text(a.input)?)?
+                let input = std.sys.Fs.read_text(a.input)?
+                let b = parse_board(input)?
                 match a.action {
                     "pcb info" => return "${board_summary(b,a.input)}\n",
                     "pcb inspect-footprint" => return inspect_footprint(b,a)?,
@@ -115,7 +137,9 @@ fn execute(a: Args) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
                     },
                     _ => { export_board(b,a,Live { board_path: a.input.clone() })?; return "" },
                 }
-                save_board(b,a.output)?
+                if same_design(a.output,a.input)? {
+                    write_design(a.output,pcb.write_pcb(b)?,sexpr.fingerprint(input),false)?
+                } else { save_board(b,a.output)? }
             }
         },
     }

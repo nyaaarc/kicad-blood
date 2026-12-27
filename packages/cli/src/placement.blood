@@ -65,6 +65,38 @@ fn ensure_ids(mut b: pcb.Board) needs { std.sys.Random } fails { Problem } {
     for g in mut b.graphics { if g.uuid.is_empty() { g.uuid = uid()? } }
 }
 
+fn register_id(mut seen: Set<str>, id: str) fails { Problem } {
+    if !id.is_empty() && !seen.insert(id.clone()) { fail Problem { message: "Duplicate item id $id" } }
+}
+
+fn check_edit_identity(b: pcb.Board) fails { Problem } {
+    let seen = Set.new<str>()
+    for n in b.nets {
+        if !n.name.is_empty() && b.net_id(n.name) != .Some(n.id) {
+            fail Problem { message: "Ambiguous net name '${n.name}'" }
+        }
+    }
+    for f in b.footprints {
+        register_id(mut seen,f.uuid)?
+        for p in f.pads {
+            register_id(mut seen,p.uuid)?
+            if !p.named_net && !p.net_name.is_empty() && net_name(b,p.net) != p.net_name {
+                fail Problem { message: "Pad ${p.uuid} net ${p.net} conflicts with name '${p.net_name}'" }
+            }
+        }
+        for p in f.properties { register_id(mut seen,p.uuid)? }
+        for g in f.graphics { register_id(mut seen,g.uuid)? }
+        for z in f.zones { register_id(mut seen,z.uuid)? }
+        for g in f.groups { register_id(mut seen,g.uuid)? }
+    }
+    for t in b.segments { register_id(mut seen,t.uuid)? }
+    for a in b.arcs { register_id(mut seen,a.uuid)? }
+    for v in b.vias { register_id(mut seen,v.uuid)? }
+    for z in b.zones { register_id(mut seen,z.uuid)? }
+    for g in b.graphics { register_id(mut seen,g.uuid)? }
+    for g in b.groups { register_id(mut seen,g.uuid)? }
+}
+
 fn has_id(b: pcb.Board, id: str) -> bool {
     for f in b.footprints {
         if f.uuid == id { return true }

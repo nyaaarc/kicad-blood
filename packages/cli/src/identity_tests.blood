@@ -1,0 +1,72 @@
+namespace kicad
+
+test "live mutation rejects ambiguous identity without disabling inspection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let repeated = r#"(kicad_pcb (net 1 "GND")
+                (segment (start 0 1) (end 1 1) (width 0.2) (layer "F.Cu") (net 1) (uuid shared))
+                (segment (start 0 2) (end 1 2) (width 0.2) (layer "F.Cu") (net 1) (uuid shared)))"#
+            let conflict = BOARD.replace(r#"(net 7 "DATA") (uuid pad1)"#,r#"(net 7 "GND") (uuid pad1)"#)
+            let ambiguous = BOARD.replace(r#"(net 17 "GND")"#,r#"(net 17 "DATA")"#)
+            for original in [repeated,conflict,ambiguous] {
+                std.sys.write_text("bad.kicad_pcb",original)?
+                let s = open_project("bad.kicad_pcb")?
+                let read = ipc_mcp.Command { name: "GetItems" }
+                let before = dispatch(mut s,read)
+                assert before.status == 1
+                let id = if original.contains("uuid shared") { "shared" } else { "a" }
+                let del = ipc_mcp.Command { name: "DeleteItems", args: pair("ids",names([id])) }
+                assert dispatch(mut s,del).status != 1
+                assert dispatch(mut s,read).body == before.body
+                assert dispatch(mut s,ipc_mcp.Command { name: "SaveDocument" }).status != 1
+                assert std.sys.Fs.read_text("bad.kicad_pcb")? == original
+            }
+            check_edit_identity(parse_board(BOARD.replace(r#"(net 7 "DATA") (uuid"#,r#"(net 0 "") (uuid"#))?)?
+            check_edit_identity(parse_board(BOARD.replace(r#"(net 7 "DATA") (uuid"#,r#"(net "DATA") (uuid"#))?)?
+        }
+    }
+}
+
+test "create retries with stable MCP IDs cannot duplicate board items" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            files()?
+            let s = open_project("demo.kicad_pcb")?
+            let m = ready(mut s)
+            let invalid = r#"{"id":"not-a-uuid","net":"GND","x":1,"y":1,"diameter":0.8,"drill":0.4}"#
+            assert request_tool(mut m,mut s,"add_via",invalid)?.get("error")?.get("code")?.as_i64() == .Some(-32602)
+            for case_data in [
+                ("add_track",r#"{"id":"d6110926-6674-4c3e-8d09-b97202afad01","net":"DATA","layer":"F.Cu","x":2,"y":4,"end_x":8,"end_y":4,"width":0.15}"#),
+                ("add_via",r#"{"id":"d6110926-6674-4c3e-8d09-b97202afad02","net":"GND","x":2,"y":2,"diameter":0.8,"drill":0.4,"start_layer":"B.Cu","end_layer":"F.Cu"}"#),
+                ("place_footprint",r#"{"id":"d6110926-6674-4c3e-8d09-b97202afad03","footprint":"Demo:R","ref":"R3","x":3,"y":6}"#),
+            ] {
+                let (name,args) = case_data.clone()
+                let result = tool(mut m,mut s,name,args)?
+                let item = result.get("items")?.at(0)?
+                assert field(item,"id") == field(std.json.Value.parse(args)?,"id")
+                if name == "add_via" { assert strings(item,"layers") == ["F.Cu","B.Cu"] }
+                assert request_tool(mut m,mut s,name,args)?.get("result")?.get("isError")? == .Bool(true)
+            }
+            let _ = tool(mut m,mut s,"save_project","{}")?
+            let b = pcb.parse_pcb(std.sys.Fs.read_text("demo.kicad_pcb")?)?
+            assert b.segments.len() == 1 && b.vias.len() == 1 && b.footprints.len() == 3
+            assert b.vias[0].kind == .Through && b.vias[0].layers == ["F.Cu","B.Cu"]
+        }
+    }
+}
+
+test "via spans use copper stack order and ratsnest rejects unknown names" {
+    let stack: Vec<str> = ["F.Cu","In1.Cu","In2.Cu","B.Cu"]
+    assert via_layers(stack,"B.Cu","In1.Cu") == ["In1.Cu","In2.Cu","B.Cu"]
+    assert via_layers(stack,"In2.Cu","In2.Cu").is_empty()
+    assert via_layers(stack,"F.Cu","missing").is_empty()
+    let reversed = parse_board(r#"(kicad_pcb (net 1 "GND")
+        (via (at 1 2) (size 0.6) (drill 0.3) (layers "B.Cu" "F.Cu") (net 1) (uuid v)))"#)?
+    let items = query(reversed,pair("layer",.Str("F.Cu")),[],false)?.get("items")?
+    assert items.len() == 1 && strings(items.at(0)?,"layers") == ["F.Cu","B.Cu"]
+    let b = parse_board(BOARD.replace("DATA","/west/DATA"))?
+    let unknown: Option<std.json.Value> = try ratsnest(b,"DATA")
+    assert unknown.is_none()
+    assert ratsnest(b,"/west/DATA")?.get("wires")?.len() == 1
+    assert ratsnest(b,"GND")?.get("wires")?.len() == 0
+}

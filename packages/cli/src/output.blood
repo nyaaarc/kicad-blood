@@ -1,5 +1,34 @@
 namespace kicad
 
+fn same_design(path: str, source: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.normalize(path.replace("\\","/")) == std.path.normalize(source.replace("\\","/")) { return true }
+    if !std.sys.Fs.exists(path)? { return false }
+    let id = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id()
+    id.is_some() && id == std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source))?.file_id()
+}
+
+fn write_design(path: str, text: str, expected: str, force: bool) needs { std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    let norm = path.replace("\\", "/")
+    let lock_dir = std.path.join(std.path.parent(norm) ?? ".", ".kicad-blood-collab")
+    let lock_name = std.path.file_name(norm) ?? "document"
+    std.sys.Fs.make_dir_all(lock_dir)?
+    let lock_fd = std.sys.Fs.open(std.path.join(lock_dir, "save-$lock_name.lock"), .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    std.sys.Fs.lock(lock_fd, .Exclusive)?
+    if !force {
+        if expected.is_empty() {
+            if std.sys.Fs.exists(path)? { fail Problem { message: "Save-as destination exists; choose a new file or pass force:true" } }
+        } else {
+            let existing = std.sys.Fs.read_text(path)?
+            if sexpr.fingerprint(existing) != expected {
+                fail Problem { message: "File changed on disk since opened; reopen or pass force:true to overwrite" }
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(path,text)?
+}
+
 // SaveDocument is shared with IPC. MCP has no save-as argument. Only the board
 // is editable in mixed projects, so leave companion sheets untouched.
 fn save_document(mut s: Live, args: std.json.Value) -> std.json.Value needs { std.sys.Fs }
@@ -7,20 +36,18 @@ fn save_document(mut s: Live, args: std.json.Value) -> std.json.Value needs { st
     let path = s.board_path.clone()
     let text = if s.current is .Some(doc) {
         path = (args.get("path") ?? .Null).as_str() ?? path.clone()
+        check_edit_identity(doc.board)?
         pcb.write_pcb(doc.board)?
     } else if s.sheets is .Some(p) && !p.pages.is_empty() {
         path = s.sheet_path.clone()
         sch.write(p.pages[0].schematic)
     } else { fail Problem { message: "No active document" } }
     let force = (args.get("force") ?? .Null).as_bool() ?? false
-    if !force && !s.disk_fingerprint.is_empty() && (path == s.board_path || path == s.sheet_path) {
-        let on_disk: Option<str> = try std.sys.Fs.read_text(path)
-        if on_disk is .Some(existing) && fingerprint(existing) != s.disk_fingerprint {
-            fail Problem { message: "File changed on disk since opened; reopen or pass force:true to overwrite" }
-        }
-    }
-    std.sys.Fs.write_atomic(path,text)?
-    if path == s.board_path || path == s.sheet_path { s.disk_fingerprint = fingerprint(text) }
+    let source = if s.current.is_some() { s.board_path.clone() } else { s.sheet_path.clone() }
+    let original = path == source
+    if !original && !path.ends_with(".kicad_pcb") { fail Problem { message: "Expected a .kicad_pcb save-as destination" } }
+    write_design(path,text,if original { s.disk_fingerprint.clone() } else { "" },force)?
+    if original { s.disk_fingerprint = sexpr.fingerprint(text) }
     let result = std.json.object()
     result.push("saved",.Str(path.clone()))
     result.push("path",.Str(path))

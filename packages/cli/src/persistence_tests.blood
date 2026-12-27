@@ -1,0 +1,60 @@
+namespace kicad
+
+test "failed revert, missing sources and IPC save-as cannot silently replace disk edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            files()?
+            let s = open_project("demo.kicad_pcb")?
+            let save = ipc_mcp.Command { name: "SaveDocument" }
+            let bad = "(kicad_pcb (partial"
+            std.sys.write_text("demo.kicad_pcb",bad)?
+            assert dispatch(mut s,ipc_mcp.Command { name: "RevertDocument" }).status != 1
+            assert dispatch(mut s,save).status != 1
+            assert std.sys.Fs.read_text("demo.kicad_pcb")? == bad
+            std.sys.write_text("other.kicad_pcb","unrelated")?
+            for path in ["./demo.kicad_pcb","other.kicad_pcb","demo.kicad_sch"] {
+                let copy = ipc_mcp.Command { name: "SaveDocument", args: pair("path",.Str(path.clone())) }
+                assert dispatch(mut s,copy).status != 1
+            }
+            assert std.sys.Fs.read_text("demo.kicad_pcb")? == bad
+            assert std.sys.Fs.read_text("other.kicad_pcb")? == "unrelated"
+            assert std.sys.Fs.read_text("demo.kicad_sch")? == SHEET
+            std.sys.Fs.remove("demo.kicad_pcb")?
+            assert dispatch(mut s,save).status != 1
+            assert !std.sys.Fs.exists("demo.kicad_pcb")?
+            let copy = ipc_mcp.Command { name: "SaveDocument", args: pair("path",.Str("new.kicad_pcb")) }
+            assert dispatch(mut s,copy).status == 1
+            assert pcb.parse_pcb(std.sys.Fs.read_text("new.kicad_pcb")?)?.footprints.len() == 2
+            std.sys.write_text("demo.kicad_pcb",BOARD.replace("10k","20k"))?
+            assert dispatch(mut s,ipc_mcp.Command { name: "RevertDocument" }).status == 1
+            assert dispatch(mut s,save).status == 1
+            assert std.sys.Fs.read_text("demo.kicad_pcb")?.contains("20k")
+        }
+    }
+}
+
+test "annotation preflights child paths and preserves colliding source sheets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let root = r#"(kicad_sch (uuid root) (sheet (uuid s1) (at 0 0) (size 1 1)
+            (property "Sheetname" "Sub") (property "Sheetfile" "copy-sheet-1.kicad_sch")))"#
+        let child = SHEET.replace("root","leaf").replace("R1","R?")
+        std.sys.write_text("root.kicad_sch",root)?
+        std.sys.write_text("copy-sheet-1.kicad_sch",child)?
+        std.sys.Fs.make_dir_all("blocked-sheet-1.kicad_sch")?
+        for target in ["copy.kicad_sch","blocked.kicad_sch"] {
+            let a = parse_args(["sch","annotate","root.kicad_sch","-o",target.clone()])?
+            let result: Option<str> = try execute(a)
+            assert result.is_none() && !std.sys.Fs.exists(target)?
+        }
+        assert std.sys.Fs.read_text("copy-sheet-1.kicad_sch")? == child
+        let _ = execute(parse_args(["sch","annotate","root.kicad_sch","-o","ok.kicad_sch"])?)?
+        assert sch.load_project("ok.kicad_sch")?.pages.len() == 2
+        assert std.sys.Fs.read_text("copy-sheet-1.kicad_sch")? == child
+        let old = sch.load_project("root.kicad_sch")?
+        std.sys.write_text("copy-sheet-1.kicad_sch","external")?
+        let result: Option<()> = try annotate(mut old,"root.kicad_sch")
+        assert result.is_none()
+        assert std.sys.Fs.read_text("copy-sheet-1.kicad_sch")? == "external"
+        assert std.sys.Fs.read_text("root.kicad_sch")? == root
+    }
+}

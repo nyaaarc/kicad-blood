@@ -48,6 +48,18 @@ fn copper_layers(b: pcb.Board) -> Vec<str> {
     move layers
 }
 
+fn via_layers(stack: Vec<str>, a: str, b: str) -> Vec<str> {
+    let span: Vec<str> = []
+    for layer in stack {
+        let endpoint = layer == a || layer == b
+        if !span.is_empty() {
+            span.push(layer.clone())
+            if endpoint { return move span }
+        } else if endpoint { span.push(layer.clone()) }
+    }
+    []
+}
+
 fn matches(v: std.json.Value, args: std.json.Value, ids: Vec<str>, selected: bool) -> bool {
     if selected && !ids.contains(field(v,"id")) { return false }
     for k in ["type","ref"] {
@@ -126,13 +138,9 @@ fn query(b: pcb.Board, args: std.json.Value, ids: Vec<str>, selected: bool) -> s
         if via.layers.len() >= 2 {
             let first = via.layers[0]
             let last = via.layers[via.layers.len()-1]
-            o.push("start_layer",.Str(first.clone()))
-            o.push("end_layer",.Str(last.clone()))
-            let span: Vec<str> = []
-            for layer in stack {
-                if layer == first || !span.is_empty() { span.push(layer.clone()) }
-                if layer == last { break }
-            }
+            let span = via_layers(stack,first,last)
+            o.push("start_layer",.Str(if span.is_empty() { first.clone() } else { span[0].clone() }))
+            o.push("end_layer",.Str(if span.is_empty() { last.clone() } else { span[span.len()-1].clone() }))
             o.push("layers",names(span))
         }
         let v = o.finish()
@@ -175,7 +183,13 @@ fn query(b: pcb.Board, args: std.json.Value, ids: Vec<str>, selected: bool) -> s
     o.finish()
 }
 
-fn ratsnest(b: pcb.Board, filter: str) -> std.json.Value fails { std.Overflow } {
+fn ratsnest(b: pcb.Board, filter: str) -> std.json.Value fails { Problem, std.Overflow } {
+    if !filter.is_empty() {
+        let count = 0u64
+        for n in b.nets { if n.name == filter { count += 1 } }
+        if count == 0 { fail Problem { message: "Unknown net '$filter'. Use the exact name from kicad_list_nets" } }
+        if count > 1 { fail Problem { message: "Ambiguous net name '$filter'" } }
+    }
     let tree = bridge_pcb.compute_ratsnest(b)?
     let items = std.buf.new<std.json.Value>()
     for wire in tree.wires {

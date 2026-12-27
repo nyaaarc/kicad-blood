@@ -91,9 +91,11 @@ fn create_item(mut b: pcb.Board, path: str, v: std.json.Value, id: str, at: geom
         if drill >= size { fail Problem { message: "Drill must be smaller than diameter" } }
         let first = (v.get("start_layer") ?? .Null).as_str() ?? "F.Cu"
         let last = (v.get("end_layer") ?? .Null).as_str() ?? "B.Cu"
-        if !layers.contains(first) || !layers.contains(last) || first == last { fail Problem { message: "Invalid via span" } }
-        let through = first == "F.Cu" && last == "B.Cu"
-        pcb.add_via(mut b,pcb.Via { at, size, drill, net, uuid: id.clone(), layers: [first,last], kind: if through { .Through } else { .Blind } })
+        let span = via_layers(layers,first,last)
+        if span.is_empty() { fail Problem { message: "Invalid via span" } }
+        let through = span.len() == layers.len()
+        let endpoints: Vec<str> = [span[0].clone(),span[span.len()-1].clone()]
+        pcb.add_via(mut b,pcb.Via { at, size, drill, net, uuid: id.clone(), layers: move endpoints, kind: if through { .Through } else { .Blind } })
     } else { fail Problem { message: "Unsupported item type $kind" } }
 }
 

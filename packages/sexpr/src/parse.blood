@@ -1,5 +1,9 @@
 namespace sexpr
 
+pub fn fingerprint(text: str) -> str {
+    "${text.len()}:${std.hash.crc32(std.bytes.of_str(text))}"
+}
+
 @derive(Copy, Eq)
 pub enum Kind { List, Atom, Quoted }
 

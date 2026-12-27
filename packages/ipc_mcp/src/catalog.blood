@@ -21,13 +21,13 @@ priv fn catalog() -> Vec<Tool> {
         tool("list_nets", "GetNets", "List nets in the active board.", []),
         tool("ratsnest", "Ratsnest", "Show unrouted connections for a net or the whole board.", ["net?"]),
         tool("place_footprint", "CreateItems", "Place a library footprint at an absolute position.",
-            ["footprint", "ref", "x", "y", "layer?", "rotation?"]),
+            ["footprint", "ref", "x", "y", "layer?", "rotation?", "id?"]),
         tool("move_item", "UpdateItems", "Move an item by UUID to an absolute position.",
             ["id", "x", "y", "rotation?", "layer?"]),
         tool("add_track", "CreateItems", "Route a straight copper segment between two points.",
-            ["net", "layer", "x", "y", "end_x", "end_y", "width"]),
+            ["net", "layer", "x", "y", "end_x", "end_y", "width", "id?"]),
         tool("add_via", "CreateItems", "Place a plated via. Drill must be smaller than diameter.",
-            ["net", "x", "y", "diameter", "drill", "start_layer?", "end_layer?"]),
+            ["net", "x", "y", "diameter", "drill", "start_layer?", "end_layer?", "id?"]),
         tool("delete_items", "DeleteItems", "Delete an atomic batch of UUIDs.", ["ids"]),
         tool("commit_transaction", "Transaction", "Begin a transaction or commit/rollback its returned id.",
             ["action", "id?", "message?"]),
@@ -99,7 +99,9 @@ priv fn schema(t: Tool) -> std.json.Value {
     let required: Vec<str> = []
     for spec in t.fields {
         let k = key_name(spec)
-        props.push(k, property(k))
+        if t.command == "CreateItems" && k == "id" {
+            props.push(k, std.json.Value.parse(r#"{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$","description":"Optional lowercase item UUID. Reusing an existing ID fails without another edit."}"#) ?? .Null)
+        } else { props.push(k, property(k)) }
         if !spec.ends_with("?") { required.push(move k) }
     }
     let input = std.json.object()
@@ -176,6 +178,13 @@ priv fn validate(t: Tool, args: std.json.Value) -> str {
     for i in 0..keys.len() {
         let k = keys.get(i)
         if !allowed.contains(k) || !seen.insert(k.clone()) { return "Unexpected argument $k" }
+    }
+    if t.command == "CreateItems" && has(args, "id") {
+        let id = field(args,"id")
+        let parsed: Option<std.Uuid> = try std.Uuid.parse(id)
+        if parsed is .Some(value) {
+            if value.text() != id { return "Expected a canonical lowercase UUID" }
+        } else { return "Invalid item UUID" }
     }
     if t.command == "Transaction" && (field(args, "action") == "begin") == has(args, "id") {
         return "Supply id only for commit or rollback"
