@@ -77,6 +77,7 @@ struct Args {
     subtract_soldermask: bool = false
     json: bool = false
     severity_all: bool = false
+    require_parity: bool = false
     allow_partial: bool = false
 }
 
@@ -189,7 +190,8 @@ fn parse_args(args: Vec<str>) -> Args fails { Usage } {
             "-o" => a.output = v, "--project" => a.project = v, "--dru" => a.dru = v,
             "--sch" => a.schematic = v, "--format" => a.format = v, "--theme" => a.theme = v,
             "--json" => a.json = true, "--board-only" => a.board_only = true,
-            "--severity-all" | "--schematic-parity" => a.severity_all = true,
+            "--severity-all" => a.severity_all = true,
+            "--schematic-parity" => a.require_parity = true,
             "--allow-partial" => a.allow_partial = true,
             "--subtract-soldermask" => a.subtract_soldermask = true,
             "--net" => a.net = v,

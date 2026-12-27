@@ -1,0 +1,45 @@
+namespace kicad
+
+test "explicit parity needs a readable schematic and never substitutes the sibling" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.write_text("demo.kicad_pcb",BOARD)?
+        let plain = parse_args(["pcb","drc","demo.kicad_pcb","--severity-all","--format","json"])?
+        assert !execute(plain)?.contains("schematic_parity")
+        let required = parse_args(["pcb","drc","demo.kicad_pcb","--schematic-parity"])?
+        let missing: Option<str> = try execute(required)
+        assert missing.is_none()
+        std.sys.write_text("demo.kicad_sch","(kicad_sch")?
+        let invalid: Option<str> = try execute(required)
+        assert invalid.is_none()
+        let auto_bad: Option<str> = try execute(plain)
+        assert auto_bad.is_none()
+        std.sys.write_text("demo.kicad_sch",SHEET)?
+        let other = parse_args(["pcb","drc","demo.kicad_pcb","--sch","other.kicad_sch"])?
+        let explicit_bad: Option<str> = try execute(other)
+        assert explicit_bad.is_none()
+        assert execute(plain)?.contains("schematic_parity")
+    }
+}
+
+test "parity distinguishes identically named local nets in repeated sheets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.write_text("demo.kicad_sch",r#"(kicad_sch (uuid root)
+            (sheet (uuid a) (at 0 0) (size 1 1) (property "Sheetname" "west") (property "Sheetfile" "child.kicad_sch"))
+            (sheet (uuid b) (at 2 2) (size 1 1) (property "Sheetname" "east") (property "Sheetfile" "child.kicad_sch")))"#)?
+        std.sys.write_text("child.kicad_sch",r#"(kicad_sch (uuid child)
+            (lib_symbols (symbol R (symbol R_1_1 (pin passive line (at 0 0) (length 1) (name A) (number 1)))))
+            (symbol (lib_id R) (at 10 20) (uuid resistor) (property "Reference" "R1")
+                (property "Value" "10k") (pin "1" (uuid terminal))
+                (instances (project p (path "/root/a" (reference "R1") (unit 1)) (path "/root/b" (reference "R2") (unit 1)))))
+            (label "DATA" (at 10 20)))"#)?
+        let merged = BOARD.replace("DATA","/west/DATA").replace("GND","/east/DATA")
+        std.sys.write_text("demo.kicad_pcb",merged)?
+        let a = parse_args(["pcb","drc","demo.kicad_pcb","--schematic-parity","--format","json"])?
+        let issues = std.json.Value.parse(execute(a)?)?.get("schematic_parity")?
+        assert issues.len() == 1 && field(issues.at(0)?,"type") == "net_conflict"
+        assert issues.encode().contains("R2.1")
+        let fixed = merged.replace(r#"(net 7 "/west/DATA") (uuid pad2)"#,r#"(net 17 "/east/DATA") (uuid pad2)"#)
+        std.sys.write_text("demo.kicad_pcb",fixed)?
+        assert std.json.Value.parse(execute(a)?)?.get("schematic_parity")?.len() == 0
+    }
+}

@@ -53,17 +53,8 @@ fn rules(a: Args) -> Option<kicad_pro.RuleSet> needs { std.sys.Fs }
     .Some(kicad_pro.parse_dru(std.sys.Fs.read_text(path)?)?)
 }
 
-fn leaf_net(name: str) -> str {
-    if name.is_empty() || name.starts_with("unconnected-") { return "" }
-    let i = name.len()
-    while i > 0 {
-        i -= 1
-        if name.byte(i) == '/' {
-            let tail = name[i + 1..name.len()].clone()
-            if tail.starts_with("unconnected-") { return "" }
-            return move tail
-        }
-    }
+fn parity_net(name: str) -> str {
+    if name.starts_with("unconnected-") { return "" }
     name.clone()
 }
 
@@ -85,7 +76,7 @@ fn check_schematic_parity(b: pcb.Board, project: sch.Project, mut r: drc.Report)
     }
     let sch_pins = Map.new<str, str>()
     for net in netlist.nets {
-        let norm = leaf_net(net.qualified_name)
+        let norm = parity_net(net.qualified_name)
         for node in net.nodes {
             if node.reference.is_empty() || node.pin_number.is_empty() { continue }
             let pin_net = if node.no_connect { "" } else { norm.clone() }
@@ -93,7 +84,7 @@ fn check_schematic_parity(b: pcb.Board, project: sch.Project, mut r: drc.Report)
         }
     }
     let net_names = Map.new<i64, str>()
-    for n in b.nets { net_names.insert(n.id, leaf_net(n.name)) }
+    for n in b.nets { net_names.insert(n.id, parity_net(n.name)) }
     let board_refs = Set.new<str>()
     for f in b.footprints {
         let ref = (f.property("Reference") ?? "").to_owned()
@@ -150,24 +141,16 @@ fn check_schematic_parity(b: pcb.Board, project: sch.Project, mut r: drc.Report)
 }
 
 fn board_report(b: pcb.Board, a: Args, severity: str) -> str needs { std.sys.Fs, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.json.Bad, sexpr.SyntaxError, kicad_pro.RuleError, std.Overflow } {
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, sexpr.SyntaxError, kicad_pro.RuleError, sch.ResolveError, std.Overflow } {
     let pro = settings(a)?
     let dru = rules(a)?
     let input = bridge_pcb.to_drc(b,pro,dru)?
     let r = drc.check(input.board,input.rules)
     check_board_libraries(b,a,input,mut r)?
-    let sch_path = a.schematic.clone()
-    if sch_path.is_empty() && !a.input.is_empty() {
-        let candidate = "${stem(a.input)}.kicad_sch"
-        let ex: Option<bool> = try std.sys.Fs.exists(candidate)
-        if ex ?? false { sch_path = move candidate }
-    }
-    if !sch_path.is_empty() {
-        let loaded: Option<sch.Project> = try sch.load_project(sch_path)
-        if loaded is .Some(project) {
-            let checked: Option<()> = try check_schematic_parity(b, project, mut r)
-            if checked.is_none() { r.parity_checked = false }
-        }
+    let sch_path = if a.schematic.is_empty() { "${stem(a.input)}.kicad_sch" } else { a.schematic.clone() }
+    if a.require_parity || !a.schematic.is_empty() || (!a.input.is_empty() && std.sys.Fs.exists(sch_path)?) {
+        let project = sch.load_project(sch_path)?
+        check_schematic_parity(b,project,mut r)?
     }
     if severity == "error" || severity == "warning" {
         r.violations.retain { v => (v.severity is .Warning) == (severity == "warning") }

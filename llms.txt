@@ -177,5 +177,6 @@ Use `tools/list` for live schemas. Send JSON objects, using `{}` for no argument
 
 - MCP renders and exports stay under `--output-root DIR`, defaulting to `out/` beside the design. Use relative output names. Traversal, unsafe links or aliases, DOS short names, extensions starting with `.kic`, `fp-lib-table` and `sym-lib-table` are rejected.
 - `kicad_save_project` overwrites the open source file. Finish the transaction first. Opening another project replaces the session. Choose separate destinations for CLI `-o` outputs.
+- DRC compares full, sheet-qualified net names. A board alone can be checked without parity. Use `--schematic-parity` to require a sibling schematic or `--sch ROOT` to require a specific one. An unreadable or invalid schematic fails the check. Inspect `schematic_parity` alongside `violations` and `unconnected_items`. An absent array means parity was not checked.
 - Non-uniform per-layer padstacks and chamfered pads are rejected. Zone filling omits custom `.kicad_dru` clearance rules. PNG output is capped at 67,108,864 pixels.
 - Before manufacturing, inspect exported layers and drills in an independent CAM viewer and cross-check the design, DRC and ERC in official KiCad.
