@@ -1,5 +1,10 @@
 # kicad-blood
 
+> [!WARNING]
+> **kicad-blood is deprecated. Use [Backplane-eCAD](https://github.com/BackplaneWorks/Backplane-eCAD) instead.**
+>
+> This was only ever an interim solution while [Backplane](https://github.com/BackplaneWorks/Backplane) finished their own Blood implementation. Theirs is now available and also works with KiCad files. Get it from the [releases page](https://github.com/BackplaneWorks/Backplane-eCAD/releases), or in Backplane under **Settings → Labs → Backplane-eCAD**. It is still labelled experimental, so keep regular KiCad installed for production boards.
+
 [![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-b42336)](workspace.blood)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
